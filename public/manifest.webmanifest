@@ -1,0 +1,37 @@
+{
+  "id": "/",
+  "name": "Daavi's Live",
+  "short_name": "Daavi's Live",
+  "description": "Join Daavi's Live fashion shopping sessions.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#E9B81E",
+  "theme_color": "#E9B81E",
+  "icons": [
+    {
+      "src": "/icons/daavis-live-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/daavis-live-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/daavis-live-maskable-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icons/daavis-live-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -1,0 +1,299 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
+import { SharedConnectionReadGuard } from "./sharedConnectionReadGuard";
+import {
+  SharedLiveSessionContext,
+  type LiveSessionMutation,
+  type SharedLiveSession,
+} from "./sharedLiveSessionContext";
+
+const sessionIdPattern =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const videoIdPattern = /^[A-Za-z0-9_-]{11}$/;
+
+export function SharedLiveSessionProvider({
+  children,
+}: {
+  children: ReactNode;
+}) {
+  const [session, setSession] = useState<SharedLiveSession | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [readGuard] = useState(() => new SharedConnectionReadGuard());
+
+  const refresh = useCallback(async () => {
+    const read = readGuard.beginRead();
+    try {
+      const response = await fetchWithTimeout("/api/live-room/session");
+      if (!response.ok) {
+        throw new Error(
+          `Could not read the Daavi's Live status (status ${response.status}).`,
+        );
+      }
+      const nextSession = parseSessionPayload(await response.json());
+      if (!readGuard.isCurrentRead(read)) {
+        return;
+      }
+      setSession(nextSession);
+      setError(null);
+    } catch (requestError) {
+      if (!readGuard.isCurrentRead(read)) {
+        return;
+      }
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : "The Daavi's Live status could not be read.",
+      );
+    } finally {
+      if (readGuard.isLatestRead(read)) {
+        setIsLoading(false);
+      }
+    }
+  }, [readGuard]);
+
+  const mutateSession = useCallback(
+    async (
+      action: "start" | "end",
+      token: string | null,
+    ): Promise<LiveSessionMutation> => {
+      if (!token) {
+        throw new Error("Your dashboard session is missing. Sign in again.");
+      }
+
+      let response: Response;
+      try {
+        response = await fetchWithTimeout(
+          `/api/live-room/session/${action}`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+            },
+            body: "{}",
+          },
+        );
+      } catch {
+        throw new Error(
+          "The live-session service is unavailable. Check the backend and try again.",
+        );
+      }
+
+      const payload = await readResponsePayload(response);
+      if (!response.ok) {
+        throw new Error(readApiError(payload));
+      }
+
+      const nextSession = parseSessionPayload(payload);
+      if (
+        typeof payload !== "object" ||
+        payload === null ||
+        !("changed" in payload) ||
+        typeof payload.changed !== "boolean"
+      ) {
+        throw new Error("The live-session service returned an invalid response.");
+      }
+
+      readGuard.noteConnectionUpdate();
+      setSession(nextSession);
+      setError(null);
+      return {
+        session: nextSession,
+        changed: payload.changed,
+        notifications:
+          "notifications" in payload &&
+          typeof payload.notifications === "object" &&
+          payload.notifications !== null &&
+          "status" in payload.notifications &&
+          typeof payload.notifications.status === "string"
+            ? {
+                status: payload.notifications.status,
+                ...readNotificationCounts(payload.notifications),
+              }
+            : undefined,
+      };
+    },
+    [readGuard],
+  );
+
+  const startSession = useCallback(
+    (token: string | null) => mutateSession("start", token),
+    [mutateSession],
+  );
+  const endSession = useCallback(
+    (token: string | null) => mutateSession("end", token),
+    [mutateSession],
+  );
+
+  useEffect(() => {
+    const initialLoad = window.setTimeout(() => {
+      void refresh();
+    }, 0);
+    const updates = new EventSource("/api/live-room/session/events");
+    updates.addEventListener("session", (event) => {
+      try {
+        const nextSession = parseSessionPayload(
+          JSON.parse((event as MessageEvent<string>).data),
+        );
+        readGuard.noteConnectionUpdate();
+        setSession(nextSession);
+        setError(null);
+        setIsLoading(false);
+      } catch (eventError) {
+        setError(
+          eventError instanceof Error
+            ? eventError.message
+            : "A Daavi's Live status update could not be read.",
+        );
+      }
+    });
+    const fallbackPoll = window.setInterval(() => {
+      void refresh();
+    }, 10_000);
+
+    return () => {
+      window.clearTimeout(initialLoad);
+      updates.close();
+      window.clearInterval(fallbackPoll);
+    };
+  }, [readGuard, refresh]);
+
+  const value = useMemo(
+    () => ({
+      session,
+      isLoading,
+      error,
+      refresh,
+      startSession,
+      endSession,
+    }),
+    [endSession, error, isLoading, refresh, session, startSession],
+  );
+
+  return (
+    <SharedLiveSessionContext.Provider value={value}>
+      {children}
+    </SharedLiveSessionContext.Provider>
+  );
+}
+
+function parseSessionPayload(value: unknown): SharedLiveSession {
+  if (!isRecord(value) || !("session" in value) || !isRecord(value.session)) {
+    throw new Error("The live-session service returned an invalid response.");
+  }
+
+  const session = value.session;
+  if (
+    (session.status !== "live" && session.status !== "offline") ||
+    (session.sessionId !== null &&
+      (typeof session.sessionId !== "string" ||
+        !sessionIdPattern.test(session.sessionId))) ||
+    (session.videoId !== null &&
+      (typeof session.videoId !== "string" ||
+        !videoIdPattern.test(session.videoId))) ||
+    !isNullableDate(session.startedAt) ||
+    !isNullableDate(session.endedAt) ||
+    !isNullableDate(session.updatedAt) ||
+    (session.updatedBy !== null &&
+      session.updatedBy !== "business-owner" &&
+      session.updatedBy !== "developer")
+  ) {
+    throw new Error("The live-session service returned an invalid status.");
+  }
+
+  return {
+    sessionId: session.sessionId,
+    videoId: session.videoId,
+    status: session.status,
+    startedAt: session.startedAt,
+    endedAt: session.endedAt,
+    updatedAt: session.updatedAt,
+    updatedBy: session.updatedBy,
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNullableDate(value: unknown): value is string | null {
+  return (
+    value === null ||
+    (typeof value === "string" && !Number.isNaN(Date.parse(value)))
+  );
+}
+
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 5_000);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+async function readResponsePayload(response: Response): Promise<unknown> {
+  const text = await response.text();
+  if (!text.trim()) {
+    throw new Error("The live-session service returned an empty response.");
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new Error("The live-session service returned an invalid response.");
+  }
+}
+
+function readApiError(payload: unknown) {
+  if (
+    typeof payload === "object" &&
+    payload !== null &&
+    "error" in payload &&
+    typeof payload.error === "string"
+  ) {
+    return payload.error;
+  }
+  return "The live-session action could not be completed.";
+}
+
+function readNotificationCounts(
+  value: object,
+): Pick<
+  NonNullable<LiveSessionMutation["notifications"]>,
+  "sent" | "failed" | "removedExpired" | "subscribed" | "duplicate"
+> {
+  if (!("sent" in value)) {
+    return {};
+  }
+
+  const result: Pick<
+    NonNullable<LiveSessionMutation["notifications"]>,
+    "sent" | "failed" | "removedExpired" | "subscribed" | "duplicate"
+  > = {};
+  if ("sent" in value && typeof value.sent === "number") {
+    result.sent = value.sent;
+  }
+  if ("failed" in value && typeof value.failed === "number") {
+    result.failed = value.failed;
+  }
+  if ("removedExpired" in value && typeof value.removedExpired === "number") {
+    result.removedExpired = value.removedExpired;
+  }
+  if ("subscribed" in value && typeof value.subscribed === "number") {
+    result.subscribed = value.subscribed;
+  }
+  if ("duplicate" in value && typeof value.duplicate === "boolean") {
+    result.duplicate = value.duplicate;
+  }
+  return result;
+}

@@ -1,0 +1,49 @@
+const videoIdPattern = /^[A-Za-z0-9_-]{11}$/;
+const supportedHosts = new Set([
+  "youtube.com",
+  "www.youtube.com",
+  "m.youtube.com",
+  "youtu.be",
+  "www.youtu.be",
+]);
+
+export function extractYouTubeVideoId(value) {
+  if (typeof value !== "string" || value.length > 2048) {
+    return null;
+  }
+
+  let url;
+  try {
+    url = new URL(value.trim());
+  } catch (error) {
+    if (error instanceof TypeError) {
+      return null;
+    }
+    throw error;
+  }
+
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.port ||
+    !supportedHosts.has(url.hostname.toLowerCase())
+  ) {
+    return null;
+  }
+
+  const pathSegments = url.pathname.split("/").filter(Boolean);
+  let videoId = null;
+  if (url.hostname.toLowerCase().endsWith("youtu.be")) {
+    videoId = pathSegments[0] ?? null;
+  } else if (url.pathname === "/watch") {
+    videoId = url.searchParams.get("v");
+  } else if (
+    ["live", "embed"].includes(pathSegments[0] ?? "") &&
+    pathSegments.length === 2
+  ) {
+    videoId = pathSegments[1];
+  }
+
+  return videoId && videoIdPattern.test(videoId) ? videoId : null;
+}
