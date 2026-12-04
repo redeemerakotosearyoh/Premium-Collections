@@ -173,6 +173,51 @@ export function createApp({
   }
 
   app.disable("x-powered-by");
+  if (isHostedEnvironment) {
+    app.set("trust proxy", 1);
+  }
+  const sendHealthResponse = (response, statusCode, body) => {
+    response.set("Cache-Control", "no-store");
+    response.set("X-Content-Type-Options", "nosniff");
+    response.status(statusCode).json(body);
+  };
+  const livenessHandler = (_request, response) => {
+    sendHealthResponse(response, 200, { status: "alive" });
+  };
+  app.get("/api/health", livenessHandler);
+  app.get("/api/health/live", livenessHandler);
+  app.get("/api/health/ready", async (_request, response) => {
+    let timeout;
+    try {
+      const databaseReady = await Promise.race([
+        Promise.resolve().then(() =>
+          getDatabaseControlCentre().checkReadiness(),
+        ),
+        new Promise((resolve) => {
+          timeout = setTimeout(() => resolve(false), 3_000);
+        }),
+      ]);
+      if (!databaseReady) {
+        sendHealthResponse(response, 503, {
+          status: "not_ready",
+          dependency: "database",
+        });
+        return;
+      }
+      sendHealthResponse(response, 200, { status: "ready" });
+    } catch (error) {
+      console.error(
+        "Backend readiness check failed.",
+        error instanceof Error ? error.name : "UnknownError",
+      );
+      sendHealthResponse(response, 503, {
+        status: "not_ready",
+        dependency: "database",
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
   app.use((request, response, next) => {
     const allowedOrigins = getAllowedCorsOrigins(env);
     const requestOrigin =
@@ -218,32 +263,10 @@ export function createApp({
     }
     next();
   });
-  if (isHostedEnvironment) {
-    app.set("trust proxy", 1);
-  }
   app.use(express.json({ limit: "16kb" }));
   app.use("/api", (_request, response, next) => {
     response.set("Cache-Control", "no-store");
     next();
-  });
-  app.get("/api/health/live", (_request, response) => {
-    response.json({ status: "alive" });
-  });
-  app.get("/api/health/ready", async (_request, response) => {
-    try {
-      const report = await getDatabaseControlCentre().inspect();
-      if (!report.databaseOperational) {
-        response.status(503).json({ status: "not_ready" });
-        return;
-      }
-      response.json({ status: "ready" });
-    } catch (error) {
-      console.error(
-        "Backend readiness check failed.",
-        error instanceof Error ? error.name : "UnknownError",
-      );
-      response.status(503).json({ status: "not_ready" });
-    }
   });
   app.use("/api", async (request, response, next) => {
     if (

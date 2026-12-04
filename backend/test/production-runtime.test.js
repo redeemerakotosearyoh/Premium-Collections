@@ -47,12 +47,16 @@ const environment = {
   CORS_ALLOWED_ORIGINS: "https://pages.example",
 };
 let databaseOperational = true;
+let readinessCheck = () => Promise.resolve(databaseOperational);
 const app = createApp({
   env: environment,
   frontendDistDirectory,
   databaseControlCentre: {
     async inspect() {
       return { databaseOperational };
+    },
+    checkReadiness() {
+      return readinessCheck();
     },
   },
   startPushDeliveryWorker: false,
@@ -111,6 +115,11 @@ test("production server binds externally and serves the built application", asyn
 });
 
 test("public liveness is independent while readiness reflects database health", async () => {
+  const health = await fetch(`${origin}/api/health`);
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { status: "alive" });
+  assert.equal(health.headers.get("cache-control"), "no-store");
+
   const liveness = await fetch(`${origin}/api/health/live`);
   assert.equal(liveness.status, 200);
   assert.deepEqual(await liveness.json(), { status: "alive" });
@@ -122,7 +131,27 @@ test("public liveness is independent while readiness reflects database health", 
   databaseOperational = false;
   const notReadyResponse = await fetch(`${origin}/api/health/ready`);
   assert.equal(notReadyResponse.status, 503);
-  assert.deepEqual(await notReadyResponse.json(), { status: "not_ready" });
+  assert.deepEqual(await notReadyResponse.json(), {
+    status: "not_ready",
+    dependency: "database",
+  });
+});
+
+test("readiness responds within its deadline when the dependency check stalls", async () => {
+  const previousReadinessCheck = readinessCheck;
+  readinessCheck = () => new Promise(() => {});
+  const startedAt = Date.now();
+  try {
+    const response = await fetch(`${origin}/api/health/ready`);
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {
+      status: "not_ready",
+      dependency: "database",
+    });
+    assert.ok(Date.now() - startedAt < 3_500);
+  } finally {
+    readinessCheck = previousReadinessCheck;
+  }
 });
 
 test("unknown API routes stay JSON 404s instead of returning the SPA shell", async () => {

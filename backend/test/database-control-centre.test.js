@@ -368,6 +368,35 @@ test("database readiness distinguishes missing credentials without probing", asy
   assert.equal(requests, 0);
 });
 
+test("fast readiness probes the core live-room table without running diagnostics", async () => {
+  const requests = [];
+  const centre = new DatabaseControlCentre({
+    supabaseUrl: "https://project.example.invalid",
+    serviceRoleKey: "server-only-test-key",
+    fetchImpl: async (input, init) => {
+      requests.push({ url: new URL(input), init });
+      return jsonResponse([]);
+    },
+  });
+
+  assert.equal(await centre.checkReadiness(), true);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url.pathname, "/rest/v1/live_room_state");
+  assert.equal(requests[0].url.searchParams.get("select"), "room_key");
+  assert.equal(requests[0].url.searchParams.get("limit"), "0");
+  assert.equal(requests[0].init.method, "GET");
+});
+
+test("fast readiness fails when the core live-room table is unavailable", async () => {
+  const centre = new DatabaseControlCentre({
+    supabaseUrl: "https://project.example.invalid",
+    serviceRoleKey: "server-only-test-key",
+    fetchImpl: async () => new Response("{}", { status: 404 }),
+  });
+
+  assert.equal(await centre.checkReadiness(), false);
+});
+
 test("database readiness marks each failed read-only health RPC degraded", async () => {
   for (const failedRpc of [
     "page_live_messages",

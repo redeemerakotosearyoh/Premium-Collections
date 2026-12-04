@@ -32,7 +32,14 @@ export class SupabaseRestClient {
   async request(
     method,
     resource,
-    { body, query = {}, prefer, range, includeCount = false } = {},
+    {
+      body,
+      query = {},
+      prefer,
+      range,
+      includeCount = false,
+      requestTimeoutMs = this.#requestTimeoutMs,
+    } = {},
   ) {
     if (!this.isConfigured) {
       throw new Error("Supabase server configuration is not available.");
@@ -64,12 +71,22 @@ export class SupabaseRestClient {
       headers.Range = range;
     }
 
-    const response = await this.#fetchWithTimeout(url, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const responseText = response.status === 204 ? "" : await response.text();
+    const { response, responseText } = await this.#fetchWithTimeout(
+      url,
+      {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      },
+      requestTimeoutMs,
+      async (receivedResponse) => ({
+        response: receivedResponse,
+        responseText:
+          receivedResponse.status === 204
+            ? ""
+            : await receivedResponse.text(),
+      }),
+    );
     let payload = null;
     if (responseText) {
       try {
@@ -95,18 +112,27 @@ export class SupabaseRestClient {
       throw new Error("Supabase server configuration is not available.");
     }
 
-    const response = await this.#fetchWithTimeout(`${this.#baseUrl}/rest/v1/`, {
-      method: "GET",
-      headers: {
-        Accept: "application/openapi+json",
-        apikey: this.#serviceRoleKey,
-        Authorization: `Bearer ${this.#serviceRoleKey}`,
+    const { response, responseText } = await this.#fetchWithTimeout(
+      `${this.#baseUrl}/rest/v1/`,
+      {
+        method: "GET",
+        headers: {
+          Accept: "application/openapi+json",
+          apikey: this.#serviceRoleKey,
+          Authorization: `Bearer ${this.#serviceRoleKey}`,
+        },
       },
-    });
+      this.#requestTimeoutMs,
+      async (receivedResponse) => ({
+        response: receivedResponse,
+        responseText: receivedResponse.ok
+          ? await receivedResponse.text()
+          : "",
+      }),
+    );
     if (!response.ok) {
       throw new SupabaseRestError(response.status);
     }
-    const responseText = await response.text();
     let document = null;
     if (responseText) {
       try {
@@ -123,17 +149,37 @@ export class SupabaseRestClient {
     };
   }
 
-  async #fetchWithTimeout(input, init) {
+  async #fetchWithTimeout(
+    input,
+    init,
+    requestTimeoutMs,
+    readResponse,
+  ) {
     const controller = new AbortController();
-    const timeout = setTimeout(
-      () => controller.abort(),
-      this.#requestTimeoutMs,
-    );
+    const timeoutMs =
+      Number.isInteger(requestTimeoutMs) && requestTimeoutMs > 0
+        ? requestTimeoutMs
+        : this.#requestTimeoutMs;
+    let timeout;
+    const timeoutPromise = new Promise((_resolve, reject) => {
+      timeout = setTimeout(() => {
+        controller.abort();
+        const error = new Error("Supabase request timed out.");
+        error.name = "AbortError";
+        reject(error);
+      }, timeoutMs);
+    });
     try {
-      return await this.#fetch(input, {
-        ...init,
-        signal: controller.signal,
-      });
+      return await Promise.race([
+        (async () => {
+          const response = await this.#fetch(input, {
+            ...init,
+            signal: controller.signal,
+          });
+          return readResponse(response);
+        })(),
+        timeoutPromise,
+      ]);
     } finally {
       clearTimeout(timeout);
     }

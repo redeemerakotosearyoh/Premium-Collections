@@ -87,6 +87,22 @@ export class DatabaseControlCentre {
     return this.#client.isConfigured;
   }
 
+  async checkReadiness() {
+    if (!this.#client.isConfigured) {
+      return false;
+    }
+
+    try {
+      const rows = await this.#client.request("GET", "live_room_state", {
+        query: { select: "room_key", limit: "0" },
+        requestTimeoutMs: 2_000,
+      });
+      return Array.isArray(rows);
+    } catch {
+      return false;
+    }
+  }
+
   async inspect() {
     const checkedAt = new Date().toISOString();
     const result = {
