@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import {
   useLayoutEffect,
+  useId,
   useRef,
   useState,
   type CSSProperties,
@@ -59,6 +60,11 @@ import {
   LiveYouTubeConnectControl,
   type LiveSessionAction,
 } from "../live/LiveRoomToolbarActions";
+import { LiveControlDrawer } from "../live/LiveControlDrawer";
+import {
+  announceLiveControlPanel,
+  useCloseWhenAnotherLiveControlPanelOpens,
+} from "../live/LiveControlPanelCoordination";
 import type { YouTubePlayer } from "../live/youtubeIframeApi";
 
 type MonitorWorkspace =
@@ -133,6 +139,21 @@ export function DeveloperLiveMonitor({
     useState<"overlays" | "moderation" | null>(null);
   const activeToolPanel =
     activeToolPanelProp === undefined ? localToolPanel : activeToolPanelProp;
+  const panelGroupId = useId();
+  const activePanelId = activeToolPanel
+    ? `${panelGroupId}-${activeToolPanel}`
+    : `${panelGroupId}-closed`;
+  useCloseWhenAnotherLiveControlPanelOpens(
+    activePanelId,
+    activeToolPanel !== null,
+    () => {
+      if (onToolPanelChange) {
+        onToolPanelChange(null);
+      } else {
+        setLocalToolPanel(null);
+      }
+    },
+  );
   const token = getDeveloperSessionToken();
   const operations = useSharedLiveOperations({ token });
   const session = useSharedLiveSession();
@@ -163,6 +184,9 @@ export function DeveloperLiveMonitor({
     if (workspace !== "studio") {
       changeWorkspace("studio");
     }
+    if (nextPanel) {
+      announceLiveControlPanel(`${panelGroupId}-${nextPanel}`);
+    }
     if (onToolPanelChange) {
       onToolPanelChange(nextPanel);
     } else {
@@ -185,6 +209,24 @@ export function DeveloperLiveMonitor({
     } finally {
       setBusyAction(null);
     }
+  }
+
+  async function disconnectSharedStream() {
+    if (session.isLoading || session.error || !session.session) {
+      throw new Error(
+        "Check the Premium Collections session status before disconnecting this stream.",
+      );
+    }
+    if (session.session.status === "live") {
+      throw new Error(
+        "End the Premium Collections app session before disconnecting its YouTube stream.",
+      );
+    }
+
+    await runAction("connection", async () => {
+      await connection.disconnect(token);
+      setActionMessage("The shared YouTube stream was disconnected.");
+    });
   }
 
   function handlePlaybackStatusChange(state: YouTubePlaybackState) {
@@ -248,8 +290,17 @@ export function DeveloperLiveMonitor({
           <DeveloperLiveStudioWorkspace
             connection={connection.connection}
             connectionError={connection.error}
+            canDisconnectStream={Boolean(
+              connection.connection &&
+                session.session &&
+                !session.isLoading &&
+                !session.error &&
+                session.session.status !== "live" &&
+                busyAction === null,
+            )}
             isBusy={busyAction !== null}
             isConnectionLoading={connection.isLoading}
+            onDisconnectStream={disconnectSharedStream}
             onNavigate={onNavigate}
             onRemoveComment={(id) =>
               runAction("remove-comment", () => operations.removeMessage(id)).then(
@@ -298,12 +349,7 @@ export function DeveloperLiveMonitor({
             connection={connection.connection}
             connectionError={connection.error}
             isConnectionLoading={connection.isLoading}
-            onDisconnect={() =>
-              runAction("connection", async () => {
-                await connection.disconnect(token);
-                setActionMessage("The shared YouTube stream was disconnected.");
-              })
-            }
+            onDisconnect={disconnectSharedStream}
             onNavigate={onNavigate}
             onSessionAction={(action, confirmation) =>
               handleSessionAction(action, confirmation).catch(() => undefined)
@@ -498,8 +544,10 @@ export function DeveloperLiveMonitor({
 function DeveloperLiveStudioWorkspace({
   connection,
   connectionError,
+  canDisconnectStream,
   isBusy,
   isConnectionLoading,
+  onDisconnectStream,
   onNavigate,
   onRemoveComment,
   activeToolPanel,
@@ -520,8 +568,10 @@ function DeveloperLiveStudioWorkspace({
 }: {
   connection: ReturnType<typeof useSharedYouTubeConnection>["connection"];
   connectionError: string | null;
+  canDisconnectStream: boolean;
   isBusy: boolean;
   isConnectionLoading: boolean;
+  onDisconnectStream: () => Promise<void>;
   onNavigate: (path: string) => void;
   onRemoveComment: (id: string) => Promise<void>;
   activeToolPanel: "overlays" | "moderation" | null;
@@ -566,6 +616,7 @@ function DeveloperLiveStudioWorkspace({
   sessionLoading: boolean;
   onPlaybackStatusChange: (state: YouTubePlaybackState) => void;
 }) {
+  const toolsPanelId = useId();
   const [tapLikeError, setTapLikeError] = useState<string | null>(null);
   const [tapHearts, setTapHearts] = useState<
     Array<{ id: number; x: number; y: number; style: CSSProperties }>
@@ -695,9 +746,7 @@ function DeveloperLiveStudioWorkspace({
   return (
     <section
       aria-label="Developer live room, comments, and controls in a portrait 9 by 16 workspace"
-      className={`developer-live-studio ${
-        activeToolPanel ? "has-tools" : ""
-      }`}
+      className="developer-live-studio"
       onClick={(event) => void handleRoomTap(event)}
     >
       <div aria-hidden="true" className="live-tap-hearts">
@@ -739,9 +788,13 @@ function DeveloperLiveStudioWorkspace({
         aria-label="Developer live management toolbar"
         className="developer-live-studio__header live-management-toolbar"
       >
-        <LiveYouTubeConnectControl token={getDeveloperSessionToken()} />
+        <LiveYouTubeConnectControl
+          canDisconnect={canDisconnectStream}
+          onDisconnect={onDisconnectStream}
+          token={getDeveloperSessionToken()}
+        />
         <Button
-          aria-controls="developer-live-tools"
+          aria-controls={toolsPanelId}
           aria-expanded={activeToolPanel === "overlays"}
           aria-label={
             activeToolPanel === "overlays"
@@ -763,7 +816,7 @@ function DeveloperLiveStudioWorkspace({
           )}
         </Button>
         <Button
-          aria-controls="developer-live-tools"
+          aria-controls={toolsPanelId}
           aria-expanded={activeToolPanel === "moderation"}
           aria-label={
             activeToolPanel === "moderation"
@@ -887,58 +940,42 @@ function DeveloperLiveStudioWorkspace({
             }
           />
         </div>
-        {activeToolPanel && (
-          <section
-            aria-label={
-              activeToolPanel === "overlays"
-                ? "Pinned live text controls"
-                : "Viewer moderation controls"
-            }
-            className="developer-live-studio__tools"
-            id="developer-live-tools"
-          >
-            <header className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
-              <h3 className="text-sm font-semibold">
-                {activeToolPanel === "overlays"
-                  ? "Pinned live text"
-                  : "Viewer moderation"}
-              </h3>
-              <button
-                aria-label="Close live tools"
-                className="inline-flex size-9 items-center justify-center rounded-control text-white/75 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
-                onClick={onCloseToolPanel}
-                type="button"
-              >
-                <X aria-hidden="true" size={18} />
-              </button>
-            </header>
-            <div className="min-h-0 flex-1 overflow-y-auto p-3">
-              {activeToolPanel === "overlays" ? (
-                <SessionOverlaysWorkspace
-                  sessionId={session?.sessionId ?? null}
-                  sessionStatus={session?.status ?? "offline"}
-                  overlays={operations.snapshot?.sessionOverlays ?? []}
-                  businessSettings={operations.snapshot?.businessSettings ?? null}
-                  onSave={onSavePinnedText}
-                  isBusy={operations.isLoading || isBusy}
-                  error={operations.error}
-                  dark
-                />
-              ) : (
-                <LiveViewerModerationWorkspace
-                  viewers={operations.snapshot?.viewers ?? []}
-                  viewerCount={operations.snapshot?.viewerCount ?? null}
-                  moderation={operations.snapshot?.customerModeration ?? []}
-                  isBusy={operations.isLoading || isBusy}
-                  error={operations.error}
-                  onSetModeration={onSetModeration}
-                  dark
-                />
-              )}
-            </div>
-          </section>
-        )}
       </LiveRoomInfoPanel>
+      {activeToolPanel && (
+        <LiveControlDrawer
+          id={toolsPanelId}
+          isOpen
+          onClose={onCloseToolPanel}
+          title={
+            activeToolPanel === "overlays"
+              ? "Pinned live text"
+              : "Viewer moderation"
+          }
+        >
+          {activeToolPanel === "overlays" ? (
+            <SessionOverlaysWorkspace
+              sessionId={session?.sessionId ?? null}
+              sessionStatus={session?.status ?? "offline"}
+              overlays={operations.snapshot?.sessionOverlays ?? []}
+              businessSettings={operations.snapshot?.businessSettings ?? null}
+              onSave={onSavePinnedText}
+              isBusy={operations.isLoading || isBusy}
+              error={operations.error}
+              dark
+            />
+          ) : (
+            <LiveViewerModerationWorkspace
+              viewers={operations.snapshot?.viewers ?? []}
+              viewerCount={operations.snapshot?.viewerCount ?? null}
+              moderation={operations.snapshot?.customerModeration ?? []}
+              isBusy={operations.isLoading || isBusy}
+              error={operations.error}
+              onSetModeration={onSetModeration}
+              dark
+            />
+          )}
+        </LiveControlDrawer>
+      )}
     </section>
   );
 }

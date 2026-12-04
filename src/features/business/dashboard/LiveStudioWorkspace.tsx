@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type CSSProperties,
+  type MouseEvent,
+} from "react";
 import {
   Pencil,
   ShieldAlert,
@@ -40,6 +47,11 @@ import {
 import { LiveViewerModerationWorkspace } from "../../live/LiveViewerModerationWorkspace";
 import { OwnerBusinessContentPanel } from "./OwnerBusinessContentPanel";
 import type { YouTubePlayer } from "../../live/youtubeIframeApi";
+import { LiveControlDrawer } from "../../live/LiveControlDrawer";
+import {
+  announceLiveControlPanel,
+  useCloseWhenAnotherLiveControlPanelOpens,
+} from "../../live/LiveControlPanelCoordination";
 
 type LiveStudioWorkspaceProps = {
   onLogout: () => void;
@@ -125,25 +137,29 @@ export function LiveStudioWorkspace({
       liveSession.error ||
       !liveSession.session
     ) {
-      setConnectionActionError(
+      const error = new Error(
         "Check the Premium Collections shopping-session status before disconnecting this stream.",
       );
-      return;
+      setConnectionActionError(error.message);
+      throw error;
     }
     if (liveSession.session?.status === "live") {
-      setConnectionActionError(
+      const error = new Error(
         "End the active Premium Collections shopping session before disconnecting its YouTube stream.",
       );
-      return;
+      setConnectionActionError(error.message);
+      throw error;
     }
     try {
       await disconnect(getDemoSessionToken());
+      setConnectionActionError(null);
     } catch (error) {
-      setConnectionActionError(
+      const disconnectError =
         error instanceof Error
-          ? error.message
-          : "The shared YouTube connection could not be disconnected.",
-      );
+          ? error
+          : new Error("The shared YouTube connection could not be disconnected.");
+      setConnectionActionError(disconnectError.message);
+      throw disconnectError;
     }
   };
 
@@ -166,8 +182,16 @@ export function LiveStudioWorkspace({
       isUpdatingSession={isUpdatingSession}
       canStartSession={isVerifiedLiveConnection(connection)}
       canOperatorConfirmStart={canConfirmLiveStartFromPreview(connection)}
+      canDisconnectStream={Boolean(
+        videoId &&
+          liveSession.session &&
+          !liveSession.isLoading &&
+          !liveSession.error &&
+          liveSession.session.status !== "live" &&
+          !isUpdatingSession,
+      )}
       onSessionAction={handleSessionAction}
-      onDisconnectStream={() => void handleDisconnect()}
+      onDisconnectStream={() => handleDisconnect()}
       connectionActionError={connectionActionError ?? backendError}
       onPlaybackStatusChange={handlePlaybackStatusChange}
       session={liveSession.session}
@@ -184,6 +208,7 @@ function ConnectedLiveStudio({
   isUpdatingSession,
   canStartSession,
   canOperatorConfirmStart,
+  canDisconnectStream,
   onSessionAction,
   onDisconnectStream,
   onNavigate,
@@ -198,6 +223,7 @@ function ConnectedLiveStudio({
   isUpdatingSession: boolean;
   canStartSession: boolean;
   canOperatorConfirmStart: boolean;
+  canDisconnectStream: boolean;
   onSessionAction: (
     action: "start" | "pause" | "resume" | "end",
     confirmation?: {
@@ -206,7 +232,7 @@ function ConnectedLiveStudio({
       playerStatus: "playing";
     },
   ) => void;
-  onDisconnectStream: () => void;
+  onDisconnectStream: () => Promise<void>;
   onNavigate: (path: string) => void;
   connectionActionError: string | null;
   onPlaybackStatusChange: (state: YouTubePlaybackState) => void;
@@ -232,8 +258,17 @@ function ConnectedLiveStudio({
   });
   const [isSavingContent, setIsSavingContent] = useState(false);
   const [activePanel, setActivePanel] = useState<
-    "overlay" | "moderation" | "stream" | "claims" | "announcements" | null
+    "overlay" | "moderation" | "claims" | "announcements" | null
   >(null);
+  const panelGroupId = useId();
+  const activePanelId = activePanel
+    ? `${panelGroupId}-${activePanel}`
+    : `${panelGroupId}-closed`;
+  useCloseWhenAnotherLiveControlPanelOpens(
+    activePanelId,
+    activePanel !== null,
+    () => setActivePanel(null),
+  );
   const comments = (operations.snapshot?.messages ?? [])
     .filter((message) => message.removedAt === null)
     .map((message) => ({
@@ -351,9 +386,13 @@ function ConnectedLiveStudio({
   }
 
   const togglePanel = (
-    panel: "overlay" | "moderation" | "stream" | "claims" | "announcements",
+    panel: "overlay" | "moderation" | "claims" | "announcements",
   ) => {
-    setActivePanel((current) => (current === panel ? null : panel));
+    const nextPanel = activePanel === panel ? null : panel;
+    if (nextPanel) {
+      announceLiveControlPanel(`${panelGroupId}-${nextPanel}`);
+    }
+    setActivePanel(nextPanel);
   };
 
   return (
@@ -379,7 +418,7 @@ function ConnectedLiveStudio({
         </p>
       )}
 
-      <main className={`studio-live-canvas ${activePanel ? "has-controls" : ""}`}>
+      <main className="studio-live-canvas">
         <div aria-hidden="true" className="live-tap-hearts">
           {tapHearts.map((heart, index) => (
             <span
@@ -406,7 +445,7 @@ function ConnectedLiveStudio({
         )}
         <section
           aria-label="Live video and customer comments"
-          className={`studio-live-layout ${activePanel ? "has-controls" : ""}`}
+          className="studio-live-layout"
           onClick={(event) => void handleVideoTap(event)}
         >
           <LiveBroadcastFrame
@@ -499,147 +538,17 @@ function ConnectedLiveStudio({
           </LiveRoomInfoPanel>
         </section>
 
-        {activePanel && (
-            <section
-              aria-labelledby="studio-panel-heading"
-              className="studio-controls-panel z-30 min-h-0 overflow-y-auto border border-white/10 p-4 shadow-soft"
-              id="studio-controls-panel"
-              role="dialog"
-            >
-                <header className="mb-4 flex items-center justify-between gap-3">
-                  <h2
-                    className="font-heading text-sm font-semibold"
-                    id="studio-panel-heading"
-                  >
-                    {activePanel === "overlay"
-                        ? "Text overlay"
-                        : activePanel === "moderation"
-                          ? "Viewer moderation"
-                        : activePanel === "announcements"
-                          ? "Announcements & business information"
-                        : "Change stream"}
-                  </h2>
-                  <button
-                    aria-label="Close settings panel"
-                    className="inline-flex size-9 items-center justify-center rounded-control text-white/70 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
-                    onClick={() => setActivePanel(null)}
-                    type="button"
-                  >
-                    <X aria-hidden="true" size={17} />
-                  </button>
-                </header>
-
-                {activePanel === "overlay" && (
-                  <SessionOverlaysWorkspace
-                    sessionId={session?.sessionId ?? null}
-                    sessionStatus={session?.status ?? "offline"}
-                    overlays={operations.snapshot?.sessionOverlays ?? []}
-                    businessSettings={operations.snapshot?.businessSettings ?? null}
-                    onSave={async (message, position, textSize) => {
-                      await runContentAction(() =>
-                        operations.setPinnedText(message, position, textSize),
-                      );
-                    }}
-                    isBusy={operations.isLoading || isUpdatingSession || isSavingContent}
-                    error={operations.error}
-                    dark
-                  />
-                )}
-
-                {activePanel === "moderation" && (
-                  <LiveViewerModerationWorkspace
-                    viewers={operations.snapshot?.viewers ?? []}
-                    viewerCount={operations.snapshot?.viewerCount ?? null}
-                    moderation={operations.snapshot?.customerModeration ?? []}
-                    isBusy={operations.isLoading || isSavingContent}
-                    error={operations.error}
-                    onSetModeration={async (customerId, customerName, action, enabled, muteDurationMinutes) => {
-                      await runContentAction(() =>
-                        operations.setCustomerModeration(
-                          customerId,
-                          customerName,
-                          action,
-                          enabled,
-                          muteDurationMinutes,
-                        ),
-                      );
-                    }}
-                    dark
-                  />
-                )}
-
-                {activePanel === "announcements" && (
-                  operations.snapshot ? (
-                    <OwnerBusinessContentPanel
-                      announcements={operations.snapshot.announcements}
-                      businessSettings={operations.snapshot.businessSettings}
-                      isBusy={operations.isLoading || isSavingContent}
-                      onSaveAnnouncement={(announcement) =>
-                        runContentAction(() => operations.saveAnnouncement(announcement))
-                      }
-                      onDeleteAnnouncement={(id) =>
-                        runContentAction(() => operations.deleteAnnouncement(id))
-                      }
-                      onSaveBusinessSettings={(settings) =>
-                        runContentAction(() => operations.saveBusinessSettings(settings))
-                      }
-                    />
-                  ) : (
-                    <p className="text-sm text-white/65" role="status">
-                      {operations.error ?? "Loading shared announcements and business information…"}
-                    </p>
-                  )
-                )}
-
-                {activePanel === "stream" && (
-                  <>
-                    <p className="text-xs leading-5 text-white/65">
-                      Disconnect the shared YouTube stream only after ending the
-                      Premium Collections shopping session. Disconnecting does not
-                      stop the YouTube broadcast.
-                    </p>
-                    <Button
-                      className="mt-4 w-full"
-                      disabled={
-                        sessionLoading ||
-                        Boolean(sessionError) ||
-                        session?.status === "live"
-                      }
-                      onClick={onDisconnectStream}
-                      variant="secondary"
-                    >
-                      Disconnect stream
-                    </Button>
-                  </>
-                )}
-
-                {activePanel === "claims" && (
-                  <OwnerClaimsPanel
-                    claims={operations.snapshot?.claims ?? []}
-                    historyAvailable={
-                      operations.snapshot?.claimStatusHistoryAvailable ?? true
-                    }
-                    onSave={(claim) =>
-                      operations.updateClaim(claim.id, {
-                        status: claim.status,
-                        garmentLabel: claim.garmentLabel,
-                        size: claim.size,
-                        colour: claim.colour,
-                        notes: claim.notes,
-                      })
-                    }
-                  />
-                )}
-          </section>
-        )}
-
         <nav
           aria-label="Studio tools"
           className="studio-tools-rail live-management-toolbar flex h-fit flex-col gap-2"
         >
-          <LiveYouTubeConnectControl token={getDemoSessionToken()} />
+          <LiveYouTubeConnectControl
+            canDisconnect={canDisconnectStream}
+            onDisconnect={onDisconnectStream}
+            token={getDemoSessionToken()}
+          />
             <button
-              aria-controls="studio-controls-panel"
+              aria-controls={`${panelGroupId}-overlay`}
               aria-expanded={activePanel === "overlay"}
               aria-label={
                 activePanel === "overlay"
@@ -665,7 +574,7 @@ function ConnectedLiveStudio({
               )}
           </button>
             <button
-              aria-controls="studio-controls-panel"
+              aria-controls={`${panelGroupId}-moderation`}
               aria-expanded={activePanel === "moderation"}
               aria-label={
                 activePanel === "moderation"
@@ -706,6 +615,106 @@ function ConnectedLiveStudio({
           />
         </nav>
       </main>
+      {activePanel && (
+        <LiveControlDrawer
+          id={activePanelId}
+          isOpen
+          onClose={() => setActivePanel(null)}
+          title={
+            activePanel === "overlay"
+              ? "Text overlay"
+              : activePanel === "moderation"
+                ? "Viewer moderation"
+                : activePanel === "announcements"
+                  ? "Announcements and business information"
+                  : "Purchase claims"
+          }
+        >
+          {activePanel === "overlay" && (
+            <SessionOverlaysWorkspace
+              sessionId={session?.sessionId ?? null}
+              sessionStatus={session?.status ?? "offline"}
+              overlays={operations.snapshot?.sessionOverlays ?? []}
+              businessSettings={operations.snapshot?.businessSettings ?? null}
+              onSave={async (message, position, textSize) => {
+                await runContentAction(() =>
+                  operations.setPinnedText(message, position, textSize),
+                );
+              }}
+              isBusy={operations.isLoading || isUpdatingSession || isSavingContent}
+              error={operations.error}
+              dark
+            />
+          )}
+
+          {activePanel === "moderation" && (
+            <LiveViewerModerationWorkspace
+              viewers={operations.snapshot?.viewers ?? []}
+              viewerCount={operations.snapshot?.viewerCount ?? null}
+              moderation={operations.snapshot?.customerModeration ?? []}
+              isBusy={operations.isLoading || isSavingContent}
+              error={operations.error}
+              onSetModeration={async (customerId, customerName, action, enabled, muteDurationMinutes) => {
+                await runContentAction(() =>
+                  operations.setCustomerModeration(
+                    customerId,
+                    customerName,
+                    action,
+                    enabled,
+                    muteDurationMinutes,
+                  ),
+                );
+              }}
+              dark
+            />
+          )}
+
+          {activePanel === "announcements" &&
+            (operations.snapshot ? (
+              <OwnerBusinessContentPanel
+                announcements={operations.snapshot.announcements}
+                businessSettings={operations.snapshot.businessSettings}
+                isBusy={operations.isLoading || isSavingContent}
+                onSaveAnnouncement={(announcement) =>
+                  runContentAction(() =>
+                    operations.saveAnnouncement(announcement),
+                  )
+                }
+                onDeleteAnnouncement={(id) =>
+                  runContentAction(() => operations.deleteAnnouncement(id))
+                }
+                onSaveBusinessSettings={(settings) =>
+                  runContentAction(() =>
+                    operations.saveBusinessSettings(settings),
+                  )
+                }
+              />
+            ) : (
+              <p className="text-sm text-white/65" role="status">
+                {operations.error ??
+                  "Loading shared announcements and business information…"}
+              </p>
+            ))}
+
+          {activePanel === "claims" && (
+            <OwnerClaimsPanel
+              claims={operations.snapshot?.claims ?? []}
+              historyAvailable={
+                operations.snapshot?.claimStatusHistoryAvailable ?? true
+              }
+              onSave={(claim) =>
+                operations.updateClaim(claim.id, {
+                  status: claim.status,
+                  garmentLabel: claim.garmentLabel,
+                  size: claim.size,
+                  colour: claim.colour,
+                  notes: claim.notes,
+                })
+              }
+            />
+          )}
+        </LiveControlDrawer>
+      )}
     </div>
   );
 }

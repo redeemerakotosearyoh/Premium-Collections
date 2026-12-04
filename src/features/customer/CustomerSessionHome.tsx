@@ -35,7 +35,7 @@ export function CustomerSessionHome({
         className="relative mx-auto flex min-h-16 w-full max-w-7xl flex-none items-center justify-between gap-3 px-4 pt-3 sm:px-8"
       >
         {showBackButton && <NavigationBackButton onBack={onBack} />}
-        <span className="absolute left-1/2 max-w-[calc(100%-10rem)] -translate-x-1/2 truncate text-center font-heading text-sm font-bold tracking-tight text-[#bd4f78] sm:max-w-none sm:text-base">
+        <span className="absolute left-1/2 max-w-[calc(100%-10rem)] -translate-x-1/2 truncate text-center font-heading text-sm font-bold tracking-tight text-[#573b48] sm:max-w-none sm:text-base">
           Premium Collections
         </span>
         <img
@@ -74,10 +74,16 @@ export function CustomerSessionHome({
             >
               <span
                 aria-hidden="true"
-                className="customer-offline-status-dot size-2 rounded-full bg-[#e75493]"
+                className="customer-offline-status-dot size-2 rounded-full bg-[#b8738c]"
               />
               <span className="customer-offline-searching-label">
-                SEARCHING FOR LIVE...
+                <span className="customer-offline-searching-label__text">
+                  SEARCHING FOR LIVE
+                </span>
+                <span
+                  aria-hidden="true"
+                  className="customer-offline-searching-label__cursor"
+                />
               </span>
             </p>
             <h1
