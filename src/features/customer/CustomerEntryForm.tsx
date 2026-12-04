@@ -7,7 +7,10 @@ import {
   type CustomerEntryDetails,
 } from "./types";
 import { readCustomerEntry } from "./customerEntryStorage";
-import { setPwaUpdateDeferred } from "../pwa/registerServiceWorker";
+import {
+  beginPwaUpdateDeferral,
+  setPwaUpdateDeferred,
+} from "../pwa/pwaUpdateDeferral.js";
 
 type CustomerEntryFormProps = {
   initialName?: string;
@@ -52,6 +55,7 @@ export function CustomerEntryForm({
     setTiktokNameError("");
 
     setSaveError("");
+    const releaseUpdateDeferral = beginPwaUpdateDeferral("customer-entry-save");
     setIsSaving(true);
     try {
       await onContinue(details);
@@ -63,12 +67,17 @@ export function CustomerEntryForm({
           : "Your TikTok name could not be saved.",
       );
     } finally {
+      releaseUpdateDeferral();
       setIsSaving(false);
     }
   }
 
   return (
-    <form className="grid gap-5" noValidate onSubmit={handleSubmit}>
+    <form
+      className="customer-welcome-entry-form grid gap-5"
+      noValidate
+      onSubmit={handleSubmit}
+    >
       {!storedEntry.ok && (
         <p
           className="rounded-control bg-warning-surface px-3 py-2 text-sm leading-6 text-warning"
@@ -83,7 +92,7 @@ export function CustomerEntryForm({
         autoComplete="off"
         disabled={isSaving}
         error={tiktokNameError || undefined}
-        hint="Use the same name you use on TikTok."
+        hint="Enter your exact TikTok display name. No TikTok login is needed."
         id="customer-tiktok-name"
         label="TikTok name"
         maxLength={MAX_TIKTOK_NAME_LENGTH}

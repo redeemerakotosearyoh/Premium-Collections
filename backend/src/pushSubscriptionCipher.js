@@ -2,8 +2,9 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 
 export class PushSubscriptionCipher {
   #key;
+  #decryptionKeys;
 
-  constructor(value) {
+  constructor(value, previousValue = null) {
     if (typeof value !== "string") {
       throw new Error("PUSH_STORAGE_ENCRYPTION_KEY is not configured.");
     }
@@ -13,6 +14,24 @@ export class PushSubscriptionCipher {
       throw new Error(
         "PUSH_STORAGE_ENCRYPTION_KEY must be a base64-encoded 32-byte key.",
       );
+    }
+    this.#decryptionKeys = [this.#key];
+
+    if (previousValue !== null && previousValue !== undefined && previousValue !== "") {
+      if (typeof previousValue !== "string") {
+        throw new Error(
+          "PUSH_STORAGE_ENCRYPTION_KEY_PREVIOUS must be a base64-encoded 32-byte key.",
+        );
+      }
+      const previousKey = Buffer.from(previousValue, "base64");
+      if (previousKey.length !== 32) {
+        throw new Error(
+          "PUSH_STORAGE_ENCRYPTION_KEY_PREVIOUS must be a base64-encoded 32-byte key.",
+        );
+      }
+      if (!previousKey.equals(this.#key)) {
+        this.#decryptionKeys.push(previousKey);
+      }
     }
   }
 
@@ -49,22 +68,25 @@ export class PushSubscriptionCipher {
       throw new Error("The encrypted push-subscription store is invalid.");
     }
 
-    try {
-      const decipher = createDecipheriv(
-        "aes-256-gcm",
-        this.#key,
-        Buffer.from(envelope.iv, "base64"),
-      );
-      decipher.setAuthTag(Buffer.from(envelope.tag, "base64"));
-      const plaintext = Buffer.concat([
-        decipher.update(Buffer.from(envelope.ciphertext, "base64")),
-        decipher.final(),
-      ]).toString("utf8");
-      return JSON.parse(plaintext);
-    } catch {
-      throw new Error(
-        "The push-subscription store could not be decrypted; check its encryption key.",
-      );
+    for (const key of this.#decryptionKeys) {
+      try {
+        const decipher = createDecipheriv(
+          "aes-256-gcm",
+          key,
+          Buffer.from(envelope.iv, "base64"),
+        );
+        decipher.setAuthTag(Buffer.from(envelope.tag, "base64"));
+        const plaintext = Buffer.concat([
+          decipher.update(Buffer.from(envelope.ciphertext, "base64")),
+          decipher.final(),
+        ]).toString("utf8");
+        return JSON.parse(plaintext);
+      } catch {
+        continue;
+      }
     }
+    throw new Error(
+      "The push-subscription store could not be decrypted; check its encryption key.",
+    );
   }
 }

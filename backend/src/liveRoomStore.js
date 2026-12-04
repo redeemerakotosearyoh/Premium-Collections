@@ -35,6 +35,51 @@ export class LiveRoomStore {
     return publicSession(state.session);
   }
 
+  async setLiveSessionPaused(isPaused, updatedBy, updatedByIdentity = updatedBy) {
+    if (
+      typeof isPaused !== "boolean" ||
+      !validRoles.has(updatedBy) ||
+      !isValidActorIdentity(updatedByIdentity)
+    ) {
+      throw new Error("The shared live-session pause update is invalid.");
+    }
+
+    const operation = this.#writeQueue.then(async () => {
+      const state = await this.#readState();
+      const current = state.session;
+      if (current.status !== "live") {
+        throw new Error(
+          "Start the Premium Collections live before changing its pause state.",
+        );
+      }
+      if (current.isPaused === isPaused) {
+        return { session: publicSession(current), changed: false };
+      }
+
+      const now = new Date().toISOString();
+      const session = {
+        ...current,
+        isPaused,
+        updatedAt: now,
+        updatedBy,
+        updatedByIdentity,
+      };
+      state.session = session;
+      state.sessionAudit.push({
+        status: isPaused ? "paused" : "resumed",
+        sessionId: session.sessionId,
+        updatedAt: now,
+        updatedBy,
+        updatedByIdentity,
+      });
+      state.sessionAudit = state.sessionAudit.slice(-500);
+      await this.#writeRecord(state);
+      return { session: publicSession(session), changed: true };
+    });
+    this.#writeQueue = operation.catch(() => undefined);
+    return operation;
+  }
+
   async getHistory() {
     const state = await this.#readState();
     return [...state.history].reverse();
@@ -47,7 +92,14 @@ export class LiveRoomStore {
         id: `${entry.sessionId}:${entry.status}:${entry.updatedAt}`,
         actorRole: entry.updatedBy,
         actorIdentity: entry.updatedByIdentity ?? entry.updatedBy,
-        action: entry.status === "live" ? "live-session.started" : "live-session.ended",
+        action:
+          entry.status === "paused"
+            ? "live-session.paused"
+            : entry.status === "resumed"
+              ? "live-session.resumed"
+            : entry.status === "live"
+              ? "live-session.started"
+              : "live-session.ended",
         resourceType: "live-session",
         resourceId: entry.sessionId,
         details: {},
@@ -94,6 +146,7 @@ export class LiveRoomStore {
             sessionId: randomUUID(),
             videoId,
             status: "live",
+            isPaused: false,
             startedAt: now,
             endedAt: null,
             updatedAt: now,
@@ -103,6 +156,7 @@ export class LiveRoomStore {
         : {
             ...current,
             status: "offline",
+            isPaused: false,
             endedAt: now,
             updatedAt: now,
             updatedBy,
@@ -210,11 +264,19 @@ export class LiveRoomStore {
     };
   }
 
-  async setYouTubeConnection(videoId, updatedBy, updatedByIdentity = updatedBy) {
+  async setYouTubeConnection(
+    videoId,
+    updatedBy,
+    updatedByIdentity = updatedBy,
+    status = "unverified",
+  ) {
     if (
       !videoIdPattern.test(videoId) ||
       !validRoles.has(updatedBy) ||
-      !isValidActorIdentity(updatedByIdentity)
+      !isValidActorIdentity(updatedByIdentity) ||
+      !["unverified", "live", "not_live", "upcoming", "unavailable"].includes(
+        status,
+      )
     ) {
       throw new Error("The shared live-room connection update is invalid.");
     }
@@ -223,14 +285,68 @@ export class LiveRoomStore {
       const now = new Date().toISOString();
       const connection = {
         videoId,
-        status: "live",
-        verifiedAt: now,
+        status,
+        verifiedAt: status === "live" ? now : null,
+        ...(status === "live" || status === "not_live" || status === "upcoming"
+          ? { verificationSource: "youtube-data-api" }
+          : {}),
         updatedAt: now,
         updatedBy,
         updatedByIdentity,
         action: "youtube.connection.updated",
       };
       const state = await this.#readState();
+      state.connection = connection;
+      state.audit.push(connection);
+      state.audit = state.audit.slice(-500);
+      await this.#writeRecord(state);
+      return publicConnection(connection);
+    });
+    this.#writeQueue = operation.catch(() => undefined);
+    return operation;
+  }
+
+  async setYouTubeConnectionVerification(
+    videoId,
+    updatedBy,
+    updatedByIdentity = updatedBy,
+    status,
+  ) {
+    if (
+      !videoIdPattern.test(videoId) ||
+      !validRoles.has(updatedBy) ||
+      !isValidActorIdentity(updatedByIdentity) ||
+      ![
+        "unverified",
+        "live",
+        "not_live",
+        "upcoming",
+        "ended",
+        "unavailable",
+      ].includes(status)
+    ) {
+      throw new Error("The shared YouTube verification update is invalid.");
+    }
+
+    const operation = this.#writeQueue.then(async () => {
+      const state = await this.#readState();
+      if (!state.connection || state.connection.videoId !== videoId) {
+        throw new Error("The YouTube connection changed during verification.");
+      }
+
+      const now = new Date().toISOString();
+      const connection = {
+        ...state.connection,
+        status,
+        verifiedAt: status === "live" ? now : null,
+        ...(status === "ended"
+          ? {}
+          : { verificationSource: "youtube-data-api" }),
+        updatedAt: now,
+        updatedBy,
+        updatedByIdentity,
+        action: `youtube.connection.${status}`,
+      };
       state.connection = connection;
       state.audit.push(connection);
       state.audit = state.audit.slice(-500);
@@ -248,12 +364,13 @@ export class LiveRoomStore {
 
     const operation = this.#writeQueue.then(async () => {
       const state = await this.#readState();
-      if (!state.connection || state.connection.status !== "live") {
+      if (!state.connection || state.connection.status === "ended") {
         return state.connection ? publicConnection(state.connection) : null;
       }
       const connection = {
         ...state.connection,
         status: "ended",
+        verifiedAt: null,
         updatedAt: new Date().toISOString(),
         updatedBy,
         updatedByIdentity,
@@ -328,9 +445,15 @@ function isValidConnectionRecord(record) {
     typeof record.updatedAt === "string" &&
     !Number.isNaN(Date.parse(record.updatedAt)) &&
     (record.status === undefined ||
-      ["live", "ended", "unverified", "unavailable", "reconnecting"].includes(
-        record.status,
-      )) &&
+      [
+        "live",
+        "ended",
+        "not_live",
+        "upcoming",
+        "unverified",
+        "unavailable",
+        "reconnecting",
+      ].includes(record.status)) &&
     (record.verifiedAt === undefined ||
       record.verifiedAt === null ||
       (typeof record.verifiedAt === "string" &&
@@ -349,6 +472,7 @@ function createOfflineSession() {
     sessionId: null,
     videoId: null,
     status: "offline",
+    isPaused: false,
     startedAt: null,
     endedAt: null,
     updatedAt: null,
@@ -360,7 +484,8 @@ function isValidSessionRecord(record) {
   if (
     typeof record !== "object" ||
     record === null ||
-    (record.status !== "live" && record.status !== "offline")
+    (record.status !== "live" && record.status !== "offline") ||
+    (record.isPaused !== undefined && typeof record.isPaused !== "boolean")
   ) {
     return false;
   }
@@ -399,7 +524,10 @@ function isValidSessionAuditRecord(record) {
   return (
     typeof record === "object" &&
     record !== null &&
-    (record.status === "live" || record.status === "offline") &&
+    (record.status === "live" ||
+      record.status === "offline" ||
+      record.status === "paused" ||
+      record.status === "resumed") &&
     typeof record.sessionId === "string" &&
     sessionIdPattern.test(record.sessionId) &&
     typeof record.updatedAt === "string" &&
@@ -435,12 +563,21 @@ function isValidHistoryRecord(record) {
 
 function publicConnection(connection) {
   const publicValue = { ...connection };
+  const verifiedLive =
+    connection.status === "live" &&
+    connection.verificationSource === "youtube-data-api" &&
+    typeof connection.verifiedAt === "string" &&
+    !Number.isNaN(Date.parse(connection.verifiedAt));
+  delete publicValue.verificationSource;
   delete publicValue.updatedByIdentity;
   delete publicValue.action;
   return {
     ...publicValue,
-    status: connection.status ?? "unverified",
-    verifiedAt: connection.verifiedAt ?? null,
+    status:
+      connection.status === "live" && !verifiedLive
+        ? "unverified"
+        : connection.status ?? "unverified",
+    verifiedAt: verifiedLive ? connection.verifiedAt : null,
   };
 }
 

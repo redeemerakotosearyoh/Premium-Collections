@@ -1,5 +1,8 @@
 import { useEffect, useRef } from "react";
 import {
+  buildYouTubeEmbedUrl,
+} from "./youtubeLiveUrl";
+import {
   getYouTubePlaybackMessage,
   type YouTubePlaybackState,
 } from "./youtubePlayback";
@@ -8,29 +11,57 @@ import {
   type YouTubePlayer,
 } from "./youtubeIframeApi";
 
+const playerReadyTimeoutMs = 15_000;
+
 type YouTubeLivePlayerProps = {
   videoId: string;
   title: string;
   className?: string;
+  remotePauseState?: boolean;
   onStatusChange?: (state: YouTubePlaybackState) => void;
+  onPlayerReady?: (player: YouTubePlayer | null) => void;
 };
 
 export function YouTubeLivePlayer({
   videoId,
   title,
   className,
+  remotePauseState,
   onStatusChange,
+  onPlayerReady,
 }: YouTubeLivePlayerProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const statusCallbackRef = useRef(onStatusChange);
+  const playerReadyCallbackRef = useRef(onPlayerReady);
+  const playerRef = useRef<YouTubePlayer | null>(null);
+  const remotePauseStateRef = useRef<boolean | null>(null);
 
   useEffect(() => {
     statusCallbackRef.current = onStatusChange;
   }, [onStatusChange]);
 
   useEffect(() => {
+    playerReadyCallbackRef.current = onPlayerReady;
+  }, [onPlayerReady]);
+
+  useEffect(() => {
     let active = true;
     let player: YouTubePlayer | null = null;
+    let playerReady = false;
+    let playerFailed = false;
+    let readyTimeout: number | null = null;
+
+    const clearReadyTimeout = () => {
+      if (readyTimeout !== null) {
+        window.clearTimeout(readyTimeout);
+        readyTimeout = null;
+      }
+    };
+
+    statusCallbackRef.current?.({
+      status: "checking",
+      message: getYouTubePlaybackMessage("checking"),
+    });
 
     void loadYouTubeIframeApi()
       .then((api) => {
@@ -41,7 +72,17 @@ export function YouTubeLivePlayer({
 
         player = new api.Player(iframe, {
           events: {
-            onReady: () => {
+            onReady: ({ target }) => {
+              playerReady = true;
+              playerRef.current = target;
+              if (remotePauseStateRef.current === true) {
+                target.pauseVideo();
+              }
+              clearReadyTimeout();
+              if (!active) {
+                return;
+              }
+              playerReadyCallbackRef.current?.(target);
               statusCallbackRef.current?.({
                 status: "ready",
                 message: getYouTubePlaybackMessage("ready"),
@@ -64,6 +105,11 @@ export function YouTubeLivePlayer({
               });
             },
             onError: ({ data }) => {
+              playerFailed = true;
+              clearReadyTimeout();
+              if (!active) {
+                return;
+              }
               const unavailable = data === 100 || data === 101 || data === 150;
               const status = unavailable ? "unavailable" : "error";
               const message =
@@ -85,8 +131,23 @@ export function YouTubeLivePlayer({
             },
           },
         });
+        if (!playerReady && !playerFailed) {
+          readyTimeout = window.setTimeout(() => {
+            if (!active || playerReady || playerFailed) {
+              return;
+            }
+            playerFailed = true;
+            statusCallbackRef.current?.({
+              status: "error",
+              message:
+                "The YouTube player did not respond. Check browser access and whether embedding is allowed, then retry.",
+            });
+          }, playerReadyTimeoutMs);
+        }
       })
       .catch((error: unknown) => {
+        playerFailed = true;
+        clearReadyTimeout();
         if (active) {
           statusCallbackRef.current?.({
             status: "error",
@@ -100,21 +161,32 @@ export function YouTubeLivePlayer({
 
     return () => {
       active = false;
+      clearReadyTimeout();
+      playerRef.current = null;
+      playerReadyCallbackRef.current?.(null);
       player?.destroy();
     };
   }, [videoId]);
 
-  const iframeUrl = new URL(
-    `/embed/${encodeURIComponent(videoId)}`,
-    "https://www.youtube-nocookie.com",
-  );
-  iframeUrl.search = new URLSearchParams({
-    enablejsapi: "1",
-    origin: window.location.origin,
-    playsinline: "1",
-    controls: "1",
-    rel: "0",
-  }).toString();
+  useEffect(() => {
+    if (remotePauseState === undefined) {
+      return;
+    }
+    const previousState = remotePauseStateRef.current;
+    remotePauseStateRef.current = remotePauseState;
+    if (!playerRef.current) return;
+
+    if (remotePauseState && previousState !== true) {
+      playerRef.current.pauseVideo();
+    } else if (
+      !remotePauseState &&
+      previousState === true
+    ) {
+      playerRef.current.playVideo();
+    }
+  }, [remotePauseState, videoId]);
+
+  const iframeUrl = buildYouTubeEmbedUrl(videoId, window.location.origin);
 
   return (
     <iframe
@@ -123,7 +195,7 @@ export function YouTubeLivePlayer({
       allowFullScreen
       ref={iframeRef}
       referrerPolicy="strict-origin-when-cross-origin"
-      src={iframeUrl.toString()}
+      src={iframeUrl}
       style={{ position: "absolute", inset: 0, width: "100%", height: "100%", border: 0 }}
       title={title}
     />

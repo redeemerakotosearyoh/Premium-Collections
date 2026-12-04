@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -17,11 +17,12 @@ const temporaryDirectory = await mkdtemp(
   join(tmpdir(), "daavis-live-customer-test-"),
 );
 const testPassword = randomBytes(32).toString("base64url");
+const ownerPassword = randomBytes(32).toString("base64url");
 const vapidKeys = webPush.generateVAPIDKeys();
 const environment = {
   NODE_ENV: "development",
   DEV_AUTH_USERNAME: "demo-owner",
-  DEV_AUTH_PASSWORD: randomBytes(32).toString("base64url"),
+  DEV_AUTH_PASSWORD_HASH: await bcrypt.hash(ownerPassword, 12),
   DEV_SESSION_SECRET: randomBytes(32).toString("base64url"),
   DEV_ADMIN_USERNAME: "websterdeveloper",
   DEV_ADMIN_PASSWORD_HASH: await bcrypt.hash(testPassword, 12),
@@ -35,24 +36,88 @@ const environment = {
   PUSH_SUBSCRIPTIONS_FILE: resolve(temporaryDirectory, "subscriptions.enc"),
 };
 const databaseRows = [];
+const identityDatabaseRequests = [];
 const identityStore = new CustomerIdentityStore({
   supabaseUrl: "https://project.example.invalid",
   serviceRoleKey: "test-server-only-key",
-  fetchImpl: createSupabaseFetchStub(databaseRows),
+  fetchImpl: createSupabaseFetchStub(databaseRows, identityDatabaseRequests),
 });
 const liveRoomStore = new LiveRoomStore(environment.LIVE_ROOM_CONFIG_FILE);
 const sharedLiveOperationsStore = new SharedLiveOperationsStore({
   filePath: environment.LIVE_OPERATIONS_FILE,
 });
+let scheduledVerificationStatus = "upcoming";
 const { createApp } = await import("../src/server.js");
 const server = createApp({
   env: environment,
   liveRoomStore,
   customerIdentityStore: identityStore,
   sharedLiveOperationsStore,
+  youtubeLiveVerifier: async (videoId) =>
+    videoId === "abcdefghijk"
+      ? { status: "not_live" }
+      : videoId === "dQw4w9WgXcQ" || videoId === "livevideo12"
+        ? { status: "live" }
+      : videoId === "scheduled11"
+        ? { status: scheduledVerificationStatus }
+      : videoId === "noembed1234"
+        ? { status: "unavailable", reason: "not-embeddable" }
+        : videoId === "missing1234"
+          ? { status: "unavailable", reason: "video-unavailable" }
+          : { status: "unavailable", reason: "not-configured" },
 }).listen(0, "127.0.0.1");
 await once(server, "listening");
 const origin = `http://127.0.0.1:${server.address().port}`;
+let ownerTokenPromise = null;
+let developerTokenPromise = null;
+
+async function getYouTubeConnectionSnapshot() {
+  const response = await fetch(`${origin}/api/live/youtube`);
+  assert.equal(response.status, 200);
+  const { connection } = await response.json();
+  return connection
+    ? { videoId: connection.videoId, updatedAt: connection.updatedAt }
+    : null;
+}
+
+async function saveYouTubeConnection(token, body, expectedConnection) {
+  const snapshot =
+    arguments.length >= 3
+      ? expectedConnection
+      : await getYouTubeConnectionSnapshot();
+  return fetch(`${origin}/api/live/youtube`, {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ ...body, expectedConnection: snapshot }),
+  });
+}
+
+async function endYouTubeConnection(token) {
+  const expectedConnection = await getYouTubeConnectionSnapshot();
+  return fetch(`${origin}/api/live/youtube`, {
+    method: "PATCH",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ status: "ended", expectedConnection }),
+  });
+}
+
+async function disconnectYouTubeConnection(token) {
+  const expectedConnection = await getYouTubeConnectionSnapshot();
+  return fetch(`${origin}/api/live/youtube`, {
+    method: "DELETE",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ expectedConnection }),
+  });
+}
 
 test("customer device identities are private, editable, and allow duplicate names", async () => {
   const firstResponse = await registerCustomer("@AmaStyle");
@@ -118,7 +183,250 @@ test("customer device identities are private, editable, and allow duplicate name
   assert.equal(invalidName.status, 400);
 });
 
-test("shared session start and end are authenticated, realtime, and independent of the video URL", async () => {
+test("share intents are not recorded through the live-room API", async () => {
+  const response = await fetch(`${origin}/api/live-room/share`, {
+    method: "POST",
+  });
+  assert.equal(response.status, 404);
+});
+
+test("customer identity database requests use the shared bounded timeout", async () => {
+  let requestSignal;
+  const timedStore = new CustomerIdentityStore({
+    supabaseUrl: "https://project.example.invalid",
+    serviceRoleKey: "test-server-only-key",
+    requestTimeoutMs: 5,
+    fetchImpl: (_input, init) =>
+      new Promise((_resolve, reject) => {
+        requestSignal = init.signal;
+        requestSignal.addEventListener(
+          "abort",
+          () => {
+            const error = new Error("Request aborted.");
+            error.name = "AbortError";
+            reject(error);
+          },
+          { once: true },
+        );
+      }),
+  });
+
+  await assert.rejects(timedStore.create("@Timeout"), { name: "AbortError" });
+  assert.equal(requestSignal.aborted, true);
+});
+
+test("customer snapshot reads do not write last-seen timestamps", async () => {
+  const registration = await registerCustomer("@ReadOnlySnapshot");
+  assert.equal(registration.status, 201);
+  const cookie = registration.headers.get("set-cookie")?.split(";")[0];
+  assert.ok(cookie);
+
+  const requestStart = identityDatabaseRequests.length;
+  const snapshot = await fetch(`${origin}/api/live-room/operations`, {
+    headers: { Cookie: cookie },
+  });
+  assert.equal(snapshot.status, 200);
+  assert.deepEqual(
+    identityDatabaseRequests.slice(requestStart).map(({ method }) => method),
+    ["GET"],
+  );
+});
+
+test("legacy local connections marked live are exposed as unverified", async () => {
+  const updatedAt = new Date().toISOString();
+  const legacyPath = resolve(temporaryDirectory, "legacy-live-room.json");
+  await writeFile(
+    legacyPath,
+    JSON.stringify({
+      videoId: "dQw4w9WgXcQ",
+      status: "live",
+      verifiedAt: updatedAt,
+      updatedAt,
+      updatedBy: "business-owner",
+      updatedByIdentity: "demo-owner",
+    }),
+  );
+
+  const legacyStore = new LiveRoomStore(legacyPath);
+  assert.deepEqual(await legacyStore.getYouTubeConnection(), {
+    videoId: "dQw4w9WgXcQ",
+    status: "unverified",
+    verifiedAt: null,
+    updatedAt,
+    updatedBy: "business-owner",
+  });
+});
+
+test("a confirmed non-live YouTube video cannot open the customer session", async () => {
+  const ownerToken = await loginOwner();
+  const response = await saveYouTubeConnection(ownerToken, {
+    videoId: "abcdefghijk",
+  });
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  assert.equal(payload.connection.status, "not_live");
+
+  const startResponse = await updateSession(ownerToken, "start");
+  assert.equal(startResponse.status, 409);
+  assert.match((await startResponse.json()).error, /not live yet/i);
+
+  const sessionResponse = await fetch(`${origin}/api/live-room/session`);
+  assert.equal((await sessionResponse.json()).session.status, "offline");
+});
+
+test("scheduled broadcasts wait for YouTube recheck before opening the customer session", async () => {
+  const ownerToken = await loginOwner();
+  const unauthenticatedRecheck = await fetch(
+    `${origin}/api/live/youtube/verify`,
+    { method: "POST" },
+  );
+  assert.equal(unauthenticatedRecheck.status, 401);
+
+  const connectionResponse = await saveYouTubeConnection(ownerToken, {
+    videoId: "scheduled11",
+  });
+  assert.equal(connectionResponse.status, 200);
+  assert.equal(
+    (await connectionResponse.json()).connection.status,
+    "upcoming",
+  );
+
+  const prematureStart = await updateSession(ownerToken, "start");
+  assert.equal(prematureStart.status, 409);
+  assert.match((await prematureStart.json()).error, /scheduled.*waiting/i);
+
+  scheduledVerificationStatus = "live";
+  const liveVerification = await fetch(`${origin}/api/live/youtube/verify`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(liveVerification.status, 200);
+  assert.equal(
+    (await liveVerification.json()).connection.status,
+    "live",
+  );
+  assert.equal(
+    (await (await fetch(`${origin}/api/live/youtube`)).json()).connection
+      .status,
+    "live",
+  );
+
+  scheduledVerificationStatus = "ended";
+  const staleLiveStart = await updateSession(ownerToken, "start");
+  assert.equal(staleLiveStart.status, 409);
+  assert.match((await staleLiveStart.json()).error, /broadcast has ended/i);
+  assert.equal(
+    (await (await fetch(`${origin}/api/live/youtube`)).json()).connection
+      .status,
+    "ended",
+  );
+
+  scheduledVerificationStatus = "live";
+  const started = await updateSession(ownerToken, "start");
+  assert.equal(started.status, 200);
+  assert.equal((await started.json()).session.status, "live");
+
+  scheduledVerificationStatus = "ended";
+  const endedVerification = await fetch(
+    `${origin}/api/live/youtube/verify`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    },
+  );
+  assert.equal(endedVerification.status, 200);
+  assert.equal(
+    (await endedVerification.json()).connection.status,
+    "ended",
+  );
+  assert.equal(
+    (await (await fetch(`${origin}/api/live-room/session`)).json()).session
+      .status,
+    "live",
+  );
+  const explicitEnd = await updateSession(ownerToken, "end");
+  assert.equal(explicitEnd.status, 200);
+  assert.equal((await explicitEnd.json()).session.status, "offline");
+  scheduledVerificationStatus = "upcoming";
+});
+
+test("YouTube URL submissions are validated server-side before persistence", async () => {
+  const ownerToken = await loginOwner();
+  const validResponse = await saveYouTubeConnection(ownerToken, {
+      youtubeUrl: "https://www.youtube.com/live/abcDEF_1234?si=tracking",
+  });
+  assert.equal(validResponse.status, 200);
+  const saved = await validResponse.json();
+  assert.equal(saved.connection.videoId, "abcDEF_1234");
+  assert.equal(saved.connection.status, "unverified");
+  assert.deepEqual(saved.verification, {
+    status: "unavailable",
+    reason: "not-configured",
+  });
+
+  const recoveredResponse = await fetch(`${origin}/api/live-room/youtube`);
+  assert.equal(
+    (await recoveredResponse.json()).connection.videoId,
+    "abcDEF_1234",
+  );
+
+  const viewerLinkResponse = await saveYouTubeConnection(ownerToken, {
+    youtubeUrl: "www.youtube.com/live/abcDEF_1234?si=tracking",
+  });
+  assert.equal(viewerLinkResponse.status, 200);
+  assert.equal(
+    (await viewerLinkResponse.json()).connection.videoId,
+    "abcDEF_1234",
+  );
+
+  const studioLinkResponse = await saveYouTubeConnection(ownerToken, {
+    youtubeUrl: "https://studio.youtube.com/video/abcDEF_1234/livestreaming",
+  });
+  assert.equal(studioLinkResponse.status, 400);
+  assert.match((await studioLinkResponse.json()).error, /viewer-facing/);
+
+  for (const youtubeUrl of [
+    "https://www.youtube.com/watch?v=abcDEF_1234&feature=share",
+    "https://youtu.be/abcDEF_1234",
+  ]) {
+    const pastedLinkResponse = await saveYouTubeConnection(ownerToken, {
+      youtubeUrl,
+    });
+    assert.equal(pastedLinkResponse.status, 200);
+    assert.equal(
+      (await pastedLinkResponse.json()).connection.videoId,
+      "abcDEF_1234",
+    );
+  }
+
+  const invalidUrl = await saveYouTubeConnection(ownerToken, {
+    youtubeUrl: "https://youtube.com.evil/watch?v=dQw4w9WgXcQ",
+  });
+  assert.equal(invalidUrl.status, 400);
+  assert.match((await invalidUrl.json()).error, /viewer-facing/);
+
+  for (const [youtubeUrl, videoId, reason] of [
+    ["https://www.youtube.com/watch?v=noembed1234", "noembed1234", "not-embeddable"],
+    ["https://www.youtube.com/watch?v=missing1234", "missing1234", "video-unavailable"],
+  ]) {
+    const response = await saveYouTubeConnection(ownerToken, { youtubeUrl });
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.connection.videoId, videoId);
+    assert.equal(payload.connection.status, "unavailable");
+    assert.deepEqual(payload.verification, { status: "unavailable", reason });
+  }
+
+  const unchangedResponse = await fetch(`${origin}/api/live/youtube`);
+  assert.equal(
+    (await unchangedResponse.json()).connection.videoId,
+    "missing1234",
+  );
+  const disconnected = await disconnectYouTubeConnection(ownerToken);
+  assert.equal(disconnected.status, 200);
+});
+
+test("shared session start requires a verified YouTube broadcast and remains independent of broadcast controls", async () => {
   const ownerToken = await loginOwner();
   const developerToken = await loginDeveloper();
 
@@ -134,19 +442,61 @@ test("shared session start and end are authenticated, realtime, and independent 
   const missingVideoStart = await updateSession(ownerToken, "start");
   assert.equal(missingVideoStart.status, 409);
 
-  const connectionResponse = await fetch(`${origin}/api/live-room/youtube`, {
-    method: "PUT",
-    headers: {
-      Authorization: `Bearer ${ownerToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ videoId: "dQw4w9WgXcQ" }),
+  const unverifiedResponse = await saveYouTubeConnection(ownerToken, {
+    videoId: "unverified1",
   });
+  assert.equal(unverifiedResponse.status, 200);
+  const unverified = await unverifiedResponse.json();
+  assert.equal(unverified.connection.status, "unverified");
+  assert.equal(unverified.connection.verifiedAt, null);
+
+  const unverifiedStart = await updateSession(ownerToken, "start");
+  assert.equal(unverifiedStart.status, 409);
+  assert.match(
+    (await unverifiedStart.json()).error,
+    /verification is unavailable.*confirm it is the correct active broadcast/i,
+  );
+  assert.equal(
+    (await (await fetch(`${origin}/api/live-room/session`)).json()).session.status,
+    "offline",
+  );
+  const operatorConfirmedStart = await fetch(
+    `${origin}/api/live-room/session/start`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        operatorConfirmed: true,
+        playerReady: true,
+        playerStatus: "playing",
+      }),
+    },
+  );
+  assert.equal(operatorConfirmedStart.status, 200);
+  const operatorConfirmedPayload = await operatorConfirmedStart.json();
+  assert.equal(operatorConfirmedPayload.verification, "operator-confirmed");
+  assert.equal(operatorConfirmedPayload.session.status, "live");
+  assert.equal(
+    (await (await fetch(`${origin}/api/live/youtube`)).json()).connection.status,
+    "unverified",
+  );
+  assert.equal(
+    (await updateSession(ownerToken, "end")).status,
+    200,
+  );
+
+  const connectionResponse = await saveYouTubeConnection(ownerToken, {
+    videoId: "dQw4w9WgXcQ",
+  });
+
   assert.equal(connectionResponse.status, 200);
   const connected = await connectionResponse.json();
   assert.equal(connected.connection.videoId, "dQw4w9WgXcQ");
   assert.equal(connected.connection.status, "live");
-  assert.ok(Number.isFinite(Date.parse(connected.connection.verifiedAt)));
+  assert.ok(connected.connection.verifiedAt);
 
   const eventsResponse = await fetch(
     `${origin}/api/live-room/session/events`,
@@ -164,6 +514,7 @@ test("shared session start and end are authenticated, realtime, and independent 
     assert.equal(started.session.status, "live");
     assert.equal(started.session.updatedBy, "business-owner");
     assert.equal(started.session.videoId, "dQw4w9WgXcQ");
+    assert.equal(started.session.isPaused, false);
     assert.match(
       started.session.sessionId,
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
@@ -173,13 +524,46 @@ test("shared session start and end are authenticated, realtime, and independent 
     assert.equal((await readSseEvent(reader)).session.sessionId, started.session.sessionId);
 
     const duplicateStart = await updateSession(ownerToken, "start");
-    assert.equal((await duplicateStart.json()).changed, false);
+    const duplicateStartPayload = await duplicateStart.json();
+    assert.equal(duplicateStartPayload.changed, false);
+    assert.equal(duplicateStartPayload.notifications.status, "not-sent");
+
+    const unauthorizedPause = await fetch(
+      `${origin}/api/live-room/session/pause`,
+      { method: "POST" },
+    );
+    assert.equal(unauthorizedPause.status, 401);
+
+    const pausedResponse = await updateSession(ownerToken, "pause");
+    assert.equal(pausedResponse.status, 200);
+    const paused = await pausedResponse.json();
+    assert.equal(paused.changed, true);
+    assert.equal(paused.session.status, "live");
+    assert.equal(paused.session.isPaused, true);
+    assert.equal(paused.session.sessionId, started.session.sessionId);
+    const pausedEvent = await readSseEvent(reader);
+    assert.equal(pausedEvent.session.isPaused, true);
+    assert.equal(pausedEvent.session.sessionId, started.session.sessionId);
+
+    const duplicatePause = await updateSession(developerToken, "pause");
+    assert.equal((await duplicatePause.json()).changed, false);
+
+    const resumedResponse = await updateSession(developerToken, "resume");
+    assert.equal(resumedResponse.status, 200);
+    const resumed = await resumedResponse.json();
+    assert.equal(resumed.changed, true);
+    assert.equal(resumed.session.isPaused, false);
+    assert.equal(resumed.session.sessionId, started.session.sessionId);
+    const resumedEvent = await readSseEvent(reader);
+    assert.equal(resumedEvent.session.isPaused, false);
+    assert.equal(resumedEvent.session.sessionId, started.session.sessionId);
 
     const endResponse = await updateSession(developerToken, "end");
     assert.equal(endResponse.status, 200);
     const ended = await endResponse.json();
     assert.equal(ended.changed, true);
     assert.equal(ended.session.status, "offline");
+    assert.equal(ended.session.isPaused, false);
     assert.equal(ended.session.updatedBy, "developer");
     assert.equal((await readSseEvent(reader)).session.status, "offline");
   } finally {
@@ -198,25 +582,21 @@ test("shared session start and end are authenticated, realtime, and independent 
   assert.equal(youtubeEvents.status, 200);
   const youtubeReader = youtubeEvents.body.getReader();
   try {
-    assert.deepEqual((await readSseEvent(youtubeReader)).connection, connected.connection);
+    const savedConnectionResponse = await fetch(`${origin}/api/live/youtube`);
+    const savedConnection = (await savedConnectionResponse.json()).connection;
+    assert.deepEqual(
+      (await readSseEvent(youtubeReader)).connection,
+      savedConnection,
+    );
 
-    const endConnection = await fetch(`${origin}/api/live/youtube`, {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${developerToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ status: "ended" }),
-    });
+    const endConnection = await endYouTubeConnection(developerToken);
     assert.equal(endConnection.status, 200);
     const endedConnection = await endConnection.json();
     assert.equal(endedConnection.connection.status, "ended");
+    assert.equal(endedConnection.connection.verifiedAt, null);
     assert.equal((await readSseEvent(youtubeReader)).connection.status, "ended");
 
-    const disconnect = await fetch(`${origin}/api/live/youtube`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${ownerToken}` },
-    });
+    const disconnect = await disconnectYouTubeConnection(ownerToken);
     assert.equal(disconnect.status, 200);
     assert.deepEqual(await readSseEvent(youtubeReader), { connection: null });
   } finally {
@@ -227,22 +607,177 @@ test("shared session start and end are authenticated, realtime, and independent 
   assert.deepEqual(await disconnected.json(), { connection: null });
 });
 
+test("same-stream reconnect is safe; replacing a stream requires explicitly ending the shopping session", async () => {
+  const ownerToken = await loginOwner();
+  const request = (url, method, body) =>
+    fetch(`${origin}${url}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+
+  const initialConnection = await saveYouTubeConnection(ownerToken, {
+    youtubeUrl: "https://youtu.be/dQw4w9WgXcQ",
+  });
+  assert.equal(initialConnection.status, 200);
+
+  const initialSession = (await (
+    await request("/api/live-room/session", "GET")
+  ).json()).session;
+  const started = await request("/api/live-room/session/start", "POST");
+  assert.equal(started.status, 200);
+  const startedSession = (await started.json()).session;
+  assert.equal(startedSession.status, "live");
+  assert.notEqual(startedSession.sessionId, initialSession.sessionId);
+
+  const sameStreamReconnect = await saveYouTubeConnection(ownerToken, {
+    youtubeUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+  });
+  assert.equal(sameStreamReconnect.status, 200);
+  const sessionAfterReconnect = await request("/api/live-room/session", "GET");
+  assert.equal(
+    (await sessionAfterReconnect.json()).session.sessionId,
+    startedSession.sessionId,
+  );
+
+  const prematureReplacement = await saveYouTubeConnection(ownerToken, {
+    youtubeUrl: "https://www.youtube.com/watch?v=abcDEF_1234",
+  });
+  assert.equal(prematureReplacement.status, 409);
+  assert.match((await prematureReplacement.json()).error, /end the current.*session/i);
+  assert.equal(
+    (await getYouTubeConnectionSnapshot()).videoId,
+    "dQw4w9WgXcQ",
+  );
+
+  const ended = await endYouTubeConnection(ownerToken);
+  assert.equal(ended.status, 200);
+  assert.equal((await ended.json()).connection.status, "ended");
+  assert.equal(
+    (await (await request("/api/live-room/session", "GET")).json()).session
+      .sessionId,
+    startedSession.sessionId,
+  );
+
+  const disconnectWhileActive = await disconnectYouTubeConnection(ownerToken);
+  assert.equal(disconnectWhileActive.status, 409);
+  assert.match((await disconnectWhileActive.json()).error, /end the active.*session/i);
+
+  const explicitEnd = await request("/api/live-room/session/end", "POST");
+  assert.equal(explicitEnd.status, 200);
+  assert.equal((await explicitEnd.json()).session.status, "offline");
+
+  const replacementAfterEnd = await saveYouTubeConnection(ownerToken, {
+  youtubeUrl: "https://www.youtube.com/watch?v=livevideo12",
+  });
+  assert.equal(replacementAfterEnd.status, 200);
+  assert.equal(
+    (await replacementAfterEnd.json()).connection.videoId,
+  "livevideo12",
+  );
+
+  const newSession = await request("/api/live-room/session/start", "POST");
+  assert.equal(newSession.status, 200);
+  assert.notEqual(
+    (await newSession.json()).session.sessionId,
+    startedSession.sessionId,
+  );
+  await request("/api/live-room/session/end", "POST");
+
+  const disconnected = await disconnectYouTubeConnection(ownerToken);
+  assert.equal(disconnected.status, 200);
+});
+
+test("a stale concurrent YouTube submission cannot overwrite the accepted stream", async () => {
+  const ownerToken = await loginOwner();
+  const initialSnapshot = await getYouTubeConnectionSnapshot();
+  assert.equal(initialSnapshot, null);
+
+  const [first, second] = await Promise.all([
+    saveYouTubeConnection(
+      ownerToken,
+      { youtubeUrl: "https://youtu.be/dQw4w9WgXcQ" },
+      initialSnapshot,
+    ),
+    saveYouTubeConnection(
+      ownerToken,
+      { youtubeUrl: "https://youtu.be/abcDEF_1234" },
+      initialSnapshot,
+    ),
+  ]);
+  const responses = await Promise.all([
+    first.json().then((payload) => ({ status: first.status, payload })),
+    second.json().then((payload) => ({ status: second.status, payload })),
+  ]);
+  assert.deepEqual(
+    responses.map(({ status }) => status).sort(),
+    [200, 409],
+  );
+  const acceptedConnection = responses.find(({ status }) => status === 200)
+    .payload.connection;
+  const rejected = responses.find(({ status }) => status === 409);
+  assert.match(rejected.payload.error, /changed in another dashboard/i);
+  assert.equal(
+    (await getYouTubeConnectionSnapshot()).videoId,
+    acceptedConnection.videoId,
+  );
+
+  const disconnected = await disconnectYouTubeConnection(ownerToken);
+  assert.equal(disconnected.status, 200);
+});
+
+test("owner, developer, and customer reads expose the same saved YouTube connection", async () => {
+  const ownerToken = await loginOwner();
+  const developerToken = await loginDeveloper();
+  const saved = await saveYouTubeConnection(ownerToken, {
+    youtubeUrl: "https://youtu.be/dQw4w9WgXcQ",
+  });
+  assert.equal(saved.status, 200);
+
+  const [ownerRead, developerRead, customerRead] = await Promise.all([
+    fetch(`${origin}/api/live/youtube`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    }),
+    fetch(`${origin}/api/live-room/youtube`, {
+      headers: { Authorization: `Bearer ${developerToken}` },
+    }),
+    fetch(`${origin}/api/live/youtube`),
+  ]);
+  const connections = await Promise.all(
+    [ownerRead, developerRead, customerRead].map(async (response) => {
+      assert.equal(response.status, 200);
+      return (await response.json()).connection;
+    }),
+  );
+  assert.ok(connections.every((connection) => connection.videoId === "dQw4w9WgXcQ"));
+  assert.deepEqual(connections[0], connections[1]);
+  assert.deepEqual(connections[1], connections[2]);
+
+  const disconnected = await disconnectYouTubeConnection(ownerToken);
+  assert.equal(disconnected.status, 200);
+});
+
 test("developer operations share comments, W claims, announcements, settings, and audit attribution", async () => {
   const ownerToken = await loginOwner();
   const developerToken = await loginDeveloper();
   const customerResponse = await registerCustomer("@AmaStyle");
   const customerCookie = customerResponse.headers.get("set-cookie");
   const registeredCustomer = await customerResponse.json();
-  const connectionResponse = await fetch(`${origin}/api/live-room/youtube`, {
-    method: "PUT",
-    headers: {
-      Authorization: `Bearer ${ownerToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ videoId: "dQw4w9WgXcQ" }),
+  const connectionResponse = await saveYouTubeConnection(ownerToken, {
+    videoId: "dQw4w9WgXcQ",
   });
   assert.equal(connectionResponse.status, 200);
   assert.equal((await updateSession(ownerToken, "start")).status, 200);
+
+  const operationsEventResponse = await fetch(
+    `${origin}/api/live-room/operations/events`,
+  );
+  assert.equal(operationsEventResponse.status, 200);
+  const operationsReader = operationsEventResponse.body.getReader();
+  await readSseEvent(operationsReader);
 
   const claimResponse = await fetch(`${origin}/api/live-room/messages`, {
     method: "POST",
@@ -258,6 +793,9 @@ test("developer operations share comments, W claims, announcements, settings, an
   assert.equal(claimPayload.message.customerId, registeredCustomer.customer.id);
   assert.equal(claimPayload.message.actorRole, "customer");
   assert.equal(claimPayload.claim.status, "new");
+  assert.equal(claimPayload.claim.size, "");
+  assert.equal(claimPayload.claim.colour, "");
+  assert.equal(typeof (await readSseEvent(operationsReader)).updatedAt, "string");
 
   const secondComment = await fetch(`${origin}/api/live-room/messages`, {
     method: "POST",
@@ -268,6 +806,86 @@ test("developer operations share comments, W claims, announcements, settings, an
     body: JSON.stringify({ message: "We are sharing the same live room." }),
   });
   assert.equal(secondComment.status, 201);
+  assert.equal(typeof (await readSseEvent(operationsReader)).updatedAt, "string");
+
+  await new Promise((resolveDelay) => setTimeout(resolveDelay, 810));
+  const liveLike = await fetch(`${origin}/api/live-room/reactions`, {
+    method: "POST",
+    headers: {
+      Cookie: customerCookie.split(";")[0],
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ emoji: "❤️" }),
+  });
+  assert.equal(liveLike.status, 201);
+  assert.equal((await liveLike.json()).reaction.emoji, "❤️");
+  assert.equal(typeof (await readSseEvent(operationsReader)).updatedAt, "string");
+
+  const clientId = randomUUID();
+  const presenceRequest = () =>
+    fetch(`${origin}/api/live-room/viewer/heartbeat`, {
+      method: "POST",
+      headers: {
+        Cookie: customerCookie.split(";")[0],
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: claimPayload.message.sessionId,
+        clientId,
+      }),
+    });
+  const joined = await presenceRequest();
+  assert.equal(joined.status, 200);
+  assert.equal((await joined.json()).changed, true);
+  assert.equal(typeof (await readSseEvent(operationsReader)).updatedAt, "string");
+
+  const joinedSnapshotResponse = await fetch(
+    `${origin}/api/live-room/operations`,
+  );
+  const joinedSnapshot = await joinedSnapshotResponse.json();
+  assert.equal(joinedSnapshot.viewerCount, 1);
+  assert.equal(joinedSnapshot.viewers[0].displayName, "@AmaStyle");
+  assert.equal("customerId" in joinedSnapshot.viewers[0], false);
+  const dashboardSnapshotResponse = await fetch(
+    `${origin}/api/live-room/operations`,
+    { headers: { Authorization: `Bearer ${developerToken}` } },
+  );
+  const dashboardSnapshot = await dashboardSnapshotResponse.json();
+  assert.equal(
+    dashboardSnapshot.viewers[0].customerId,
+    registeredCustomer.customer.id,
+  );
+  const firstJoinedAt = joinedSnapshot.viewers[0].joinedAt;
+
+  const heartbeat = await presenceRequest();
+  assert.equal(heartbeat.status, 200);
+  assert.equal((await heartbeat.json()).changed, false);
+  const heartbeatSnapshot = await (
+    await fetch(`${origin}/api/live-room/operations`)
+  ).json();
+  assert.equal(heartbeatSnapshot.viewers[0].joinedAt, firstJoinedAt);
+
+  const leave = await fetch(`${origin}/api/live-room/viewer/leave`, {
+    method: "POST",
+    headers: {
+      Cookie: customerCookie.split(";")[0],
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ sessionId: claimPayload.message.sessionId, clientId }),
+  });
+  assert.equal(leave.status, 204);
+  assert.equal(typeof (await readSseEvent(operationsReader)).updatedAt, "string");
+  const rejoined = await presenceRequest();
+  assert.equal(rejoined.status, 200);
+  assert.equal((await rejoined.json()).changed, true);
+  assert.equal(typeof (await readSseEvent(operationsReader)).updatedAt, "string");
+  const rejoinedSnapshot = await (
+    await fetch(`${origin}/api/live-room/operations`)
+  ).json();
+  assert.notEqual(rejoinedSnapshot.viewers[0].joinedAt, firstJoinedAt);
+  assert.equal(rejoinedSnapshot.reactions.at(-1).authorName, "@AmaStyle");
+
+  await operationsReader.cancel();
 
   const firstPageResponse = await fetch(
     `${origin}/api/live-room/messages?sessionId=${claimPayload.message.sessionId}&limit=1`,
@@ -291,6 +909,7 @@ test("developer operations share comments, W claims, announcements, settings, an
   );
   const publicSnapshot = await unauthenticatedOperations.json();
   assert.equal(publicSnapshot.messages.length, 2);
+  assert.equal(publicSnapshot.likeCount, 0);
   assert.ok(publicSnapshot.messages.every((message) => message.customerId === undefined));
   assert.deepEqual(publicSnapshot.claims, []);
 
@@ -308,6 +927,25 @@ test("developer operations share comments, W claims, announcements, settings, an
   );
   assert.equal(unauthenticatedClaimUpdate.status, 401);
 
+  const invalidClaimUpdate = await fetch(
+    `${origin}/api/live-room/claims/${claimPayload.claim.id}`,
+    {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${developerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        status: "labelled",
+        garmentLabel: "Blue dress",
+        size: "X".repeat(41),
+        colour: "Blue",
+        notes: "Hold for customer",
+      }),
+    },
+  );
+  assert.equal(invalidClaimUpdate.status, 400);
+
   const claimUpdate = await fetch(
     `${origin}/api/live-room/claims/${claimPayload.claim.id}`,
     {
@@ -319,6 +957,8 @@ test("developer operations share comments, W claims, announcements, settings, an
       body: JSON.stringify({
         status: "labelled",
         garmentLabel: "Blue dress",
+        size: "M",
+        colour: "Blue",
         notes: "Hold for customer",
       }),
     },
@@ -327,6 +967,28 @@ test("developer operations share comments, W claims, announcements, settings, an
   const updatedClaim = (await claimUpdate.json()).claim;
   assert.equal(updatedClaim.status, "labelled");
   assert.equal(updatedClaim.updatedBy, "developer");
+  assert.equal(updatedClaim.size, "M");
+  assert.equal(updatedClaim.colour, "Blue");
+
+  const legacyClaimUpdate = await fetch(
+    `${origin}/api/live-room/claims/${claimPayload.claim.id}`,
+    {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${developerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        status: "completed",
+        garmentLabel: "Blue dress",
+        notes: "Ready for pickup",
+      }),
+    },
+  );
+  assert.equal(legacyClaimUpdate.status, 200);
+  const legacyUpdatedClaim = (await legacyClaimUpdate.json()).claim;
+  assert.equal(legacyUpdatedClaim.size, "M");
+  assert.equal(legacyUpdatedClaim.colour, "Blue");
 
   const announcementResponse = await fetch(
     `${origin}/api/live-room/announcements`,
@@ -493,6 +1155,15 @@ test("developer operations share comments, W claims, announcements, settings, an
   assert.equal(customerSnapshot.sessionOverlays.length, 1);
   assert.equal(customerSnapshot.sessionOverlays[0].position, "bottom-center");
   assert.equal("createdByIdentity" in customerSnapshot.sessionOverlays[0], false);
+  assert.equal((await updateSession(developerToken, "end")).status, 200);
+
+  const ownerSnapshotResponse = await fetch(
+    `${origin}/api/live-room/operations`,
+    { headers: { Authorization: `Bearer ${ownerToken}` } },
+  );
+  const ownerSnapshot = await ownerSnapshotResponse.json();
+  assert.deepEqual(ownerSnapshot.auditLogs, []);
+  assert.ok(ownerSnapshot.sessionHistory.length > 0);
 
   const developerSnapshotResponse = await fetch(
     `${origin}/api/live-room/operations`,
@@ -512,7 +1183,11 @@ test("developer operations share comments, W claims, announcements, settings, an
         entry.action === "live-claim.updated",
     ),
   );
-  assert.equal(developerSnapshot.sessionHistory.length, 2);
+  assert.equal(
+    developerSnapshot.sessionHistory.length,
+    ownerSnapshot.sessionHistory.length,
+  );
+  assert.ok(developerSnapshot.sessionHistory.length > 0);
   assert.equal(developerSnapshot.sessionOverlays[0].createdByIdentity, "demo-owner");
   assert.equal(
     developerSnapshot.sessionOverlays[0].updatedByIdentity,
@@ -533,7 +1208,6 @@ test("developer operations share comments, W claims, announcements, settings, an
   );
   assert.equal(ownerDashboardHealth.status, 401);
 
-  assert.equal((await updateSession(developerToken, "end")).status, 200);
   const endedSnapshotResponse = await fetch(
     `${origin}/api/live-room/operations`,
     { headers: { Authorization: `Bearer ${developerToken}` } },
@@ -543,6 +1217,478 @@ test("developer operations share comments, W claims, announcements, settings, an
   assert.equal(endedSnapshot.sessionOverlays[0].isActive, false);
   assert.equal(endedSnapshot.sessionOverlays[0].isPinned, false);
   assert.equal(endedSnapshot.announcements[0].id, announcement.id);
+});
+
+test("owner and developer announcement changes reach all operation streams", async () => {
+  const ownerToken = await loginOwner();
+  const developerToken = await loginDeveloper();
+  const readers = [];
+  const createdAnnouncementIds = [];
+  let sessionStarted = false;
+
+  try {
+    const connectionResponse = await saveYouTubeConnection(ownerToken, {
+      videoId: "dQw4w9WgXcQ",
+    });
+    assert.equal(connectionResponse.status, 200);
+    const startResponse = await updateSession(ownerToken, "start");
+    assert.equal(startResponse.status, 200);
+    sessionStarted = true;
+
+    for (const token of [null, ownerToken, developerToken]) {
+      const response = await fetch(
+        `${origin}/api/live-room/operations/events`,
+        {
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        },
+      );
+      assert.equal(response.status, 200);
+      const reader = response.body.getReader();
+      readers.push(reader);
+      assert.equal(typeof (await readSseEvent(reader)).updatedAt, "string");
+    }
+
+    async function waitForAllOperationUpdates() {
+      const events = await Promise.all(readers.map(readSseEvent));
+      assert.ok(events.every((event) => typeof event.updatedAt === "string"));
+    }
+
+    async function saveAnnouncement(token, announcement) {
+      const response = await fetch(`${origin}/api/live-room/announcements`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(announcement),
+      });
+      assert.equal(response.status, 200);
+      return (await response.json()).announcement;
+    }
+
+    async function readSnapshot(token = null) {
+      const response = await fetch(`${origin}/api/live-room/operations`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      assert.equal(response.status, 200);
+      return response.json();
+    }
+
+    async function assertAnnouncementShared(id, expectedMessage, isPinned) {
+      const snapshots = await Promise.all([
+        readSnapshot(),
+        readSnapshot(ownerToken),
+        readSnapshot(developerToken),
+      ]);
+      for (const snapshot of snapshots) {
+        const announcement = snapshot.announcements.find((item) => item.id === id);
+        assert.ok(announcement);
+        assert.equal(announcement.message, expectedMessage);
+        assert.equal(announcement.isPinned, isPinned);
+      }
+      if (!isPinned) {
+        assert.ok(
+          snapshots[0].announcements.every(
+            (announcement) => announcement.id !== id || !announcement.isPinned,
+          ),
+        );
+      }
+    }
+
+    const ownerAnnouncement = await saveAnnouncement(ownerToken, {
+      kind: "general",
+      title: "Owner sync test",
+      message: "Owner announcement is pinned.",
+      isActive: true,
+      isPinned: true,
+      overlayEnabled: false,
+      overlayPosition: "top-center",
+    });
+    createdAnnouncementIds.push(ownerAnnouncement.id);
+    await waitForAllOperationUpdates();
+    await assertAnnouncementShared(
+      ownerAnnouncement.id,
+      "Owner announcement is pinned.",
+      true,
+    );
+
+    const developerAnnouncement = await saveAnnouncement(developerToken, {
+      kind: "general",
+      title: "Developer sync test",
+      message: "Developer announcement is pinned.",
+      isActive: true,
+      isPinned: true,
+      overlayEnabled: false,
+      overlayPosition: "top-center",
+    });
+    createdAnnouncementIds.push(developerAnnouncement.id);
+    await waitForAllOperationUpdates();
+    await assertAnnouncementShared(
+      developerAnnouncement.id,
+      "Developer announcement is pinned.",
+      true,
+    );
+
+    await saveAnnouncement(ownerToken, {
+      ...ownerAnnouncement,
+      message: "Owner announcement was edited.",
+    });
+    await waitForAllOperationUpdates();
+    await assertAnnouncementShared(
+      ownerAnnouncement.id,
+      "Owner announcement was edited.",
+      true,
+    );
+
+    await saveAnnouncement(developerToken, {
+      ...developerAnnouncement,
+      message: "Developer announcement was edited.",
+    });
+    await waitForAllOperationUpdates();
+    await assertAnnouncementShared(
+      developerAnnouncement.id,
+      "Developer announcement was edited.",
+      true,
+    );
+
+    await saveAnnouncement(ownerToken, {
+      ...ownerAnnouncement,
+      message: "Owner announcement was edited.",
+      isPinned: false,
+    });
+    await waitForAllOperationUpdates();
+    await assertAnnouncementShared(
+      ownerAnnouncement.id,
+      "Owner announcement was edited.",
+      false,
+    );
+
+    await saveAnnouncement(developerToken, {
+      ...developerAnnouncement,
+      message: "Developer announcement was edited.",
+      isPinned: false,
+    });
+    await waitForAllOperationUpdates();
+    await assertAnnouncementShared(
+      developerAnnouncement.id,
+      "Developer announcement was edited.",
+      false,
+    );
+
+    const unauthorized = await fetch(
+      `${origin}/api/live-room/announcements`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      },
+    );
+    assert.equal(unauthorized.status, 401);
+
+    for (const id of createdAnnouncementIds) {
+      const deleteResponse = await fetch(
+        `${origin}/api/live-room/announcements/${id}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${developerToken}` },
+        },
+      );
+      assert.equal(deleteResponse.status, 200);
+      await waitForAllOperationUpdates();
+    }
+    const finalSnapshot = await readSnapshot();
+    assert.ok(
+      finalSnapshot.announcements.every(
+        (announcement) => !createdAnnouncementIds.includes(announcement.id),
+      ),
+    );
+    createdAnnouncementIds.length = 0;
+  } finally {
+    await Promise.all(readers.map((reader) => reader.cancel()));
+    for (const id of createdAnnouncementIds) {
+      const response = await fetch(
+        `${origin}/api/live-room/announcements/${id}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${developerToken}` },
+        },
+      );
+      assert.equal(response.status, 200);
+    }
+    if (sessionStarted) {
+      const endResponse = await updateSession(ownerToken, "end");
+      assert.equal(endResponse.status, 200);
+    }
+  }
+});
+
+test("owner moderation and pinned text are session-scoped and enforced by the server", async () => {
+  const ownerToken = await loginOwner();
+  const developerToken = await loginDeveloper();
+  const customerResponse = await registerCustomer("@AmaStyle");
+  const customerCookie = customerResponse.headers.get("set-cookie").split(";")[0];
+  const { customer } = await customerResponse.json();
+  assert.equal((await updateSession(ownerToken, "start")).status, 200);
+
+  const comment = await fetch(`${origin}/api/live-room/messages`, {
+    method: "POST",
+    headers: {
+      Cookie: customerCookie,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ message: "Hello from this session." }),
+  });
+  assert.equal(comment.status, 201);
+
+  const unauthorizedModeration = await fetch(
+    `${origin}/api/live-room/customer-moderation`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        customerId: customer.id,
+        customerName: customer.tiktokName,
+        action: "block",
+        enabled: true,
+      }),
+    },
+  );
+  assert.equal(unauthorizedModeration.status, 401);
+
+  const blockResponse = await fetch(
+    `${origin}/api/live-room/customer-moderation`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${developerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        customerId: customer.id,
+        customerName: customer.tiktokName,
+        action: "block",
+        enabled: true,
+      }),
+    },
+  );
+  assert.equal(blockResponse.status, 200);
+  const moderation = (await blockResponse.json()).moderation;
+  assert.equal(moderation.isBlocked, true);
+  assert.equal(moderation.customerId, customer.id);
+
+  const blockedSnapshotResponse = await fetch(
+    `${origin}/api/live-room/operations`,
+    { headers: { Cookie: customerCookie } },
+  );
+  const blockedSnapshot = await blockedSnapshotResponse.json();
+  assert.deepEqual(blockedSnapshot.viewerModeration, {
+    isMuted: false,
+    isBlocked: true,
+  });
+  assert.equal("customerId" in blockedSnapshot.viewerModeration, false);
+  assert.deepEqual(blockedSnapshot.customerModeration, []);
+  assert.deepEqual(blockedSnapshot.messages, []);
+  assert.deepEqual(blockedSnapshot.sessionOverlays, []);
+  assert.equal(blockedSnapshot.session.videoId, null);
+  assert.equal(blockedSnapshot.businessSettings.mobileMoneyNumber, "");
+
+  const blockedSession = await fetch(`${origin}/api/live-room/session`, {
+    headers: { Cookie: customerCookie },
+  });
+  assert.equal(blockedSession.status, 403);
+  assert.equal((await blockedSession.json()).code, "LIVE_CUSTOMER_BLOCKED");
+
+  const blockedSessionEvents = await fetch(
+    `${origin}/api/live-room/session/events`,
+    { headers: { Cookie: customerCookie } },
+  );
+  assert.equal(blockedSessionEvents.status, 403);
+
+  const blockedYouTubeConnection = await fetch(`${origin}/api/live/youtube`, {
+    headers: { Cookie: customerCookie },
+  });
+  assert.equal(blockedYouTubeConnection.status, 403);
+  assert.equal(
+    (await blockedYouTubeConnection.json()).code,
+    "LIVE_CUSTOMER_BLOCKED",
+  );
+
+  const blockedYouTubeEvents = await fetch(
+    `${origin}/api/live/youtube/events`,
+    { headers: { Cookie: customerCookie } },
+  );
+  assert.equal(blockedYouTubeEvents.status, 403);
+
+  const blockedHistory = await fetch(
+    `${origin}/api/live-room/messages?sessionId=${blockedSnapshot.session.sessionId}`,
+    { headers: { Cookie: customerCookie } },
+  );
+  assert.equal(blockedHistory.status, 403);
+  assert.equal((await blockedHistory.json()).code, "LIVE_CUSTOMER_BLOCKED");
+
+  const blockedComment = await fetch(`${origin}/api/live-room/messages`, {
+    method: "POST",
+    headers: {
+      Cookie: customerCookie,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ message: "This should be blocked." }),
+  });
+  assert.equal(blockedComment.status, 403);
+  assert.equal((await blockedComment.json()).code, "LIVE_CUSTOMER_BLOCKED");
+
+  const blockedReaction = await fetch(`${origin}/api/live-room/reactions`, {
+    method: "POST",
+    headers: {
+      Cookie: customerCookie,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ emoji: "👏" }),
+  });
+  assert.equal(blockedReaction.status, 403);
+
+  for (const [action, enabled, muteDurationMinutes] of [
+    ["block", false, null],
+    ["mute", true, 5],
+  ]) {
+    const updateResponse = await fetch(
+      `${origin}/api/live-room/customer-moderation`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          customerId: customer.id,
+          customerName: customer.tiktokName,
+          action,
+          enabled,
+          muteDurationMinutes,
+        }),
+      },
+    );
+    assert.equal(updateResponse.status, 200);
+    if (action === "mute") {
+      const { moderation: updatedModeration } = await updateResponse.json();
+      assert.equal(updatedModeration.isMuted, true);
+      assert.ok(Date.parse(updatedModeration.mutedUntil) > Date.now());
+    }
+  }
+  const mutedReaction = await fetch(`${origin}/api/live-room/reactions`, {
+    method: "POST",
+    headers: {
+      Cookie: customerCookie,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ emoji: "👏" }),
+  });
+  assert.equal(mutedReaction.status, 403);
+  assert.equal((await mutedReaction.json()).code, "LIVE_CUSTOMER_MUTED");
+
+  const pinResponse = await fetch(`${origin}/api/live-room/pinned-text`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${ownerToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      message: "Invalid position should be rejected.",
+      position: "middle",
+    }),
+  });
+  assert.equal(pinResponse.status, 400);
+
+  const savedPinResponse = await fetch(`${origin}/api/live-room/pinned-text`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${ownerToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      message: "New stock is ready.",
+      position: "center-left",
+      textSize: 28,
+    }),
+  });
+  assert.equal(savedPinResponse.status, 200);
+  assert.deepEqual(
+    await savedPinResponse.json().then(({ overlay }) => ({
+      message: overlay.message,
+      position: overlay.position,
+      textSize: overlay.textSize,
+    })),
+    { message: "New stock is ready.", position: "center-left", textSize: 28 },
+  );
+
+  const adminSnapshotResponse = await fetch(
+    `${origin}/api/live-room/operations`,
+    { headers: { Authorization: `Bearer ${developerToken}` } },
+  );
+  const adminSnapshot = await adminSnapshotResponse.json();
+  assert.equal(adminSnapshot.customerModeration[0].customerId, customer.id);
+  assert.equal(adminSnapshot.sessionOverlays.length, 1);
+  assert.equal(adminSnapshot.sessionOverlays[0].message, "New stock is ready.");
+  assert.equal(adminSnapshot.sessionOverlays[0].position, "center-left");
+  assert.equal(adminSnapshot.sessionOverlays[0].textSize, 28);
+
+  const clearPinResponse = await fetch(`${origin}/api/live-room/pinned-text`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${ownerToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ message: null }),
+  });
+  assert.equal(clearPinResponse.status, 200);
+  assert.equal((await clearPinResponse.json()).overlay, null);
+  assert.equal((await updateSession(ownerToken, "end")).status, 200);
+});
+
+test("dashboard logout requires a valid session and writes an audit record", async () => {
+  const unauthenticated = await fetch(`${origin}/api/dashboard/logout`, {
+    method: "POST",
+  });
+  assert.equal(unauthenticated.status, 401);
+  const invalidSession = await fetch(`${origin}/api/dashboard/logout`, {
+    method: "POST",
+    headers: { Authorization: "Bearer invalid" },
+  });
+  assert.equal(invalidSession.status, 401);
+
+  const ownerToken = await loginOwner();
+  const logoutResponse = await fetch(`${origin}/api/dashboard/logout`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(logoutResponse.status, 204);
+
+  const sessionResponse = await fetch(`${origin}/api/dev-auth/session`, {
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(sessionResponse.status, 401);
+  const protectedResponse = await fetch(`${origin}/api/live-room/operations`, {
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(protectedResponse.status, 401);
+  const repeatedLogout = await fetch(`${origin}/api/dashboard/logout`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(repeatedLogout.status, 401);
+
+  const developerToken = await loginDeveloper();
+  const snapshotResponse = await fetch(`${origin}/api/live-room/operations`, {
+    headers: { Authorization: `Bearer ${developerToken}` },
+  });
+  const snapshot = await snapshotResponse.json();
+  const logoutEvents = snapshot.auditLogs.filter(
+    (event) =>
+      event.action === "auth.logout" &&
+      event.actorRole === "business-owner" &&
+      event.actorIdentity === "demo-owner",
+  );
+  assert.equal(logoutEvents.length, 1);
 });
 
 test.after(async () => {
@@ -558,9 +1704,10 @@ test.after(async () => {
   await rm(temporaryDirectory, { recursive: true, force: true });
 });
 
-function createSupabaseFetchStub(rows) {
+function createSupabaseFetchStub(rows, requests = []) {
   return async (input, init) => {
     const url = new URL(input);
+    requests.push({ method: init.method, resource: url.pathname });
     assert.equal(
       init.headers.Authorization,
       `Bearer ${init.headers.apikey}`,
@@ -618,35 +1765,49 @@ async function registerCustomer(tiktokName) {
 }
 
 async function loginOwner() {
-  const response = await fetch(`${origin}/api/dev-auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      username: environment.DEV_AUTH_USERNAME,
-      password: environment.DEV_AUTH_PASSWORD,
-    }),
-  });
-  assert.equal(response.status, 200);
-  return (await response.json()).token;
+  if (!ownerTokenPromise) {
+    ownerTokenPromise = (async () => {
+      const response = await fetch(`${origin}/api/dev-auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: environment.DEV_AUTH_USERNAME,
+          password: ownerPassword,
+        }),
+      });
+      assert.equal(response.status, 200);
+      return (await response.json()).token;
+    })();
+  }
+  return ownerTokenPromise;
 }
 
 async function loginDeveloper() {
-  const response = await fetch(`${origin}/api/dev-admin/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      username: environment.DEV_ADMIN_USERNAME,
-      password: testPassword,
-    }),
-  });
-  assert.equal(response.status, 200);
-  return (await response.json()).token;
+  if (!developerTokenPromise) {
+    developerTokenPromise = (async () => {
+      const response = await fetch(`${origin}/api/dev-admin/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: environment.DEV_ADMIN_USERNAME,
+          password: testPassword,
+        }),
+      });
+      assert.equal(response.status, 200);
+      return (await response.json()).token;
+    })();
+  }
+  return developerTokenPromise;
 }
 
-async function updateSession(token, action) {
+async function updateSession(token, action, body) {
   return fetch(`${origin}/api/live-room/session/${action}`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${token}` },
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
 }
 

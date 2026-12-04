@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Eye, EyeOff, LoaderCircle } from "lucide-react";
-import { BackButton } from "../../components/BackButton";
+import { NavigationBackButton } from "../../components/RoleAwareNavigation";
 import { Button } from "../../components/ui/Button";
 import { Input } from "../../components/ui/Input";
 import daavisOriginalPhoto from "../../assets/daavis-live-original-circular-photo.png";
@@ -27,12 +27,15 @@ type BusinessOwnerLoginPageProps = {
   authenticate?: BusinessOwnerAuthenticator;
   notice?: string;
   onAuthenticated?: () => void;
+  onBack: () => void;
+  onNavigate: (path: string) => void;
 };
 
 export function BusinessOwnerLoginPage({
   authenticate,
   notice,
   onAuthenticated,
+  onBack,
 }: BusinessOwnerLoginPageProps) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -47,7 +50,7 @@ export function BusinessOwnerLoginPage({
 
   useEffect(() => {
     const previousTitle = document.title;
-    document.title = "Business Owner Login | Daavi's Live";
+    document.title = "Business Owner Login | Premium Collections";
 
     return () => {
       document.title = previousTitle;
@@ -126,30 +129,28 @@ export function BusinessOwnerLoginPage({
   return (
     <div className="flex min-h-[100svh] flex-col bg-canvas">
       <header className="mx-auto flex w-full max-w-7xl items-center justify-between gap-4 px-4 py-4 sm:px-8 sm:py-6">
-        <a
-          aria-label="Daavi's Live customer home"
-          className="inline-flex min-h-11 items-center gap-3 rounded-control focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-charcoal/20"
-          href="/"
-        >
-          <img
-            alt=""
-            className="size-10 rounded-xl object-cover"
-            height={192}
-            src="/icons/daavis-live-192.png"
-            width={192}
+        <div className="flex items-center gap-3">
+          <NavigationBackButton
+            backLabel="Back to the previous page"
+            onBack={onBack}
           />
-          <span className="font-heading text-base font-bold tracking-tight text-primary sm:text-lg">
-            Daavi&apos;s Live
-          </span>
-        </a>
-        <BackButton
-          ariaLabel="Back to the previous page or the customer experience"
-          className="px-2 text-sm font-medium text-secondary hover:text-primary sm:px-3"
-          fallback="/"
-        >
-          <span className="hidden sm:inline">Customer experience</span>
-          <span className="sm:hidden">Home</span>
-        </BackButton>
+          <a
+            aria-label="Premium Collections customer home"
+            className="inline-flex min-h-11 items-center gap-3 rounded-control focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-charcoal/20"
+            href="/"
+          >
+            <img
+              alt=""
+              className="size-10 rounded-xl object-cover"
+              height={192}
+              src="/icons/daavis-live-192.png"
+              width={192}
+            />
+            <span className="font-heading text-base font-bold tracking-tight text-primary sm:text-lg">
+              Premium Collections
+            </span>
+          </a>
+        </div>
       </header>
 
       <main className="mx-auto flex w-full max-w-7xl flex-1 items-center px-4 py-5 sm:px-8 sm:py-8">
@@ -159,7 +160,7 @@ export function BusinessOwnerLoginPage({
               Business owner portal
             </p>
             <img
-              alt="Daavi's Live clothing seller presenting garments"
+              alt="Premium Collections clothing seller presenting garments"
               className="aspect-square w-full max-w-[19rem] rounded-full object-contain"
               decoding="async"
               height={768}
@@ -167,7 +168,7 @@ export function BusinessOwnerLoginPage({
               width={768}
             />
             <p className="font-heading text-xl font-semibold tracking-tight text-primary">
-              Daavi&apos;s Live
+              Premium Collections
             </p>
           </aside>
 
@@ -335,7 +336,7 @@ export function BusinessOwnerLoginPage({
       </main>
 
       <footer className="px-4 pb-5 text-center text-xs text-muted sm:pb-6">
-        Daavi&apos;s Live
+        Premium Collections
       </footer>
     </div>
   );

@@ -62,7 +62,7 @@ export function DashboardOverview({ onNavigate }: DashboardOverviewProps) {
               </span>
               <div>
                 <p className="font-medium text-primary">
-                  No active Daavi&apos;s Live session
+                  No active Premium Collections session
                 </p>
                 <p className="mt-1 text-sm leading-6 text-secondary">
                   The YouTube broadcast is started separately on Phone 1.

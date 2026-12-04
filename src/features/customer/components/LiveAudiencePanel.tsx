@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Eye, Heart, X } from "lucide-react";
+import { UserRound, X } from "lucide-react";
+import type { SharedLiveViewer } from "../../live/useSharedLiveOperations";
 
 export type LiveAudienceMember = {
   id: string;
@@ -15,20 +16,22 @@ export type LiveAudienceData = {
 
 type LiveAudiencePanelProps = {
   audience?: LiveAudienceData | null;
+  viewerCount?: number | null;
+  viewers?: readonly SharedLiveViewer[];
+  showViewerSlot?: boolean;
 };
 
 export function LiveAudiencePanel({
   audience = null,
+  viewerCount: activeViewerCount = null,
+  viewers = [],
+  showViewerSlot = false,
 }: LiveAudiencePanelProps) {
-  const [isOpen, setIsOpen] = useState(false);
-  const viewers = [...(audience?.viewers ?? [])].sort(
-    (first, second) => second.likes - first.likes,
-  );
-  const viewerCount = audience ? String(audience.viewerCount) : "—";
-  const likeCount = audience ? String(audience.likeCount) : "—";
-  const audienceLabel = audience
-    ? `${audience.viewerCount} viewers and ${audience.likeCount} likes`
-    : "Live viewer and like counts unavailable";
+  const [isViewerListOpen, setIsViewerListOpen] = useState(false);
+  const viewerCount = audience?.viewerCount ?? activeViewerCount;
+  const audienceLabel = viewerCount === null ? null : `${viewerCount} viewers`;
+
+  if (!audienceLabel && !showViewerSlot) return null;
 
   return (
     <aside
@@ -36,91 +39,99 @@ export function LiveAudiencePanel({
       className="live-audience-panel"
       data-live-like-exclusion
     >
-      <button
-        aria-controls="live-audience-leaderboard"
-        aria-expanded={isOpen}
-        aria-label={`${audienceLabel}. Open audience ranking`}
-        className="inline-flex min-h-10 items-center gap-2 rounded-pill border border-white/25 bg-charcoal/15 px-3 text-sm font-semibold text-white [text-shadow:0_1px_4px_rgb(0_0_0/90%)] backdrop-blur-sm hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
-        onClick={() => setIsOpen((open) => !open)}
-        type="button"
-      >
-        <span className="inline-flex items-center gap-1.5">
-          <Eye aria-hidden="true" size={16} />
-          {viewerCount}
-        </span>
-        <span aria-hidden="true" className="h-4 border-l border-white/25" />
-        <span className="inline-flex items-center gap-1.5">
-          <Heart
-            aria-hidden="true"
-            className="text-rose-300"
-            size={16}
-          />
-          {likeCount}
-        </span>
-      </button>
-
-      {isOpen && (
+      <div className="live-audience-counts inline-flex min-h-9 items-center gap-2 rounded-pill border border-white/20 bg-black/35 px-3 text-xs font-semibold text-white backdrop-blur-sm">
+        {(viewerCount !== null || showViewerSlot) && (
+          <button
+            aria-controls={viewerCount === null ? undefined : "live-viewer-ranking"}
+            aria-expanded={isViewerListOpen}
+            aria-haspopup={viewerCount === null ? undefined : "dialog"}
+            aria-label={viewerCount === null
+              ? "Viewer count is not available yet"
+              : `View ${viewerCount} current viewers and reaction ranking`}
+            className="live-audience-viewers inline-flex min-h-8 items-center gap-1.5 rounded-pill px-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+            onClick={() => {
+              if (viewerCount !== null) setIsViewerListOpen((open) => !open);
+            }}
+            type="button"
+          >
+            <UserRound aria-hidden="true" size={16} />
+            <span className="live-audience-viewer-number">
+              {viewerCount === null ? "—" : viewerCount.toLocaleString()}
+            </span>
+            <span className="live-audience-viewer-label">
+              {viewerCount === null
+                ? ""
+                : viewerCount === 1
+                  ? "viewer"
+                  : "viewers"}
+            </span>
+          </button>
+        )}
+      </div>
+      {isViewerListOpen && viewerCount !== null && (
         <section
-          aria-labelledby="live-audience-heading"
-          className="live-audience-popover"
-          id="live-audience-leaderboard"
+          aria-labelledby="live-viewer-ranking-title"
+          className="live-viewer-ranking"
+          id="live-viewer-ranking"
           role="dialog"
         >
-          <header className="mb-3 flex items-center justify-between gap-2">
+          <header className="flex items-center justify-between gap-3">
             <div>
               <h2
                 className="font-heading text-sm font-semibold text-white"
-                id="live-audience-heading"
+                id="live-viewer-ranking-title"
               >
                 Viewers
               </h2>
-              <p className="mt-0.5 text-xs text-white/65">
-                {audience ? `${audience.viewerCount} watching` : "Viewers —"}
+              <p className="mt-0.5 text-[0.68rem] text-white/65">
+                Ranked by reactions this session
               </p>
             </div>
             <button
-              aria-label="Close live audience details"
-              className="inline-flex size-8 items-center justify-center rounded-control text-white/75 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
-              onClick={() => setIsOpen(false)}
+              aria-label="Close viewer list"
+              className="grid size-9 shrink-0 place-items-center rounded-full text-white/75 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+              onClick={() => setIsViewerListOpen(false)}
               type="button"
             >
-              <X aria-hidden="true" size={16} />
+              <X aria-hidden="true" size={17} />
             </button>
           </header>
-
-          <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-white/80">
-            Top viewers
-          </h3>
-          {viewers.length > 0 ? (
-            <ol
-              aria-label="Top viewers"
-              className="live-audience-list grid max-h-56 gap-2 overflow-y-auto"
-            >
-              {viewers.map((viewer, index) => (
+          <p className="mt-2 text-xs text-white/75">
+            {viewerCount.toLocaleString()} active {viewerCount === 1 ? "viewer" : "viewers"}
+          </p>
+          {viewers.length === 0 ? (
+            <p className="mt-3 rounded-xl bg-white/[0.06] px-3 py-3 text-xs leading-5 text-white/65">
+              Viewer names are still loading.
+            </p>
+          ) : (
+            <ol className="mt-2 max-h-64 space-y-1 overflow-y-auto">
+              {viewers.map((viewer) => (
                 <li
-                  className="flex min-w-0 items-center gap-2"
-                  key={viewer.id}
+                  className={`flex items-center gap-2 rounded-xl px-2.5 py-2 ${
+                    viewer.rank === 1 ? "bg-amber-300/10" : "bg-white/[0.04]"
+                  }`}
+                  key={`${viewer.rank}:${viewer.displayName}`}
                 >
-                  <span className="shrink-0 text-xs font-semibold text-white/80">
-                    {index + 1}.
+                  <span
+                    aria-label={viewer.rank === 1 ? "Number one viewer" : `Rank ${viewer.rank}`}
+                    className={`grid size-7 shrink-0 place-items-center rounded-full text-xs font-bold ${
+                      viewer.rank === 1
+                        ? "bg-amber-300 text-charcoal"
+                        : "bg-white/10 text-white/80"
+                    }`}
+                  >
+                    {viewer.rank}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-sm font-medium text-white">
-                    {viewer.name}
+                    {viewer.displayName}
                   </span>
-                  {index === 0 && (
-                    <span className="inline-flex shrink-0 rounded-pill border border-white/40 px-2 py-1 text-[0.6rem] font-bold uppercase tracking-wide text-white">
-                      Top viewer
-                    </span>
-                  )}
+                  <span className="shrink-0 text-[0.68rem] text-white/65">
+                    {viewer.reactionCount.toLocaleString()} reactions
+                  </span>
                 </li>
               ))}
             </ol>
-          ) : (
-            <p className="text-xs leading-5 text-white/70">
-              Viewer names will appear when live engagement is connected.
-            </p>
           )}
-
         </section>
       )}
     </aside>

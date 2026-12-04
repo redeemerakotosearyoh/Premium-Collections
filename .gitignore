@@ -18,6 +18,59 @@ backend/.env
 backend/data/
 backend/*.enc
 backend/*.tmp
+supabase/.temp/
+
+# Local runtime artifacts
+*.bak
+*.backup
+*.old
+*.orig
+*.tmp
+*.temp
+*.enc
+*.swp
+*.swo
+*.log.*
+.cache/
+tmp/
+temp/
+
+# Reference screenshots contain third-party live UI and are not app assets
+/WhatsApp Image *.jpeg
+/public/assets/WhatsApp Image *.jpeg
+
+# Local audit and agent handoff reports may contain machine/environment details
+/AI_AGENT_REPOSITORY_HANDOFF.md
+/APPLICATION_STABILIZATION_REPORT.txt
+/AUTOPILOT_BASELINE.md
+/AUTOPILOT_EXECUTION_REPORT.md
+/DAAVIS_LIVE_COMPLETION_PROGRESS.md
+/DATABASE_READINESS_REPORT.md
+/DATABASE_SCHEMA_AND_MIGRATION_REVIEW.md
+/GITHUB_READINESS_REPORT.md
+/PRE_PUBLICATION_READINESS_REPORT.md
+/STAGING_ENVIRONMENT_READINESS_REPORT.md
+/docs/automatic-background-updates-report.md
+/docs/final-post-pwa-github-publication-audit.md
+/docs/premium-collections-installation-push-audit.md
+
+# Local database exports and private key material
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+*.dump.gz
+*.sql.gz
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Test and browser automation output
+coverage/
+.nyc_output/
+playwright-report/
+test-results/
 
 # Editor and operating-system files
 .vscode/*

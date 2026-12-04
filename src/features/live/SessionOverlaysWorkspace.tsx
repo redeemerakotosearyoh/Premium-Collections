@@ -1,24 +1,21 @@
 import { useState, type FormEvent } from "react";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
-import type { SharedLiveSessionOverlay } from "./useSharedLiveOperations";
-
-type EditableOverlay = Omit<
+import type {
+  SharedBusinessSettings,
   SharedLiveSessionOverlay,
-  | "id"
-  | "createdAt"
-  | "updatedAt"
-  | "createdByRole"
-  | "createdByIdentity"
-  | "updatedByRole"
-  | "updatedByIdentity"
-> & { id?: string | null };
+} from "./useSharedLiveOperations";
 
 type SessionOverlaysWorkspaceProps = {
   sessionId: string | null;
   sessionStatus: "live" | "offline";
   overlays: SharedLiveSessionOverlay[];
-  onSave: (overlay: EditableOverlay) => Promise<void>;
+  businessSettings?: SharedBusinessSettings | null;
+  onSave: (
+    message: string | null,
+    position: SharedLiveSessionOverlay["position"],
+    textSize: number,
+  ) => Promise<void>;
   isBusy: boolean;
   error?: string | null;
   dark?: boolean;
@@ -27,249 +24,229 @@ type SessionOverlaysWorkspaceProps = {
 const fieldClass =
   "min-h-10 rounded-control border border-border bg-white px-3 text-sm text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-charcoal/20";
 
+const positionOptions: {
+  value: SharedLiveSessionOverlay["position"];
+  label: string;
+}[] = [
+  { value: "top-left", label: "Upper left" },
+  { value: "top-center", label: "Top" },
+  { value: "top-right", label: "Upper right" },
+  { value: "center-left", label: "Left" },
+  { value: "center", label: "Center" },
+  { value: "center-right", label: "Right" },
+  { value: "bottom-left", label: "Lower left" },
+  { value: "bottom-center", label: "Bottom" },
+  { value: "bottom-right", label: "Lower right" },
+];
+
 export function SessionOverlaysWorkspace({
   sessionId,
   sessionStatus,
   overlays,
+  businessSettings = null,
   onSave,
   isBusy,
   error,
   dark = false,
 }: SessionOverlaysWorkspaceProps) {
-  const [editing, setEditing] = useState<SharedLiveSessionOverlay | null>(null);
-  const [title, setTitle] = useState("");
-  const [message, setMessage] = useState("");
-  const [position, setPosition] =
-    useState<SharedLiveSessionOverlay["position"]>("top-center");
-  const [isActive, setIsActive] = useState(true);
-  const [isPinned, setIsPinned] = useState(true);
-  const [expiresAt, setExpiresAt] = useState("");
+  const activeOverlay = overlays.find(
+    (overlay) => overlay.isActive && overlay.isPinned,
+  );
+  const activeVersion = activeOverlay
+    ? `${activeOverlay.id}:${activeOverlay.updatedAt}:${activeOverlay.textSize}`
+    : "none";
+  const [draft, setDraft] = useState({
+    source: activeVersion,
+    value: activeOverlay?.message ?? "",
+    position: activeOverlay?.position ?? "top-center",
+    textSize: activeOverlay?.textSize ?? 20,
+  });
+  const message =
+    draft.source === activeVersion
+      ? draft.value
+      : activeOverlay?.message ?? "";
+  const position =
+    draft.source === activeVersion
+      ? draft.position
+      : activeOverlay?.position ?? "top-center";
+  const textSize =
+    draft.source === activeVersion
+      ? draft.textSize
+      : activeOverlay?.textSize ?? 20;
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const liveSession = sessionStatus === "live" && sessionId !== null;
-
-  function startEditing(overlay: SharedLiveSessionOverlay) {
-    setEditing(overlay);
-    setTitle(overlay.title);
-    setMessage(overlay.message);
-    setPosition(overlay.position);
-    setIsActive(overlay.isActive);
-    setIsPinned(overlay.isPinned);
-    setExpiresAt(
-      overlay.expiresAt ? new Date(overlay.expiresAt).toISOString().slice(0, 16) : "",
-    );
-    setFormError(null);
-    setNotice(null);
-  }
-
-  function clearForm() {
-    setEditing(null);
-    setTitle("");
-    setMessage("");
-    setPosition("top-center");
-    setIsActive(true);
-    setIsPinned(true);
-    setExpiresAt("");
-    setFormError(null);
-  }
+  const mobileMoneyNumber = businessSettings?.mobileMoneyNumber.trim() ?? "";
+  const mobileMoneyAccountName =
+    businessSettings?.mobileMoneyAccountName.trim() ?? "";
+  const mobileMoneyMessage = mobileMoneyNumber
+    ? `Mobile Money: ${mobileMoneyNumber}${mobileMoneyAccountName ? ` · ${mobileMoneyAccountName}` : ""}`
+    : "";
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const activeSessionId = typeof sessionId === "string" ? sessionId : null;
-    if (sessionStatus !== "live" || activeSessionId === null) {
-      setFormError("Overlays can only be changed during an active live session.");
+    if (!liveSession) {
+      setFormError("Pinned text can only be changed during an active live session.");
       return;
     }
+    const trimmedMessage = message.trim();
+    if (!trimmedMessage || trimmedMessage.length > 280) {
+      setFormError("Enter pinned text of 1 to 280 characters.");
+      return;
+    }
+
     setFormError(null);
     setNotice(null);
     try {
-      await onSave({
-        id: editing?.id ?? null,
-        sessionId: activeSessionId,
-        title,
-        message,
-        position,
-        isActive,
-        isPinned,
-        expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
-      });
-      setNotice(editing ? "Overlay updated." : "Overlay created.");
-      clearForm();
+      await onSave(trimmedMessage, position, textSize);
+      setNotice("Pinned text updated.");
     } catch (saveError) {
       setFormError(
-        saveError instanceof Error ? saveError.message : "The overlay could not be saved.",
+        saveError instanceof Error
+          ? saveError.message
+          : "Pinned text could not be updated.",
       );
     }
   }
 
-  async function deactivate(overlay: SharedLiveSessionOverlay) {
+  async function removePinnedText() {
+    setFormError(null);
+    setNotice(null);
     try {
-      await onSave({
-        id: overlay.id,
-        sessionId: overlay.sessionId,
-        title: overlay.title,
-        message: overlay.message,
-        position: overlay.position,
-        isActive: false,
-        isPinned: false,
-        expiresAt: overlay.expiresAt,
-      });
-      setNotice("Overlay removed from the live video. Its history is retained.");
+      await onSave(null, position, textSize);
+      setDraft({ source: activeVersion, value: "", position, textSize });
+      setNotice("Pinned text removed from the customer video.");
     } catch (saveError) {
       setFormError(
-        saveError instanceof Error ? saveError.message : "The overlay could not be removed.",
+        saveError instanceof Error
+          ? saveError.message
+          : "Pinned text could not be removed.",
       );
     }
   }
 
   return (
-    <div className="grid gap-4">
-      <Card className={dark ? "border-white/10 bg-[#202020] text-white" : undefined}>
-        <h2 className="font-heading text-base font-semibold">Session text overlays</h2>
-        <p className={`mt-1 text-sm leading-6 ${dark ? "text-white/65" : "text-secondary"}`}>
-          These overlays are shared with customers for this live session only. Ending
-          the Daavi&apos;s Live session deactivates them but keeps their history.
-        </p>
-        {sessionStatus !== "live" && (
-          <p className="mt-3 text-sm text-warning" role="status">
-            The session is offline. Existing overlays are read-only.
+    <Card
+      className={
+        dark
+          ? "border-white/10 bg-white/[0.05] text-white backdrop-blur-md"
+          : undefined
+      }
+    >
+      <h2 className="font-heading text-base font-semibold">Pin text</h2>
+      {mobileMoneyMessage && (
+        <Button
+          className="mt-4"
+          disabled={!liveSession || isBusy}
+          onClick={() => {
+            setDraft({
+              source: activeVersion,
+              value: mobileMoneyMessage,
+              position,
+              textSize,
+            });
+            setFormError(null);
+            setNotice(null);
+          }}
+          type="button"
+          variant="secondary"
+        >
+          Use saved Mobile Money details
+        </Button>
+      )}
+      {error && <p className="mt-3 text-sm text-error" role="alert">{error}</p>}
+      <form className="mt-4 grid gap-3" onSubmit={(event) => void submit(event)}>
+        <label className="grid gap-1 text-xs font-medium">
+          Message
+          <textarea
+            className={`${fieldClass} min-h-24 py-2`}
+            disabled={!liveSession || isBusy}
+            maxLength={280}
+            onChange={(event) => {
+              setDraft({
+                source: activeVersion,
+                value: event.target.value,
+                position,
+                textSize,
+              });
+            }}
+            placeholder="Type the message to pin on the live video"
+            value={message}
+          />
+        </label>
+        <label className="grid gap-1 text-xs font-medium">
+          Position
+          <select
+            className={fieldClass}
+            disabled={!liveSession || isBusy}
+            onChange={(event) => {
+              setDraft({
+                source: activeVersion,
+                value: message,
+                position: event.target.value as SharedLiveSessionOverlay["position"],
+                textSize,
+              });
+            }}
+            value={position}
+          >
+            {positionOptions.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="grid gap-2 text-xs font-medium">
+          Text size: <span className="font-semibold">{textSize}px</span>
+          <input
+            aria-label="Pinned text size"
+            aria-valuetext={`${textSize} pixels`}
+            className="min-h-8 w-full cursor-pointer accent-[#b8e65c]"
+            disabled={!liveSession || isBusy}
+            max={32}
+            min={14}
+            onChange={(event) => {
+              setDraft({
+                source: activeVersion,
+                value: message,
+                position,
+                textSize: Number(event.target.value),
+              });
+            }}
+            step={2}
+            type="range"
+            value={textSize}
+          />
+        </label>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            className="live-pin-text-submit"
+            disabled={!liveSession || isBusy || !message.trim()}
+            type="submit"
+            variant="primary"
+          >
+            {isBusy ? "Saving..." : activeOverlay ? "Update text" : "Pin text"}
+          </Button>
+          {activeOverlay && (
+            <Button
+              disabled={!liveSession || isBusy}
+              onClick={() => void removePinnedText()}
+              type="button"
+              variant="secondary"
+            >
+              Remove pinned text
+            </Button>
+          )}
+        </div>
+        {(formError || notice) && (
+          <p
+            className={`text-sm ${formError ? "text-error" : "text-success"}`}
+            role={formError ? "alert" : "status"}
+          >
+            {formError ?? notice}
           </p>
         )}
-        {error && <p className="mt-3 text-sm text-error" role="alert">{error}</p>}
-        <form className="mt-4 grid gap-3" onSubmit={(event) => void submit(event)}>
-          <label className="grid gap-1 text-xs font-medium">
-            Short title (optional)
-            <input
-              className={fieldClass}
-              disabled={!liveSession || isBusy}
-              maxLength={100}
-              onChange={(event) => setTitle(event.target.value)}
-              value={title}
-            />
-          </label>
-          <label className="grid gap-1 text-xs font-medium">
-            Message
-            <textarea
-              className={`${fieldClass} min-h-20 py-2`}
-              disabled={!liveSession || isBusy}
-              maxLength={280}
-              onChange={(event) => setMessage(event.target.value)}
-              required
-              value={message}
-            />
-          </label>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <label className="grid gap-1 text-xs font-medium">
-              Video position
-              <select
-                className={fieldClass}
-                disabled={!liveSession || isBusy}
-                onChange={(event) =>
-                  setPosition(event.target.value as SharedLiveSessionOverlay["position"])
-                }
-                value={position}
-              >
-                <option value="top-center">Top-centre</option>
-                <option value="bottom-center">Bottom-centre</option>
-              </select>
-            </label>
-            <label className="grid gap-1 text-xs font-medium">
-              Optional expiry
-              <input
-                className={fieldClass}
-                disabled={!liveSession || isBusy}
-                onChange={(event) => setExpiresAt(event.target.value)}
-                type="datetime-local"
-                value={expiresAt}
-              />
-            </label>
-          </div>
-          <div className="flex flex-wrap gap-4 text-sm">
-            <label className="inline-flex items-center gap-2">
-              <input
-                checked={isActive}
-                disabled={!liveSession || isBusy}
-                onChange={(event) => setIsActive(event.target.checked)}
-                type="checkbox"
-              />
-              Active
-            </label>
-            <label className="inline-flex items-center gap-2">
-              <input
-                checked={isPinned}
-                disabled={!liveSession || isBusy}
-                onChange={(event) => setIsPinned(event.target.checked)}
-                type="checkbox"
-              />
-              Pinned on customer video
-            </label>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button disabled={!liveSession || isBusy} type="submit">
-              {editing ? "Save overlay" : "Create overlay"}
-            </Button>
-            {editing && (
-              <Button onClick={clearForm} type="button" variant="secondary">
-                Cancel edit
-              </Button>
-            )}
-          </div>
-          {(formError || notice) && (
-            <p
-              className={`text-sm ${formError ? "text-error" : "text-success"}`}
-              role={formError ? "alert" : "status"}
-            >
-              {formError ?? notice}
-            </p>
-          )}
-        </form>
-        <ul className="mt-5 grid gap-3">
-          {overlays.map((overlay) => (
-            <li
-              className={`flex flex-wrap items-start justify-between gap-3 border-t pt-3 ${
-                dark ? "border-white/10" : "border-border"
-              }`}
-              key={overlay.id}
-            >
-              <div className="min-w-0">
-                {overlay.title && <p className="font-medium">{overlay.title}</p>}
-                <p className="whitespace-pre-wrap text-sm leading-5">{overlay.message}</p>
-                <p className={`mt-1 text-xs ${dark ? "text-white/55" : "text-muted"}`}>
-                  {overlay.position === "top-center" ? "Top-centre" : "Bottom-centre"}
-                  {" · "}
-                  {overlay.isActive && overlay.isPinned ? "Pinned" : "Not visible"}
-                  {overlay.updatedByRole ? ` · updated by ${overlay.updatedByRole.replace("-", " ")}` : ""}
-                </p>
-              </div>
-              <div className="flex shrink-0 gap-2">
-                <Button
-                  disabled={!liveSession || isBusy}
-                  onClick={() => startEditing(overlay)}
-                  type="button"
-                  variant="secondary"
-                >
-                  Edit
-                </Button>
-                {(overlay.isActive || overlay.isPinned) && (
-                  <Button
-                    disabled={!liveSession || isBusy}
-                    onClick={() => void deactivate(overlay)}
-                    type="button"
-                    variant="secondary"
-                  >
-                    Remove
-                  </Button>
-                )}
-              </div>
-            </li>
-          ))}
-          {overlays.length === 0 && (
-            <li className={`border-t pt-3 text-sm ${dark ? "border-white/10 text-white/55" : "border-border text-muted"}`}>
-              No session overlays have been created.
-            </li>
-          )}
-        </ul>
-      </Card>
-    </div>
+      </form>
+    </Card>
   );
 }

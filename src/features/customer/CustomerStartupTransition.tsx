@@ -40,9 +40,25 @@ export function CustomerStartupTransition({
           role={!ready ? "status" : undefined}
         >
           <span aria-hidden="true" className="customer-startup-spinner" />
-          <span className="sr-only">Preparing Daavi&apos;s Live</span>
+          <span className="sr-only">Preparing Premium Collections</span>
         </div>
       )}
     </>
+  );
+}
+
+export function CustomerLiveSearchTransition() {
+  return (
+    <div
+      aria-live="polite"
+      className="customer-live-search-screen"
+      role="status"
+    >
+      <span aria-hidden="true" className="customer-live-search-spinner" />
+      <p className="customer-live-search-label">SEARCHING FOR LIVE</p>
+      <p className="customer-live-search-description">
+        Checking whether Daavi is live…
+      </p>
+    </div>
   );
 }

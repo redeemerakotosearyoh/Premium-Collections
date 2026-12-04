@@ -1,97 +1,93 @@
-import { Video } from "lucide-react";
-import { useState, type ReactNode } from "react";
-import { Badge } from "../../../components/ui/Badge";
-import { LiveAudiencePanel } from "./LiveAudiencePanel";
-import {
-  LiveVideoOverlay,
-  type LiveVideoOverlayMessage,
-} from "./LiveVideoOverlay";
+import type { ReactNode } from "react";
+import type {
+  SharedAnnouncement,
+  SharedLiveViewer,
+} from "../../live/useSharedLiveOperations";
+import type { LiveActivitySnapshot } from "../../live/sharedLiveActivity";
+import type { LiveVideoOverlayMessage } from "./LiveVideoOverlay";
 import {
   getYouTubePlaybackLabel,
   INITIAL_YOUTUBE_PLAYBACK,
   type YouTubePlaybackState,
 } from "../../live/youtubePlayback";
-import {
-  YouTubeLivePlayer,
-} from "../../live/YouTubeLivePlayer";
+import { useState } from "react";
+import { LiveBroadcastFrame } from "../../live/LiveBroadcastFrame";
+import { LiveRoomInfoPanel } from "../../live/LiveRoomInfoPanel";
 
 type LiveVideoPlaceholderProps = {
   children?: ReactNode;
+  announcements: SharedAnnouncement[] | null;
+  liveStatus: "live" | "offline" | "checking" | "unavailable";
+  isPaused?: boolean;
+  statusMessage?: string | null;
   overlays?: readonly LiveVideoOverlayMessage[];
   videoId?: string | null;
-  showAudiencePanel?: boolean;
+  likeCount?: number | null;
+  viewerCount?: number | null;
+  viewers?: readonly SharedLiveViewer[];
+  roseCount?: number | null;
+  profileAction?: ReactNode;
   onPlaybackStatusChange?: (state: YouTubePlaybackState) => void;
+  activitySnapshot?: LiveActivitySnapshot | null;
+  onLike?: () => void | Promise<void>;
 };
 
 export function LiveVideoPlaceholder({
   children,
+  announcements,
+  liveStatus,
+  isPaused = false,
+  statusMessage = null,
   overlays = [],
   videoId = null,
-  showAudiencePanel = true,
+  likeCount = null,
+  viewerCount = null,
+  viewers = [],
+  roseCount = null,
+  profileAction,
   onPlaybackStatusChange,
+  activitySnapshot = null,
+  onLike,
 }: LiveVideoPlaceholderProps) {
   const [playback, setPlayback] = useState(INITIAL_YOUTUBE_PLAYBACK);
 
   return (
     <section
-      aria-labelledby="live-video-title"
+      aria-label="Premium Collections live video"
       className="customer-live-stage"
     >
-      <div className="customer-live-video-frame relative overflow-hidden bg-charcoal text-white">
-        {videoId ? (
-          <>
-            <h1 className="sr-only" id="live-video-title">
-              Daavi&apos;s Live broadcast
-            </h1>
-            <YouTubeLivePlayer
-              className="absolute inset-0 size-full"
-              onStatusChange={(state) => {
-                setPlayback(state);
-                onPlaybackStatusChange?.(state);
-              }}
-              title="Daavi's Live broadcast"
-              videoId={videoId}
-            />
-          </>
-        ) : (
-          <div className="absolute inset-x-0 top-[22%] grid place-items-center px-5 text-center">
-            <div className="inline-flex items-center gap-2 rounded-control border border-white/15 bg-charcoal/75 px-3 py-2">
-              <Video aria-hidden="true" size={18} strokeWidth={1.6} />
-              <h1
-                className="font-heading text-sm font-semibold tracking-tight"
-                id="live-video-title"
-              >
-                No broadcast connected
-              </h1>
-            </div>
-          </div>
-        )}
-
-      </div>
-      <div className="customer-live-meta">
-        <Badge className="bg-white text-primary">
-          VIDEO{" "}
-          <span className="text-muted">
-            {videoId
-              ? getYouTubePlaybackLabel(playback.status)
-              : "NOT CONNECTED"}
-          </span>
-        </Badge>
-        {showAudiencePanel && <LiveAudiencePanel />}
-      </div>
-      {overlays.length > 0 && (
-        <div
-          aria-label="Live announcements"
-          className="customer-live-announcements"
-        >
-          {overlays.map((overlay) => (
-            <LiveVideoOverlay key={overlay.id} overlay={overlay} />
-          ))}
-        </div>
-      )}
-      {children && (
-        <div className="customer-live-comments-panel">{children}</div>
-      )}
+      <LiveBroadcastFrame
+        className="customer-live-video-frame"
+        remotePauseState={liveStatus === "live" ? isPaused : undefined}
+        onPlaybackStatusChange={(state) => {
+          setPlayback(state);
+          onPlaybackStatusChange?.(state);
+        }}
+        placeholderMessage="Live video will appear here when connected."
+        title="Premium Collections broadcast"
+        videoId={videoId}
+      />
+      <LiveRoomInfoPanel
+        announcements={announcements}
+        className="customer-live-info"
+        liveStatus={playback.status === "ended" ? "ended" : liveStatus}
+        likeCount={likeCount}
+        viewerCount={viewerCount}
+        viewers={viewers}
+        roseCount={roseCount}
+        statusMessage={statusMessage}
+        overlays={overlays}
+        playbackLabel={
+          videoId
+            ? getYouTubePlaybackLabel(playback.status)
+            : "NOT CONNECTED"
+        }
+        profileAction={profileAction}
+        activitySnapshot={activitySnapshot}
+        onLike={onLike}
+      >
+        {children}
+      </LiveRoomInfoPanel>
     </section>
   );
 }

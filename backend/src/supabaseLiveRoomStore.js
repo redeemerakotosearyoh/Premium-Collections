@@ -1,7 +1,7 @@
 import { SupabaseRestClient } from "./supabaseRestClient.js";
 
 const stateColumns =
-  "youtube_video_id,youtube_status,youtube_verified_at,youtube_updated_at,youtube_updated_by,youtube_updated_by_identity,session_id,session_video_id,session_status,session_started_at,session_ended_at,session_updated_at,session_updated_by,session_updated_by_identity";
+  "youtube_video_id,youtube_status,youtube_verified_at,youtube_updated_at,youtube_updated_by,youtube_updated_by_identity,session_id,session_video_id,session_status,session_paused,session_started_at,session_ended_at,session_updated_at,session_updated_by,session_updated_by_identity";
 
 export class SupabaseLiveRoomStore {
   #client;
@@ -21,13 +21,13 @@ export class SupabaseLiveRoomStore {
   async getYouTubeConnection() {
     const state = await this.#readState();
     return state.youtube_video_id
-      ? {
+      ? publicConnection({
           videoId: state.youtube_video_id,
           status: state.youtube_status ?? "unverified",
           verifiedAt: state.youtube_verified_at,
           updatedAt: state.youtube_updated_at,
           updatedBy: state.youtube_updated_by,
-        }
+        })
       : null;
   }
 
@@ -37,6 +37,7 @@ export class SupabaseLiveRoomStore {
       sessionId: state.session_id,
       videoId: state.session_video_id,
       status: state.session_status,
+      isPaused: state.session_paused === true,
       startedAt: state.session_started_at,
       endedAt: state.session_ended_at,
       updatedAt: state.session_updated_at,
@@ -44,15 +45,78 @@ export class SupabaseLiveRoomStore {
     };
   }
 
-  async setYouTubeConnection(videoId, updatedBy, updatedByIdentity = updatedBy) {
-    const result = await this.#client.request("POST", "rpc/set_live_room_youtube", {
-      body: {
-        p_video_id: videoId,
-        p_actor_role: updatedBy,
-        p_actor_identity: updatedByIdentity,
+  async setYouTubeConnection(
+    videoId,
+    updatedBy,
+    updatedByIdentity = updatedBy,
+    status = "unverified",
+  ) {
+    if (
+      !["unverified", "live", "not_live", "upcoming", "unavailable"].includes(
+        status,
+      )
+    ) {
+      throw new Error("The YouTube verification status is invalid.");
+    }
+    const savedResult = await this.#client.request(
+      "POST",
+      "rpc/set_live_room_youtube",
+      {
+        body: {
+          p_video_id: videoId,
+          p_actor_role: updatedBy,
+          p_actor_identity: updatedByIdentity,
+        },
       },
-    });
-    return publicConnection(readConnection(result?.connection));
+    );
+    const savedConnection = readConnection(savedResult?.connection);
+    if (status === "unverified") {
+      if (savedConnection.status !== "unverified") {
+        throw new Error(
+          "Supabase did not preserve the unverified YouTube status.",
+        );
+      }
+      return publicConnection(savedConnection);
+    }
+    return this.setYouTubeConnectionVerification(
+      videoId,
+      updatedBy,
+      updatedByIdentity,
+      status,
+    );
+  }
+
+  async setYouTubeConnectionVerification(
+    videoId,
+    updatedBy,
+    updatedByIdentity = updatedBy,
+    status,
+  ) {
+    if (
+      ![
+        "unverified",
+        "live",
+        "not_live",
+        "upcoming",
+        "ended",
+        "unavailable",
+      ].includes(status)
+    ) {
+      throw new Error("The YouTube verification status is invalid.");
+    }
+    const verifiedResult = await this.#client.request(
+      "POST",
+      "rpc/set_live_room_youtube_verification",
+      {
+        body: {
+          p_video_id: videoId,
+          p_status: status,
+          p_actor_role: updatedBy,
+          p_actor_identity: updatedByIdentity,
+        },
+      },
+    );
+    return publicConnection(readConnection(verifiedResult?.connection));
   }
 
   async endYouTubeConnection(updatedBy, updatedByIdentity = updatedBy) {
@@ -98,6 +162,24 @@ export class SupabaseLiveRoomStore {
         p_actor_identity: updatedByIdentity,
       },
     });
+    return {
+      session: publicSession(readSession(result?.session)),
+      changed: result?.changed === true,
+    };
+  }
+
+  async setLiveSessionPaused(isPaused, updatedBy, updatedByIdentity = updatedBy) {
+    const result = await this.#client.request(
+      "POST",
+      "rpc/set_live_room_session_paused",
+      {
+        body: {
+          p_is_paused: isPaused,
+          p_actor_role: updatedBy,
+          p_actor_identity: updatedByIdentity,
+        },
+      },
+    );
     return {
       session: publicSession(readSession(result?.session)),
       changed: result?.changed === true,
@@ -161,12 +243,12 @@ function readConnection(value) {
     typeof value.updatedAt !== "string" ||
     typeof value.updatedByIdentity !== "string" ||
     (value.status !== "live" &&
+      value.status !== "not_live" &&
+      value.status !== "upcoming" &&
       value.status !== "ended" &&
-      value.status !== "unverified") ||
+      value.status !== "unverified" &&
+      value.status !== "unavailable") ||
     (value.verifiedAt !== null && typeof value.verifiedAt !== "string") ||
-    (value.status === "live" &&
-      (typeof value.verifiedAt !== "string" ||
-        Number.isNaN(Date.parse(value.verifiedAt)))) ||
     (value.updatedBy !== "business-owner" && value.updatedBy !== "developer")
   ) {
     throw new Error("Supabase returned an invalid YouTube connection.");
@@ -184,7 +266,8 @@ function readSession(value) {
       value.updatedBy !== "business-owner" &&
       value.updatedBy !== "developer") ||
     (value.updatedByIdentity !== null &&
-      typeof value.updatedByIdentity !== "string")
+      typeof value.updatedByIdentity !== "string") ||
+    (value.isPaused !== undefined && typeof value.isPaused !== "boolean")
   ) {
     throw new Error("Supabase returned an invalid live-session state.");
   }
@@ -245,7 +328,17 @@ function publicConnection(connection) {
     return null;
   }
   const { updatedByIdentity, ...publicValue } = connection;
-  return publicValue;
+  const verifiedLive =
+    connection.status === "live" &&
+    typeof connection.verifiedAt === "string" &&
+    !Number.isNaN(Date.parse(connection.verifiedAt));
+  return {
+    ...publicValue,
+    status: connection.status === "live" && !verifiedLive
+      ? "unverified"
+      : connection.status,
+    verifiedAt: verifiedLive ? connection.verifiedAt : null,
+  };
 }
 
 function publicSession(session) {

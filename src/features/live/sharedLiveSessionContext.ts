@@ -4,6 +4,7 @@ export type SharedLiveSession = {
   sessionId: string | null;
   videoId: string | null;
   status: "live" | "offline";
+  isPaused: boolean;
   startedAt: string | null;
   endedAt: string | null;
   updatedAt: string | null;
@@ -13,6 +14,7 @@ export type SharedLiveSession = {
 export type LiveSessionMutation = {
   session: SharedLiveSession;
   changed: boolean;
+  verification?: "youtube-confirmed" | "operator-confirmed";
   notifications?: {
     status: string;
     sent?: number;
@@ -28,7 +30,16 @@ export type SharedLiveSessionContextValue = {
   isLoading: boolean;
   error: string | null;
   refresh: () => Promise<void>;
-  startSession: (token: string | null) => Promise<LiveSessionMutation>;
+  startSession: (
+    token: string | null,
+    operatorConfirmation?: {
+      operatorConfirmed: true;
+      playerReady: true;
+      playerStatus: "playing";
+    },
+  ) => Promise<LiveSessionMutation>;
+  pauseSession: (token: string | null) => Promise<LiveSessionMutation>;
+  resumeSession: (token: string | null) => Promise<LiveSessionMutation>;
   endSession: (token: string | null) => Promise<LiveSessionMutation>;
 };
 

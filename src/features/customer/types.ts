@@ -19,6 +19,7 @@ export const REACTION_OPTIONS = [
   { emoji: "👏", label: "clap" },
   { emoji: "🔥", label: "fire" },
   { emoji: "😍", label: "love" },
+  { emoji: "🌹", label: "rose" },
 ] as const;
 
 export type ReactionEmoji = (typeof REACTION_OPTIONS)[number]["emoji"];

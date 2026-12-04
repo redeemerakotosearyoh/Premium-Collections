@@ -14,8 +14,11 @@ export type YouTubePlayer = {
   destroy: () => void;
   getIframe: () => HTMLIFrameElement;
   getVideoData: () => { isLive?: boolean; video_id?: string };
+  isMuted: () => boolean;
   mute: () => void;
+  pauseVideo: () => void;
   playVideo: () => void;
+  unMute: () => void;
 };
 
 export type YouTubeIframeApi = {

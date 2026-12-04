@@ -1,10 +1,10 @@
-# Daavi's Live — Permanent Project Instructions
+# Premium Collections — Permanent Project Instructions
 
 These requirements govern all future planning and development in this project. Follow them together with the scope and restrictions of the current user-approved task.
 
 ## 1. Product vision
 
-Daavi's Live is an independent live-shopping platform for a Ghanaian clothing business. The business owner has sold clothing through TikTok LIVE for approximately five years and has experienced repeated restrictions on TikTok LIVE access. Daavi's Live provides an independent channel where customers can watch clothing demonstrations, interact with the business owner, and submit purchase requests.
+Premium Collections is an independent live-shopping platform for a Ghanaian clothing business. The business owner has sold clothing through TikTok LIVE for approximately five years and has experienced repeated restrictions on TikTok LIVE access. Premium Collections provides an independent channel where customers can watch clothing demonstrations, interact with the business owner, and submit purchase requests.
 
 The application must comply with the policies of its video, hosting, and backend providers. It must not be designed to circumvent another platform's enforcement.
 
@@ -37,9 +37,9 @@ One business owner operates the business. The owner must be able to:
 - Display the business's Mobile Money number, account name, and WhatsApp information.
 - Track purchase requests, including the customer's TikTok name, requested product, size, colour, notes, and status.
 - Monitor live-session status and available viewer information.
-- Manage session history and close the Daavi's Live session.
+- Manage session history and close the Premium Collections session.
 
-Closing a Daavi's Live session must not be assumed to end the YouTube broadcast.
+Closing a Premium Collections session must not be assumed to end the YouTube broadcast.
 
 ### 2.3 Developer dashboard
 
@@ -49,9 +49,9 @@ Protect the developer dashboard with server-side authorization. Frontend route p
 
 ## 3. Live video architecture
 
-YouTube Live is the initial proposed video provider. The business owner broadcasts from the YouTube mobile application on one phone and accesses the Daavi's Live business-owner dashboard from another phone. Customers watch the embedded YouTube broadcast inside Daavi's Live.
+YouTube Live is the initial proposed video provider. The business owner broadcasts from the YouTube mobile application on one phone and accesses the Premium Collections business-owner dashboard from another phone. Customers watch the embedded YouTube broadcast inside Premium Collections.
 
-Daavi's Live has its own comments and reactions. YouTube chat is not the application's customer-comment system.
+Premium Collections has its own comments and reactions. YouTube chat is not the application's customer-comment system.
 
 - Use the official YouTube embedded player.
 - Do not cover, manipulate, or modify the player in ways that violate provider requirements.
@@ -62,7 +62,7 @@ Daavi's Live has its own comments and reactions. YouTube chat is not the applica
 ### YouTube DVR and latency requirements
 
 - DVR is a broadcast setting, not an embed parameter. Hiding YouTube controls does not disable rewind. Disable DVR in YouTube Live Control Room where supported; YouTube does not support disabling DVR for mobile or webcam streams, so the current mobile-app workflow cannot guarantee rewind prevention.
-- Latency is also configured at broadcast time, not by Daavi's Live. YouTube mobile and webcam streams do not expose selectable latency modes. For supported encoder streams, choose a low or ultra-low latency mode when appropriate, accounting for increased buffering risk. Never promise zero latency.
+- Latency is also configured at broadcast time, not by Premium Collections. YouTube mobile and webcam streams do not expose selectable latency modes. For supported encoder streams, choose a low or ultra-low latency mode when appropriate, accounting for increased buffering risk. Never promise zero latency.
 
 ## 4. Technical direction and operating constraints
 

@@ -32,7 +32,7 @@ export function SharedLiveSessionProvider({
       const response = await fetchWithTimeout("/api/live-room/session");
       if (!response.ok) {
         throw new Error(
-          `Could not read the Daavi's Live status (status ${response.status}).`,
+          `Could not read the Premium Collections status (status ${response.status}).`,
         );
       }
       const nextSession = parseSessionPayload(await response.json());
@@ -48,7 +48,7 @@ export function SharedLiveSessionProvider({
       setError(
         requestError instanceof Error
           ? requestError.message
-          : "The Daavi's Live status could not be read.",
+          : "The Premium Collections status could not be read.",
       );
     } finally {
       if (readGuard.isLatestRead(read)) {
@@ -59,8 +59,13 @@ export function SharedLiveSessionProvider({
 
   const mutateSession = useCallback(
     async (
-      action: "start" | "end",
+      action: "start" | "end" | "pause" | "resume",
       token: string | null,
+      operatorConfirmation?: {
+        operatorConfirmed: true;
+        playerReady: true;
+        playerStatus: "playing";
+      },
     ): Promise<LiveSessionMutation> => {
       if (!token) {
         throw new Error("Your dashboard session is missing. Sign in again.");
@@ -76,7 +81,7 @@ export function SharedLiveSessionProvider({
               Authorization: `Bearer ${token}`,
               "Content-Type": "application/json",
             },
-            body: "{}",
+            body: JSON.stringify(operatorConfirmation ?? {}),
           },
         );
       } catch {
@@ -123,18 +128,37 @@ export function SharedLiveSessionProvider({
   );
 
   const startSession = useCallback(
-    (token: string | null) => mutateSession("start", token),
+    (token: string | null, operatorConfirmation?: Parameters<typeof mutateSession>[2]) =>
+      mutateSession("start", token, operatorConfirmation),
     [mutateSession],
   );
   const endSession = useCallback(
     (token: string | null) => mutateSession("end", token),
     [mutateSession],
   );
+  const pauseSession = useCallback(
+    (token: string | null) => mutateSession("pause", token),
+    [mutateSession],
+  );
+  const resumeSession = useCallback(
+    (token: string | null) => mutateSession("resume", token),
+    [mutateSession],
+  );
 
   useEffect(() => {
-    const initialLoad = window.setTimeout(() => {
-      void refresh();
-    }, 0);
+    let receivedInitialUpdate = false;
+    let fallbackPoll: number | null = null;
+    const startFallbackPoll = () => {
+      if (fallbackPoll === null) {
+        fallbackPoll = window.setInterval(() => void refresh(), 10_000);
+      }
+    };
+    const stopFallbackPoll = () => {
+      if (fallbackPoll !== null) {
+        window.clearInterval(fallbackPoll);
+        fallbackPoll = null;
+      }
+    };
     const updates = new EventSource("/api/live-room/session/events");
     updates.addEventListener("session", (event) => {
       try {
@@ -142,6 +166,8 @@ export function SharedLiveSessionProvider({
           JSON.parse((event as MessageEvent<string>).data),
         );
         readGuard.noteConnectionUpdate();
+        receivedInitialUpdate = true;
+        stopFallbackPoll();
         setSession(nextSession);
         setError(null);
         setIsLoading(false);
@@ -149,18 +175,21 @@ export function SharedLiveSessionProvider({
         setError(
           eventError instanceof Error
             ? eventError.message
-            : "A Daavi's Live status update could not be read.",
+            : "A Premium Collections status update could not be read.",
         );
       }
     });
-    const fallbackPoll = window.setInterval(() => {
-      void refresh();
-    }, 10_000);
+    updates.onerror = () => {
+      if (!receivedInitialUpdate) {
+        receivedInitialUpdate = true;
+        void refresh();
+      }
+      startFallbackPoll();
+    };
 
     return () => {
-      window.clearTimeout(initialLoad);
       updates.close();
-      window.clearInterval(fallbackPoll);
+      stopFallbackPoll();
     };
   }, [readGuard, refresh]);
 
@@ -171,9 +200,11 @@ export function SharedLiveSessionProvider({
       error,
       refresh,
       startSession,
+      pauseSession,
+      resumeSession,
       endSession,
     }),
-    [endSession, error, isLoading, refresh, session, startSession],
+    [endSession, error, isLoading, pauseSession, refresh, resumeSession, session, startSession],
   );
 
   return (
@@ -191,6 +222,7 @@ function parseSessionPayload(value: unknown): SharedLiveSession {
   const session = value.session;
   if (
     (session.status !== "live" && session.status !== "offline") ||
+    (session.isPaused !== undefined && typeof session.isPaused !== "boolean") ||
     (session.sessionId !== null &&
       (typeof session.sessionId !== "string" ||
         !sessionIdPattern.test(session.sessionId))) ||
@@ -211,6 +243,7 @@ function parseSessionPayload(value: unknown): SharedLiveSession {
     sessionId: session.sessionId,
     videoId: session.videoId,
     status: session.status,
+    isPaused: session.isPaused === true,
     startedAt: session.startedAt,
     endedAt: session.endedAt,
     updatedAt: session.updatedAt,

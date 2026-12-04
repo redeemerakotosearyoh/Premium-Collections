@@ -29,7 +29,11 @@ export class SupabaseRestClient {
     return Boolean(this.#baseUrl && this.#serviceRoleKey);
   }
 
-  async request(method, resource, { body, query = {}, prefer } = {}) {
+  async request(
+    method,
+    resource,
+    { body, query = {}, prefer, range, includeCount = false } = {},
+  ) {
     if (!this.isConfigured) {
       throw new Error("Supabase server configuration is not available.");
     }
@@ -49,8 +53,15 @@ export class SupabaseRestClient {
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
     }
-    if (prefer) {
-      headers.Prefer = prefer;
+    const preferences = [
+      prefer,
+      includeCount ? "count=exact" : null,
+    ].filter(Boolean);
+    if (preferences.length > 0) {
+      headers.Prefer = preferences.join(",");
+    }
+    if (range) {
+      headers.Range = range;
     }
 
     const response = await this.#fetchWithTimeout(url, {
@@ -69,6 +80,12 @@ export class SupabaseRestClient {
     }
     if (!response.ok) {
       throw new SupabaseRestError(response.status);
+    }
+    if (includeCount) {
+      return {
+        data: payload,
+        total: readContentRangeTotal(response.headers.get("content-range")),
+      };
     }
     return payload;
   }
@@ -121,6 +138,18 @@ export class SupabaseRestClient {
       clearTimeout(timeout);
     }
   }
+}
+
+function readContentRangeTotal(value) {
+  const total = value?.match(/\/(\d+|\*)$/)?.[1];
+  if (!total || total === "*") {
+    throw new Error("Supabase did not return an exact row count.");
+  }
+  const count = Number(total);
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new Error("Supabase returned an invalid row count.");
+  }
+  return count;
 }
 
 export class SupabaseRestError extends Error {

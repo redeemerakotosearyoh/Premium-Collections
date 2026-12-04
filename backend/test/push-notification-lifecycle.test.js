@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
+import bcrypt from "bcryptjs";
 import { PushSubscriptionStore } from "../src/pushSubscriptionStore.js";
 import {
   createPushNotificationWorker,
@@ -27,9 +28,12 @@ test("one session delivers to each intended customer device only once", async (t
   await Promise.all(subscriptions.map((subscription) => store.upsert(subscription)));
   const delivered = [];
   const pushClient = createPushClient(async (subscription, payload, options) => {
+    const notification = JSON.parse(payload);
     delivered.push({
       endpoint: subscription.endpoint,
-      tag: JSON.parse(payload).tag,
+      title: notification.title,
+      body: notification.body,
+      tag: notification.tag,
       topic: options.topic,
     });
   });
@@ -58,6 +62,8 @@ test("one session delivers to each intended customer device only once", async (t
   assert.equal(repeated.duplicate, true);
   assert.equal(repeated.sent, 0);
   assert.equal(delivered.length, 2);
+  assert.equal(delivered[0].title, "Premium Collections is live now!");
+  assert.equal(delivered[0].body, "Join now and enjoy live shopping.");
   assert.equal(new Set(delivered.map((entry) => entry.endpoint)).size, 2);
   assert.equal(new Set(delivered.map((entry) => entry.tag)).size, 1);
   assert.equal(new Set(delivered.map((entry) => entry.topic)).size, 1);
@@ -356,12 +362,47 @@ test("worker coalesces duplicate local runs while database leases remain authori
   assert.equal(sends, 1);
 });
 
+test("stopping the push worker waits for an in-flight delivery run", async (t) => {
+  const store = await createStore(t);
+  await store.upsert(createSubscription("worker-shutdown"));
+  await store.enqueueNotificationRun(randomUUID(), "dQw4w9WgXcQ");
+  let markDeliveryStarted;
+  const deliveryStarted = new Promise((resolvePromise) => {
+    markDeliveryStarted = resolvePromise;
+  });
+  let finishDelivery;
+  const deliveryGate = new Promise((resolvePromise) => {
+    finishDelivery = resolvePromise;
+  });
+  const worker = createPushNotificationWorker({
+    ...vapidOptions,
+    store,
+    pushClient: createPushClient(async () => {
+      markDeliveryStarted();
+      await deliveryGate;
+    }),
+  });
+
+  const activeRun = worker.runOnce();
+  await deliveryStarted;
+  let stopped = false;
+  const stopping = worker.stop().then(() => {
+    stopped = true;
+  });
+  await Promise.resolve();
+  assert.equal(stopped, false);
+
+  finishDelivery();
+  await Promise.all([activeRun, stopping]);
+  assert.equal(stopped, true);
+});
+
 test("delivery claiming and push diagnostics are not exposed without authorization", async (t) => {
   const app = createApp({
     env: {
       NODE_ENV: "test",
       DEV_AUTH_USERNAME: "owner",
-      DEV_AUTH_PASSWORD: "owner-test-password",
+      DEV_AUTH_PASSWORD_HASH: await bcrypt.hash("owner-test-password", 12),
       DEV_SESSION_SECRET: "test-session-secret-with-at-least-32-characters",
     },
   });

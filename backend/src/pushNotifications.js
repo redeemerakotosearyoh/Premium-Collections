@@ -11,9 +11,11 @@ const webPush = require("web-push");
 const sessionIdPattern = /^[A-Za-z0-9_-]{11}$/;
 const durableSessionIdPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const notificationTitle = "Daavi's Live is NOW LIVE!";
-const notificationBody =
-  "The live shopping session has started. Tap to join and see what's available!";
+const notificationTitle = "Premium Collections is live now!";
+const notificationBody = "Join now and enjoy live shopping.";
+const diagnosticNotificationTitle = "Premium Collections — notification test";
+const diagnosticNotificationBody =
+  "This is a diagnostic notification from the Developer Control Centre.";
 const trustedPushAgent = createTrustedPushAgent();
 const pushRequestOptions = { agent: trustedPushAgent, timeout: 8_000 };
 const maxDeliveryBatchSize = 100;
@@ -25,6 +27,61 @@ export function isValidLiveSessionId(sessionId) {
     typeof sessionId === "string" &&
     (sessionIdPattern.test(sessionId) || durableSessionIdPattern.test(sessionId))
   );
+}
+
+export function normalizePushNotificationDestination(destination, appOrigin) {
+  if (typeof appOrigin !== "string" || !appOrigin.trim()) {
+    return null;
+  }
+
+  let appUrl;
+  try {
+    appUrl = new URL(appOrigin);
+  } catch {
+    return null;
+  }
+  if (
+    (appUrl.protocol !== "https:" &&
+      appUrl.hostname !== "localhost" &&
+      appUrl.hostname !== "127.0.0.1") ||
+    appUrl.username ||
+    appUrl.password
+  ) {
+    return null;
+  }
+
+  const value = destination ?? "";
+  if (
+    typeof value !== "string" ||
+    value.length > 2_048 ||
+    /[\u0000-\u001f\u007f\\]/.test(value)
+  ) {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return new URL("/", appUrl).toString();
+  }
+
+  let targetUrl;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    targetUrl = new URL(trimmed, appUrl);
+  } else {
+    try {
+      targetUrl = new URL(trimmed);
+    } catch {
+      return null;
+    }
+  }
+
+  if (
+    targetUrl.origin !== appUrl.origin ||
+    targetUrl.username ||
+    targetUrl.password
+  ) {
+    return null;
+  }
+  return targetUrl.toString();
 }
 
 export async function sendLiveSessionNotifications({
@@ -211,14 +268,43 @@ export function createPushNotificationWorker({
         clearInterval(interval);
         interval = null;
       }
+      return activeRun ?? Promise.resolve();
     },
   };
 }
 
 export async function sendDiagnosticPushNotifications({
+  ...options
+}) {
+  return sendPushToAllSubscriptions({
+    ...options,
+    title: diagnosticNotificationTitle,
+    body: diagnosticNotificationBody,
+    tagPrefix: "daavis-live-diagnostic",
+  });
+}
+
+export async function sendPushBroadcast({
+  title,
+  body,
+  ...options
+}) {
+  return sendPushToAllSubscriptions({
+    ...options,
+    title,
+    body,
+    tagPrefix: "daavis-live-message",
+  });
+}
+
+async function sendPushToAllSubscriptions({
   appOrigin,
+  body,
+  destination,
   pushClient = webPush,
   store,
+  tagPrefix,
+  title,
   vapidPrivateKey,
   vapidPublicKey,
   vapidSubject,
@@ -229,13 +315,17 @@ export async function sendDiagnosticPushNotifications({
   if (!appOrigin) {
     throw new Error("APP_PUBLIC_ORIGIN is not configured.");
   }
-  const appUrl = new URL(appOrigin);
-  if (
-    appUrl.protocol !== "https:" &&
-    appUrl.hostname !== "localhost" &&
-    appUrl.hostname !== "127.0.0.1"
-  ) {
-    throw new Error("APP_PUBLIC_ORIGIN must use HTTPS outside local development.");
+  const safeTitle = validateNotificationText(title, 60);
+  const safeBody = validateNotificationText(body, 180);
+  if (!safeTitle || !safeBody) {
+    throw new Error("The notification title or body is invalid.");
+  }
+  const notificationUrl = normalizePushNotificationDestination(
+    destination,
+    appOrigin,
+  );
+  if (!notificationUrl) {
+    throw new Error("The notification destination must be a same-origin app URL.");
   }
   const subscriptions = await store.list();
   if (subscriptions.length === 0) {
@@ -244,14 +334,14 @@ export async function sendDiagnosticPushNotifications({
 
   pushClient.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey);
   const payload = JSON.stringify({
-    title: "Daavi's Live — notification test",
-    body: "This is a diagnostic notification from the Developer Control Centre.",
+    title: safeTitle,
+    body: safeBody,
     icon: "/icons/daavis-live-192.png",
     badge: "/icons/daavis-live-192.png",
-    tag: `daavis-live-diagnostic-${randomUUID()}`,
-    data: { url: new URL("/", appUrl).toString() },
+    tag: `${tagPrefix}-${randomUUID()}`,
+    data: { url: notificationUrl },
   });
-  return deliverDiagnosticPushNotifications({
+  return deliverPushNotifications({
     subscriptions,
     payload,
     pushClient,
@@ -259,7 +349,19 @@ export async function sendDiagnosticPushNotifications({
   });
 }
 
-async function deliverDiagnosticPushNotifications({
+function validateNotificationText(value, maxLength) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const text = value.trim();
+  return text &&
+    text.length <= maxLength &&
+    !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)
+    ? text
+    : null;
+}
+
+async function deliverPushNotifications({
   subscriptions,
   payload,
   pushClient,

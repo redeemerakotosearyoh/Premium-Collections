@@ -2,67 +2,141 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   ArrowRight,
+  BellRing,
   Check,
   CircleHelp,
+  History,
+  Home,
+  Link2,
   LogOut,
+  Megaphone,
+  Pin,
+  Radio,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
+  Tag,
+  Users,
   Wrench,
 } from "lucide-react";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
+import {
+  NavigationBackButton,
+  RoleAwareNavigation,
+} from "../../components/RoleAwareNavigation";
 import { setPwaUpdateDeferred } from "../pwa/registerServiceWorker";
+import { useVisualViewport } from "../../hooks/useVisualViewport";
 import { useSharedYouTubeConnection as useSharedConnection } from "../live/useSharedYouTubeConnection";
 import { useSharedLiveSession } from "../live/useSharedLiveSession";
 import {
-  getYouTubePlaybackLabel,
-  INITIAL_YOUTUBE_PLAYBACK,
-} from "../live/youtubePlayback";
-import { YouTubeLivePlayer } from "../live/YouTubeLivePlayer";
-import { isVerifiedLiveConnection } from "../live/sharedYouTubeConnectionContext";
+  canConfirmLiveStartFromPreview,
+  getSessionStartBlockedReason,
+  isVerifiedLiveConnection,
+} from "../live/sharedYouTubeConnectionContext";
 import { getDeveloperSessionToken } from "./devAdminAuth";
 import { DeveloperLiveMonitor } from "./DeveloperLiveMonitor";
 import { DatabaseControlCentreWorkspace } from "./DatabaseControlCentreWorkspace";
 import { useSharedLiveOperations } from "../live/useSharedLiveOperations";
 import {
+  LivePowerControl,
+  type LiveSessionAction,
+} from "../live/LiveRoomToolbarActions";
+import { YouTubeLivePlayer } from "../live/YouTubeLivePlayer";
+import type { YouTubePlayer } from "../live/youtubeIframeApi";
+import {
+  INITIAL_YOUTUBE_PLAYBACK,
+  type YouTubePlaybackState,
+} from "../live/youtubePlayback";
+import {
   developerNavigation,
   type DeveloperSection,
 } from "./developerSections";
 
+type DeveloperLiveWorkspace =
+  | "studio"
+  | "controls"
+  | "comments"
+  | "moderation"
+  | "claims"
+  | "announcements"
+  | "overlays"
+  | "activity"
+  | "history";
+type DeveloperLiveToolPanel = "overlays" | "moderation";
+
 export function DeveloperDashboard({
   onLogout,
   onNavigate,
+  onBack,
   section,
   sessionExpiresAt,
 }: {
   onLogout: () => void;
   onNavigate: (path: string) => void;
+  onBack: () => void;
   section: DeveloperSection;
   sessionExpiresAt: number;
 }) {
+  useVisualViewport();
+  const [liveWorkspace, setLiveWorkspace] =
+    useState<DeveloperLiveWorkspace>("studio");
+  const [liveToolPanel, setLiveToolPanel] =
+    useState<DeveloperLiveToolPanel | null>(null);
   const activeSection = developerNavigation.find((item) => item.id === section);
   const sectionDescription: Record<DeveloperSection, string> = {
     overview: "A live snapshot of shared broadcast and app-session operations.",
     "live-operations":
-      "Manage the shared YouTube connection, Daavi's Live session, comments, claims, and announcements.",
-    "people-moderation":
-      "Review and remove live comments. Account-level moderation is unavailable until the backend supports it.",
-    "system-health":
-      "Inspect service health, app updates, delivery diagnostics, and database tools.",
+      "Preview the live room and comments together, then manage its connection, session, announcements, and overlays.",
+    "customers-claims":
+      "Review customer participation, moderate comments, and track W claims against live sessions.",
+    "app-health":
+      "Run read-only checks for backend, database, realtime transport, video, and push status.",
+    "app-management":
+      "Manage database retention and cleanup, review backend health, and administer guarded technical settings.",
   };
+
+  function openLiveWorkspace(workspace: DeveloperLiveWorkspace) {
+    if (workspace === "overlays" || workspace === "moderation") {
+      setLiveWorkspace("studio");
+      setLiveToolPanel((current) =>
+        current === workspace ? null : workspace,
+      );
+    } else {
+      setLiveWorkspace(workspace);
+      setLiveToolPanel(null);
+    }
+    if (section !== "live-operations") {
+      onNavigate("/developer/dashboard/live-operations");
+    }
+  }
+
+  function handleDashboardBack() {
+    if (section === "live-operations" && liveToolPanel) {
+      setLiveToolPanel(null);
+      return;
+    }
+    if (section === "live-operations" && liveWorkspace !== "studio") {
+      setLiveWorkspace("studio");
+      return;
+    }
+    onBack();
+  }
 
   return (
     <div className="min-h-[100svh] bg-canvas text-primary">
       <header className="border-b border-border bg-white">
         <div className="mx-auto flex min-h-[4.5rem] max-w-[1440px] items-center justify-between gap-4 px-4 sm:px-8">
           <div className="flex items-center gap-3">
-            <span className="grid size-10 place-items-center rounded-control bg-charcoal text-lime">
-              <Activity aria-hidden="true" size={19} />
-            </span>
+            <NavigationBackButton
+              backLabel="Back to the previous page"
+              onBack={handleDashboardBack}
+            />
+            <Activity aria-hidden="true" className="text-success" size={21} />
             <div>
               <p className="font-heading text-sm font-bold tracking-tight">
-                Daavi&apos;s Live
+                Premium Collections
               </p>
               <p className="text-xs text-muted">Developer Control Centre</p>
             </div>
@@ -76,63 +150,145 @@ export function DeveloperDashboard({
               <LogOut aria-hidden="true" size={16} />
               <span className="hidden sm:inline">Sign out</span>
             </Button>
+            <RoleAwareNavigation
+              items={[
+                ...developerNavigation.map(({ icon, id, label }) => ({
+                  icon,
+                  isActive: section === id,
+                  label,
+                  onSelect: () => {
+                    if (id === "live-operations") {
+                      setLiveWorkspace("studio");
+                    }
+                    onNavigate(`/developer/dashboard/${id}`);
+                  },
+                })),
+                {
+                  label: "Live room and comments",
+                  icon: Radio,
+                  isActive:
+                    section === "live-operations" && liveWorkspace === "studio",
+                  onSelect: () => openLiveWorkspace("studio"),
+                },
+                {
+                  label: "Pin live text",
+                  icon: Pin,
+                  isActive:
+                    section === "live-operations" &&
+                    liveToolPanel === "overlays",
+                  onSelect: () => openLiveWorkspace("overlays"),
+                },
+                {
+                  label: "Viewer moderation",
+                  icon: ShieldAlert,
+                  isActive:
+                    section === "live-operations" &&
+                    liveToolPanel === "moderation",
+                  onSelect: () => openLiveWorkspace("moderation"),
+                },
+                {
+                  label: "Connection and session controls",
+                  icon: SlidersHorizontal,
+                  isActive:
+                    section === "live-operations" && liveWorkspace === "controls",
+                  onSelect: () => openLiveWorkspace("controls"),
+                },
+                {
+                  label: "Announcements and business info",
+                  icon: Megaphone,
+                  isActive:
+                    section === "live-operations" &&
+                    liveWorkspace === "announcements",
+                  onSelect: () => openLiveWorkspace("announcements"),
+                },
+                {
+                  label: "W claims",
+                  icon: Tag,
+                  isActive:
+                    section === "live-operations" && liveWorkspace === "claims",
+                  onSelect: () => openLiveWorkspace("claims"),
+                },
+                {
+                  label: "Customer activity",
+                  icon: Users,
+                  isActive:
+                    section === "live-operations" && liveWorkspace === "activity",
+                  onSelect: () => openLiveWorkspace("activity"),
+                },
+                {
+                  label: "Session history",
+                  icon: History,
+                  isActive:
+                    section === "live-operations" && liveWorkspace === "history",
+                  onSelect: () => openLiveWorkspace("history"),
+                },
+                {
+                  label: "YouTube connection and recheck",
+                  icon: Link2,
+                  onSelect: () => onNavigate("/live/connect?role=developer"),
+                },
+                {
+                  label: "Customer experience",
+                  icon: Home,
+                  onSelect: () => onNavigate("/"),
+                },
+              ]}
+              menuLabel="Open Developer sections"
+            />
           </div>
         </div>
       </header>
 
-      <div className="mx-auto grid max-w-[1440px] gap-5 px-4 py-5 sm:px-8 sm:py-8 lg:grid-cols-[14rem_minmax(0,1fr)] lg:gap-8">
-        <nav
-          aria-label="Developer sections"
-          className="flex min-w-0 gap-2 overflow-x-auto pb-1 lg:sticky lg:top-6 lg:h-fit lg:flex-col lg:overflow-visible lg:pb-0"
+      <div
+        className={
+          section === "live-operations"
+            ? "developer-live-operations-shell h-[calc(100svh-4.5rem)] p-0"
+            : "mx-auto max-w-[1440px] px-4 py-5 sm:px-8 sm:py-8"
+        }
+      >
+        <main
+          className={
+            section === "live-operations" ? "h-full min-h-0" : "min-w-0"
+          }
         >
-          {developerNavigation.map(({ icon: Icon, id, label }) => (
-            <button
-              aria-current={section === id ? "page" : undefined}
-              className={`flex min-h-11 shrink-0 items-center gap-3 rounded-control px-3 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-charcoal/20 lg:w-full lg:whitespace-normal ${
-                section === id
-                  ? "bg-charcoal text-white"
-                  : "bg-white text-secondary hover:text-primary lg:bg-transparent lg:hover:bg-white"
-              }`}
-              key={id}
-              onClick={() => onNavigate(`/developer/dashboard/${id}`)}
-              type="button"
-            >
-              <Icon aria-hidden="true" className="shrink-0" size={17} />
-              <span className="whitespace-nowrap lg:whitespace-normal">{label}</span>
-            </button>
-          ))}
-        </nav>
-
-        <main className="min-w-0">
-          <div className="mb-5">
-            <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted">
-              Developer workspace
-            </p>
-            <h1 className="mt-1 font-heading text-2xl font-semibold tracking-tight">
-              {activeSection?.label ?? "Overview"}
-            </h1>
-            <p className="mt-2 max-w-3xl text-sm leading-6 text-secondary">
-              {sectionDescription[section]}
-            </p>
-          </div>
+          {section !== "live-operations" && (
+            <div className="mb-5">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted">
+                Developer workspace
+              </p>
+              <h1 className="mt-1 font-heading text-2xl font-semibold tracking-tight">
+                {activeSection?.label ?? "Overview"}
+              </h1>
+              <p className="mt-2 max-w-3xl text-sm leading-6 text-secondary">
+                {sectionDescription[section]}
+              </p>
+            </div>
+          )}
           {section === "overview" && (
             <OverviewWorkspace onNavigate={onNavigate} />
           )}
           {section === "live-operations" && (
             <DeveloperLiveMonitor
+              key={liveWorkspace}
               controlsWorkspace={
                 <LiveOperationsWorkspace onNavigate={onNavigate} />
               }
+              initialWorkspace={liveWorkspace}
               onNavigate={onNavigate}
+              onWorkspaceChange={setLiveWorkspace}
+              activeToolPanel={liveToolPanel}
+              onToolPanelChange={setLiveToolPanel}
+              workspaces={["overlays", "moderation"]}
             />
           )}
-          {section === "people-moderation" && (
-            <PeopleModerationWorkspace onNavigate={onNavigate} />
+          {section === "customers-claims" && (
+            <CustomersClaimsWorkspace onNavigate={onNavigate} />
           )}
-          {section === "system-health" && (
-            <SystemHealthWorkspace
-              onNavigate={onNavigate}
+          {section === "app-health" && <DeveloperHealthWorkspace />}
+          {section === "app-management" && (
+            <AppManagementWorkspace
               sessionExpiresAt={sessionExpiresAt}
+              onNavigate={onNavigate}
             />
           )}
         </main>
@@ -151,7 +307,31 @@ function OverviewWorkspace({
   const operations = useSharedLiveOperations({
     token: getDeveloperSessionToken(),
   });
+  const healthState = useDeveloperHealth();
   const isVerified = Boolean(isVerifiedLiveConnection(connection));
+  const recentActivity = getRecentCustomerActivity(operations.snapshot);
+  const customerComments =
+    operations.snapshot?.messages.filter(
+      (message) => message.actorRole === "customer" && !message.removedAt,
+    ) ?? [];
+  const claimCount = operations.snapshot?.claims.length;
+  const backendValue = healthState.isLoading
+    ? "Checking"
+    : healthState.error
+      ? "Unavailable"
+      : healthState.health?.backend.status ?? "Unavailable";
+  const databaseValue = healthState.isLoading
+    ? "Checking"
+    : healthState.error
+      ? "Unavailable"
+      : healthState.health?.database.status ?? "Unavailable";
+  const realtimeValue = healthState.isLoading
+    ? "Checking"
+    : healthState.error
+      ? "Unavailable"
+      : healthState.health
+        ? `${healthState.health.realtime.status} · ${healthState.health.realtime.activeStreams} streams`
+        : "Unavailable";
 
   return (
     <div className="grid gap-4">
@@ -163,7 +343,7 @@ function OverviewWorkspace({
             </h2>
             <p className="mt-1 text-sm leading-6 text-secondary">
               Owner, Developer, and customer experiences read the same video
-              connection and Daavi&apos;s Live session state.
+              connection and Premium Collections session state.
             </p>
           </div>
           <ConnectionBadge
@@ -183,7 +363,7 @@ function OverviewWorkspace({
           className="mt-5"
           onClick={() => onNavigate("/developer/dashboard/live-operations")}
         >
-          Open Live Control
+          Open Live Operations
           <ArrowRight aria-hidden="true" size={16} />
         </Button>
       </Card>
@@ -191,6 +371,15 @@ function OverviewWorkspace({
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         <OverviewStatusCard
           label="YouTube connection"
+          level={
+            isLoading
+              ? "degraded"
+              : error
+                ? "critical"
+                : isVerified
+                  ? "healthy"
+                  : "degraded"
+          }
           value={
             isLoading
               ? "Checking"
@@ -206,13 +395,21 @@ function OverviewWorkspace({
           }
           detail={
             isVerified
-              ? "Verified connection; broadcast playback can still depend on YouTube and browser availability."
+              ? "Verified connection; video availability can still depend on YouTube and the viewer's browser."
               : "A saved URL alone does not confirm an active broadcast."
           }
-          isError={Boolean(error)}
         />
         <OverviewStatusCard
-          label="Daavi's Live app session"
+          label="Premium Collections app session"
+          level={
+            session.isLoading
+              ? "degraded"
+              : session.error || !session.session
+                ? "critical"
+                : session.session.status === "live"
+                  ? "healthy"
+                  : "degraded"
+          }
           value={
             session.isLoading
               ? "Checking"
@@ -230,40 +427,136 @@ function OverviewWorkspace({
               ? `Updated ${formatDate(session.session.updatedAt)}`
               : "This session is managed separately from the YouTube broadcast.")
           }
-          isError={Boolean(session.error)}
         />
         <OverviewStatusCard
-          label="Loaded live comments"
+          label="Backend"
+          level={
+            healthState.isLoading
+              ? "degraded"
+              : healthState.error
+                ? "critical"
+                : getHealthIndicatorLevel(backendValue)
+          }
+          value={backendValue}
+          detail={healthState.error ?? "Read-only system health check."}
+        />
+        <OverviewStatusCard
+          label="Database"
+          level={
+            healthState.isLoading
+              ? "degraded"
+              : healthState.error
+                ? "critical"
+                : getHealthIndicatorLevel(databaseValue)
+          }
+          value={databaseValue}
+          detail={
+            healthState.error ??
+            (healthState.health
+              ? `Persistence: ${healthState.health.database.persistenceMode}.`
+              : "Database status is unavailable.")
+          }
+        />
+        <OverviewStatusCard
+          label="Realtime transport"
+          level={
+            healthState.isLoading
+              ? "degraded"
+              : healthState.error
+                ? "critical"
+                : getHealthIndicatorLevel(
+                    healthState.health?.realtime.status ?? realtimeValue,
+                  )
+          }
+          value={realtimeValue}
+          detail="SSE and polling status from the backend; not a verified cross-instance stream."
+        />
+        <OverviewStatusCard
+          label="Customer comments loaded"
+          level={
+            operations.isLoading
+              ? "degraded"
+              : operations.error
+                ? "critical"
+                : "healthy"
+          }
           value={
             operations.isLoading
               ? "Loading"
               : operations.error
                 ? "Unavailable"
-                : operations.snapshot?.messages.length.toLocaleString() ?? "Unavailable"
+                : customerComments.length.toLocaleString()
           }
           detail={
             operations.error ??
-            "Count reflects messages currently returned by the shared operations API."
+            "Customer-authored comments currently returned by the shared operations API."
           }
-          isError={Boolean(operations.error)}
+        />
+        <OverviewStatusCard
+          label="W claims"
+          level={
+            operations.isLoading
+              ? "degraded"
+              : operations.error
+                ? "critical"
+                : "healthy"
+          }
+          value={
+            operations.isLoading
+              ? "Loading"
+              : operations.error
+                ? "Unavailable"
+                : (claimCount ?? 0).toLocaleString()
+          }
+          detail={
+            operations.error ??
+            "Claims available from shared live-room operations."
+          }
         />
       </div>
 
       <Card>
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <h2 className="font-heading text-base font-semibold">
-              Operational shortcuts
-            </h2>
-            <p className="mt-1 text-sm leading-6 text-secondary">
-              Jump to the existing shared tools instead of duplicating live-room controls.
-            </p>
-          </div>
+        <h2 className="font-heading text-base font-semibold">Recent customer activity</h2>
+        <p className="mt-1 text-sm leading-6 text-secondary">
+          Latest customer comments and W claims from the shared operations data.
+        </p>
+        {operations.error && (
+          <p className="mt-3 text-sm text-error" role="alert">{operations.error}</p>
+        )}
+        {operations.isLoading && !operations.snapshot ? (
+          <p className="mt-4 text-sm text-secondary">Loading customer activity…</p>
+        ) : recentActivity.length === 0 ? (
+          <p className="mt-4 text-sm text-secondary">No customer activity is available for this session.</p>
+        ) : (
+          <ul className="mt-4 grid gap-3">
+            {recentActivity.map((item) => (
+              <li className="border-t border-border pt-3 first:border-0 first:pt-0" key={`${item.kind}:${item.id}`}>
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <p className="text-sm font-semibold">
+                    {item.tiktokName} <span className="font-normal text-muted">· {item.kind}</span>
+                  </p>
+                  <time className="text-xs text-muted" dateTime={item.createdAt}>
+                    {formatDate(item.createdAt)}
+                  </time>
+                </div>
+                <p className="mt-1 break-words text-sm text-secondary">{item.detail}</p>
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="mt-5 flex flex-wrap gap-2 border-t border-border pt-4">
           <Button
-            onClick={() => onNavigate("/developer/dashboard/system-health")}
+            onClick={() => onNavigate("/developer/dashboard/app-health")}
             variant="secondary"
           >
-            System health & app management
+            App Health
+            <ArrowRight aria-hidden="true" size={16} />
+          </Button>
+          <Button
+            onClick={() => onNavigate("/developer/dashboard/app-management")}
+            variant="secondary"
+          >
+            App Management
             <ArrowRight aria-hidden="true" size={16} />
           </Button>
         </div>
@@ -275,29 +568,118 @@ function OverviewWorkspace({
   );
 }
 
+function getRecentCustomerActivity(
+  snapshot: NonNullable<ReturnType<typeof useSharedLiveOperations>["snapshot"]> | null,
+) {
+  if (!snapshot) {
+    return [];
+  }
+  return [
+    ...snapshot.messages
+      .filter((message) => message.actorRole === "customer" && !message.removedAt)
+      .map((message) => ({
+        id: message.id,
+        tiktokName: message.authorName,
+        kind: "Comment",
+        detail: message.message,
+        createdAt: message.createdAt,
+      })),
+    ...snapshot.claims.map((claim) => ({
+      id: claim.id,
+      tiktokName: claim.tiktokName,
+      kind: "W claim",
+      detail: `${claim.status}${claim.garmentLabel ? ` · ${claim.garmentLabel}` : ""}`,
+      createdAt: claim.updatedAt || claim.createdAt,
+    })),
+  ]
+    .sort((left, right) => dateValue(right.createdAt) - dateValue(left.createdAt))
+    .slice(0, 5);
+}
+
+function dateValue(value: string) {
+  const timestamp = Date.parse(value);
+  return Number.isNaN(timestamp) ? 0 : timestamp;
+}
+
 function OverviewStatusCard({
   label,
   value,
   detail,
-  isError = false,
+  level,
 }: {
   label: string;
   value: string;
   detail: string;
-  isError?: boolean;
+  level: HealthIndicatorLevel;
 }) {
   return (
     <Card padding="compact">
       <p className="text-xs font-medium uppercase tracking-wide text-muted">{label}</p>
-      <p className={`mt-2 font-heading text-lg font-semibold ${isError ? "text-error" : "text-primary"}`}>
-        {value}
+      <p
+        className={`mt-2 flex items-center gap-2 font-heading text-lg font-semibold ${
+          level === "critical"
+            ? "text-error"
+            : level === "degraded"
+              ? "text-warning"
+              : "text-primary"
+        }`}
+      >
+        <HealthIndicator level={level} />
+        <span>{value}</span>
       </p>
       <p className="mt-2 text-xs leading-5 text-secondary">{detail}</p>
     </Card>
   );
 }
 
-function PeopleModerationWorkspace({
+type HealthIndicatorLevel = "healthy" | "degraded" | "critical";
+
+function HealthIndicator({ level }: { level: HealthIndicatorLevel }) {
+  return (
+    <span
+      aria-hidden="true"
+      className={`health-indicator health-indicator--${level}`}
+    />
+  );
+}
+
+function getHealthIndicatorLevel(
+  value: string,
+  label?: string,
+): HealthIndicatorLevel {
+  const normalized = value.trim().toLowerCase().replace(/[-_]/g, " ");
+  if (
+    /\b(unavailable|misconfigured|failed|failure|error|invalid|incomplete)\b/.test(
+      normalized,
+    )
+  ) {
+    return "critical";
+  }
+  if (
+    label?.toLowerCase().includes("last successful") &&
+    !/\b(none recorded|not recorded|unknown)\b/.test(normalized)
+  ) {
+    return "healthy";
+  }
+  if (
+    /\b(offline|not configured|not verified|unverified|not live|not connected|not tested|none recorded|unknown|polling|local|url connected)\b/.test(
+      normalized,
+    )
+  ) {
+    return "degraded";
+  }
+  if (
+    /\b(healthy|connected|operational|reachable|active|available|playing|live|successful|executed)\b/.test(
+      normalized,
+    ) ||
+    /^\d+(?:\.\d+)?$/.test(normalized)
+  ) {
+    return "healthy";
+  }
+  return "degraded";
+}
+
+function CustomersClaimsWorkspace({
   onNavigate,
 }: {
   onNavigate: (path: string) => void;
@@ -311,38 +693,27 @@ function PeopleModerationWorkspace({
           </span>
           <div>
             <h2 className="font-heading text-base font-semibold">
-              Customer account controls are not available
+              Customer records and account controls
             </h2>
             <p className="mt-2 text-sm leading-6 text-secondary">
-              The current backend does not provide an administrative customer directory,
-              user-level mute or suspension controls, or a customer reports queue.
-              No placeholder actions are shown here.
-            </p>
-            <p className="mt-2 text-sm leading-6 text-secondary">
-              You can review and remove inappropriate live comments below. Adding account
-              management requires a separately authorized backend API and data policies.
+              Review only customer activity, comments, and W claims returned by
+              the existing shared live-room APIs. TikTok names are display
+              identities, not verified accounts. The backend does not provide
+              a customer directory or account suspension controls.
             </p>
           </div>
         </div>
       </Card>
       <DeveloperLiveMonitor
-        initialWorkspace="comments"
+        initialWorkspace="claims"
         onNavigate={onNavigate}
-        showNavigation={false}
+        workspaces={["claims", "comments", "activity"]}
       />
-      <Button
-        className="justify-self-start"
-        onClick={() => onNavigate("/developer/dashboard/live-operations")}
-        variant="secondary"
-      >
-        Open all Live Control tools
-        <ArrowRight aria-hidden="true" size={16} />
-      </Button>
     </div>
   );
 }
 
-function SystemHealthWorkspace({
+function AppManagementWorkspace({
   onNavigate,
   sessionExpiresAt,
 }: {
@@ -351,15 +722,72 @@ function SystemHealthWorkspace({
 }) {
   return (
     <div className="grid gap-4">
-      <DeveloperHealthWorkspace />
+      <DatabaseControlCentreWorkspace />
+      <DeveloperAccessWorkspace sessionExpiresAt={sessionExpiresAt} />
+      <Card>
+        <h2 className="font-heading text-base font-semibold">
+          Business-owner account management
+        </h2>
+        <p className="mt-2 text-sm leading-6 text-secondary">
+          Business-owner credentials are verified by the backend from protected
+          server configuration. There is no authorized in-app API to create,
+          reset, disable, or edit that account, so those actions are not
+          presented here.
+        </p>
+        <p className="mt-2 text-sm leading-6 text-secondary">
+          Shared business contact and payment information remains available in
+          Live Operations. No customer data or credentials are exposed here.
+        </p>
+        <Button
+          className="mt-4"
+          onClick={() => onNavigate("/developer/dashboard/live-operations")}
+          variant="secondary"
+        >
+          Open Live Operations
+          <ArrowRight aria-hidden="true" size={16} />
+        </Button>
+      </Card>
       <DeveloperLiveMonitor
         initialWorkspace="history"
         onNavigate={onNavigate}
         showNavigation={false}
       />
       <AppUpdatesWorkspace />
-      <SettingsWorkspace sessionExpiresAt={sessionExpiresAt} />
+      <PushBroadcastWorkspace />
     </div>
+  );
+}
+
+function DeveloperAccessWorkspace({
+  sessionExpiresAt,
+}: {
+  sessionExpiresAt: number;
+}) {
+  return (
+    <Card>
+      <div className="flex items-start gap-3">
+        <ShieldCheck aria-hidden="true" className="mt-0.5 text-secondary" size={19} />
+        <div>
+          <h2 className="font-heading text-base font-semibold">Developer access</h2>
+          <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-[10rem_1fr]">
+            <dt className="text-muted">Signed in as</dt>
+            <dd className="font-medium">Developer</dd>
+            <dt className="text-muted">Authorization</dt>
+            <dd className="font-medium">Backend-verified Developer session</dd>
+            <dt className="text-muted">Session expires</dt>
+            <dd className="font-medium">{formatDate(sessionExpiresAt)}</dd>
+          </dl>
+          <p className="mt-4 text-xs leading-5 text-muted">
+            Developer credentials, password hashes, and permission editing are
+            not available in this dashboard.
+          </p>
+        </div>
+      </div>
+      <div className="mt-5 flex items-center gap-2 border-t border-border pt-4 text-xs text-muted">
+        <Wrench aria-hidden="true" size={15} />
+        Privileged actions continue to require server-side authorization.
+      </div>
+    </Card>
   );
 }
 
@@ -406,14 +834,24 @@ type PushDeliverySummary = {
   lastSuccessfulDelivery: string | null;
 };
 
-function DeveloperHealthWorkspace() {
+function useDeveloperHealth() {
   const [health, setHealth] = useState<DeveloperHealth | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const requestInFlight = useRef(false);
+  const hasLoaded = useRef(false);
 
   const refresh = useCallback(async () => {
-    setIsLoading(true);
-    setError(null);
+    if (requestInFlight.current) {
+      return;
+    }
+    requestInFlight.current = true;
+    if (hasLoaded.current) {
+      setIsRefreshing(true);
+    } else {
+      setIsLoading(true);
+    }
     const token = getDeveloperSessionToken();
     try {
       const response = await fetch("/api/dev-admin/system/health", {
@@ -435,6 +873,8 @@ function DeveloperHealthWorkspace() {
         throw new Error("The system-health endpoint returned invalid data.");
       }
       setHealth(payload);
+      setError(null);
+      hasLoaded.current = true;
     } catch (requestError) {
       setError(
         requestError instanceof Error
@@ -443,25 +883,62 @@ function DeveloperHealthWorkspace() {
       );
     } finally {
       setIsLoading(false);
+      setIsRefreshing(false);
+      requestInFlight.current = false;
     }
   }, []);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => void refresh(), 0);
-    return () => window.clearTimeout(timer);
+    const initialCheck = window.setTimeout(() => void refresh(), 0);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void refresh();
+      }
+    }, 30_000);
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") {
+        void refresh();
+      }
+    };
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    window.addEventListener("focus", refreshWhenVisible);
+    return () => {
+      window.clearTimeout(initialCheck);
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+      window.removeEventListener("focus", refreshWhenVisible);
+    };
   }, [refresh]);
+
+  return { health, error, isLoading, isRefreshing, refresh };
+}
+
+function DeveloperHealthWorkspace() {
+  const { health, error, isLoading, isRefreshing, refresh } =
+    useDeveloperHealth();
+  const healthLevel = error
+    ? "critical"
+    : !health
+      ? isLoading
+        ? "degraded"
+        : "critical"
+      : getOverallDeveloperHealthLevel(health);
 
   return (
     <Card>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="font-heading text-base font-semibold">System health</h2>
+          <h2 className="flex items-center gap-2 font-heading text-base font-semibold">
+            <HealthIndicator level={healthLevel} />
+            Application health
+          </h2>
           <p className="mt-1 text-sm leading-6 text-secondary">
-            Backend, persistence, realtime transport, push configuration and integration state.
+            Read-only backend, database, realtime transport, push configuration,
+            and integration checks refresh every 30 seconds while this page is visible.
           </p>
         </div>
-        <Button disabled={isLoading} onClick={() => void refresh()} variant="secondary">
-          {isLoading ? "Checking…" : "Refresh"}
+        <Button disabled={isLoading || isRefreshing} onClick={() => void refresh()} variant="secondary">
+          {isLoading || isRefreshing ? "Checking…" : "Run System Check"}
         </Button>
       </div>
       {error && <p className="mt-4 text-sm text-error" role="alert">{error}</p>}
@@ -496,14 +973,19 @@ function DeveloperHealthWorkspace() {
             <section aria-label="Realtime and video">
               <h3 className="mb-2 text-sm font-semibold">Realtime & video</h3>
               <dl className="grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-3">
-                <HealthValue label="Realtime" value={`${health.realtime.status} · ${health.realtime.activeStreams} streams`} />
-                <HealthValue label="YouTube" value={`${health.youtube.status} · broadcast ${health.youtube.broadcastStatus}`} />
+                <HealthValue label="Realtime transport (process-local)" value={`${health.realtime.status} · ${health.realtime.activeStreams} streams`} />
+                <HealthValue label="YouTube connection" value={health.youtube.status} />
+                <HealthValue label="YouTube broadcast" value={health.youtube.broadcastStatus} />
               </dl>
+              <p className="mt-2 text-xs leading-5 text-muted">
+                Persisted polling is the fallback; cross-instance realtime has not been configured or verified.
+              </p>
             </section>
             <section aria-label="Push notifications">
               <h3 className="mb-2 text-sm font-semibold">Push notifications</h3>
               <dl className="grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-3">
-                <HealthValue label="Push delivery" value={health.push.configured ? "configured" : "not configured"} />
+                <HealthValue label="Push configuration" value={health.push.configured ? "configured" : "not configured"} />
+                <HealthValue label="Push end-to-end test" value="not yet tested" />
                 <HealthValue label="Delivery lifecycle" value={health.push.deliveryLifecycle} />
                 <HealthValue label="Push storage" value={health.push.storageMode} />
                 <HealthValue
@@ -544,7 +1026,8 @@ function DeveloperHealthWorkspace() {
           <p className="mt-3 text-xs leading-5 text-muted">
             Push storage: {health.push.storageConfigured ? "configured" : "not configured"} ·
             checked {formatDate(health.checkedAt)}. Mutating RPCs are not
-            executed by health probes. YouTube broadcast status is not verifiable here.
+            executed by health probes. YouTube broadcast status is checked against
+            the video provider API; this does not verify the video in every viewer&apos;s browser.
           </p>
         </>
       )}
@@ -556,9 +1039,32 @@ function HealthValue({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-control bg-soft-grey/60 px-3 py-2">
       <dt className="text-xs text-muted">{label}</dt>
-      <dd className="mt-1 break-words font-medium text-primary">{value}</dd>
+      <dd className="mt-1 flex items-center gap-2 break-words font-medium text-primary">
+        <HealthIndicator level={getHealthIndicatorLevel(value, label)} />
+        <span>{value}</span>
+      </dd>
     </div>
   );
+}
+
+function getOverallDeveloperHealthLevel(
+  health: DeveloperHealth,
+): HealthIndicatorLevel {
+  const levels = [
+    getHealthIndicatorLevel(health.backend.status),
+    getHealthIndicatorLevel(health.database.status),
+    getHealthIndicatorLevel(health.realtime.status),
+    getHealthIndicatorLevel(health.youtube.broadcastStatus),
+    getHealthIndicatorLevel(health.pwa.status),
+    getHealthIndicatorLevel(
+      health.push.configured ? "configured" : "not configured",
+    ),
+  ];
+
+  if (levels.includes("critical")) {
+    return "critical";
+  }
+  return levels.includes("degraded") ? "degraded" : "healthy";
 }
 
 function LiveOperationsWorkspace({
@@ -566,8 +1072,7 @@ function LiveOperationsWorkspace({
 }: {
   onNavigate: (path: string) => void;
 }) {
-  const { connection, error, isLoading, disconnect, markEnded } =
-    useSharedConnection();
+  const { connection, error, isLoading, disconnect } = useSharedConnection();
   const liveSession = useSharedLiveSession();
   const [sessionActionError, setSessionActionError] = useState<string | null>(
     null,
@@ -576,58 +1081,85 @@ function LiveOperationsWorkspace({
     string | null
   >(null);
   const [isUpdatingSession, setIsUpdatingSession] = useState(false);
-  const endedVideoId = useRef<string | null>(null);
-  const [playbackEntry, setPlaybackEntry] = useState(() => ({
-    videoId: connection?.videoId ?? null,
-    state: INITIAL_YOUTUBE_PLAYBACK,
-  }));
-  const playback =
-    playbackEntry.videoId === connection?.videoId
-      ? playbackEntry.state
-      : INITIAL_YOUTUBE_PLAYBACK;
+  const [playback, setPlayback] = useState<YouTubePlaybackState>(
+    INITIAL_YOUTUBE_PLAYBACK,
+  );
+  const playerRef = useRef<YouTubePlayer | null>(null);
+  const [playerReady, setPlayerReady] = useState(false);
+  const [playerMuted, setPlayerMuted] = useState(false);
 
   useEffect(() => {
     setPwaUpdateDeferred(
       "developer-live-operations",
-      isVerifiedLiveConnection(connection),
+      Boolean(connection || liveSession.session?.status === "live"),
     );
     return () => setPwaUpdateDeferred("developer-live-operations", false);
-  }, [connection]);
+  }, [connection, liveSession.session?.status]);
 
   const isSessionVerified = Boolean(
     liveSession.session && !liveSession.isLoading && !liveSession.error,
   );
   const isSessionLive =
     isSessionVerified && liveSession.session?.status === "live";
-  const isConnectionVerified = Boolean(
-    !isLoading && !error && isVerifiedLiveConnection(connection),
+  const hasSavedConnection = Boolean(
+    !isLoading && !error && connection,
   );
+  const sessionStartBlockedReason = hasSavedConnection
+    ? getSessionStartBlockedReason(connection)
+    : isLoading || error
+      ? null
+      : getSessionStartBlockedReason(null);
+  const canStartSession =
+    hasSavedConnection && sessionStartBlockedReason === null;
 
-  async function handleToggleSession() {
+  async function handleSessionAction(
+    action: LiveSessionAction,
+    confirmation?: {
+      operatorConfirmed: true;
+      playerReady: true;
+      playerStatus: "playing";
+    },
+  ) {
     setSessionActionError(null);
     setSessionActionMessage(null);
     if (!isSessionVerified || !liveSession.session) {
       setSessionActionError(
-        "The Daavi's Live app-session status is unavailable. Refresh it before changing the session.",
+        "The Premium Collections app-session status is unavailable. Refresh it before changing the session.",
       );
+      return;
+    }
+    if (action === "start" && sessionStartBlockedReason && !confirmation) {
+      setSessionActionError(sessionStartBlockedReason);
       return;
     }
     setIsUpdatingSession(true);
     try {
-      const result =
-        liveSession.session?.status === "live"
-          ? await liveSession.endSession(getDeveloperSessionToken())
-          : await liveSession.startSession(getDeveloperSessionToken());
+      if (action === "start") {
+        await liveSession.startSession(
+          getDeveloperSessionToken(),
+          confirmation,
+        );
+      } else if (action === "pause") {
+        await liveSession.pauseSession(getDeveloperSessionToken());
+      } else if (action === "resume") {
+        await liveSession.resumeSession(getDeveloperSessionToken());
+      } else {
+        await liveSession.endSession(getDeveloperSessionToken());
+      }
       setSessionActionMessage(
-        result.session.status === "live"
-          ? "Daavi's Live app session is now active."
-          : "Daavi's Live app session has ended. The YouTube broadcast was not stopped.",
+        action === "start"
+          ? "Premium Collections app session is now active."
+          : action === "pause"
+            ? "Premium Collections live room is paused. The YouTube broadcast continues."
+            : action === "resume"
+              ? "Premium Collections live room has resumed."
+              : "Premium Collections app session has ended. The YouTube broadcast was not stopped.",
       );
     } catch (requestError) {
       setSessionActionError(
         requestError instanceof Error
           ? requestError.message
-          : "The Daavi's Live session could not be updated.",
+          : "The Premium Collections session could not be updated.",
       );
     } finally {
       setIsUpdatingSession(false);
@@ -643,8 +1175,8 @@ function LiveOperationsWorkspace({
               Shared YouTube connection
             </h2>
             <p className="mt-1 text-sm leading-6 text-secondary">
-              Paste the active YouTube video link. This updates the same room
-              used by the owner dashboard and customers.
+              Manage the shared video used by the Business Owner dashboard and
+              customer room. YouTube broadcast controls remain in YouTube.
             </p>
           </div>
           <ConnectionBadge
@@ -655,20 +1187,32 @@ function LiveOperationsWorkspace({
         </div>
 
         <p className="mt-4 text-sm leading-5 text-secondary">
-          Both admin roles use the same backend-verified YouTube broadcast.
-          Connection changes are made from the shared connect route.
+          Both admin roles share the saved YouTube video link. Broadcast status
+          is only confirmed when official YouTube verification is available;
+          this dashboard never starts or stops the broadcast.
         </p>
+        <Button
+          className="mt-4"
+          onClick={() => onNavigate("/live/connect?role=developer")}
+          variant="secondary"
+        >
+          {connection ? "Replace shared video" : "Connect a YouTube video"}
+          <ArrowRight aria-hidden="true" size={16} />
+        </Button>
         {connection && (
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-            <p className="text-xs text-muted">
-              {connection.status === "live"
-                ? `Verified at ${connection.verifiedAt ? formatDate(connection.verifiedAt) : "unknown"}`
-                : connection.status === "ended"
-                  ? "The previous broadcast has ended."
-                  : "This saved link is not verified as an active broadcast."}
-            </p>
-            {isConnectionVerified && (
+          <>
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-muted">
+                {connection.status === "ended"
+                  ? "YouTube reported that the broadcast ended; current live status is unverified."
+                  : "This saved link does not confirm that a broadcast is active."}
+              </p>
               <Button
+                disabled={
+                  liveSession.isLoading ||
+                  Boolean(liveSession.error) ||
+                  liveSession.session?.status === "live"
+                }
                 onClick={() =>
                   void disconnect(getDeveloperSessionToken()).catch(
                     (disconnectError: unknown) =>
@@ -683,75 +1227,22 @@ function LiveOperationsWorkspace({
               >
                 Disconnect stream
               </Button>
+            </div>
+            {liveSession.session?.status === "live" && (
+              <p className="mt-2 text-xs leading-5 text-secondary">
+                End the Premium Collections shopping session before disconnecting this stream.
+              </p>
             )}
-          </div>
+          </>
         )}
       </Card>
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1.3fr)_minmax(15rem,0.7fr)]">
-        <Card className="p-0">
-          <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3 sm:px-5">
-            <h2 className="font-heading text-sm font-semibold">Video preview</h2>
-            <Badge variant={error ? "error" : connection ? "success" : "neutral"}>
-              {error ? "Status unavailable" : connection ? "URL connected" : "Not connected"}
-            </Badge>
-          </div>
-          <div className="relative aspect-video overflow-hidden bg-charcoal">
-            {!isLoading && !error && connection ? (
-              <YouTubeLivePlayer
-                className="absolute inset-0 size-full"
-                onStatusChange={(state) =>
-                  {
-                    setPlaybackEntry({
-                      videoId: connection?.videoId ?? null,
-                      state,
-                    });
-                    if (
-                      state.status === "ended" &&
-                      connection &&
-                      endedVideoId.current !== connection.videoId
-                    ) {
-                      endedVideoId.current = connection.videoId;
-                      void markEnded(getDeveloperSessionToken()).catch(
-                        (endError: unknown) =>
-                          setSessionActionError(
-                            endError instanceof Error
-                              ? endError.message
-                              : "The ended broadcast status could not be shared.",
-                          ),
-                      );
-                    }
-                  }
-                }
-                title="Shared YouTube Live preview"
-                videoId={connection.videoId}
-              />
-            ) : (
-              <div className="grid size-full place-items-center px-6 text-center text-sm text-white/70">
-                {isLoading
-                  ? "Loading the shared video connection…"
-                  : error
-                    ? "The shared YouTube connection could not be verified."
-                    : "No YouTube video is connected to the shared room."}
-              </div>
-            )}
-          </div>
-          <p className="px-4 py-3 text-xs leading-5 text-muted sm:px-5" role="status">
-            {isLoading
-              ? "Checking the shared YouTube connection."
-              : error
-                ? `Connection status unavailable: ${error}`
-                : connection
-                  ? `${getYouTubePlaybackLabel(playback.status)} · ${playback.message}`
-                  : "No shared YouTube video is connected. Broadcast status is unverified."}
-            </p>
-        </Card>
-
+      <div className="grid gap-4">
         <div className="grid content-start gap-4">
           <Card padding="compact">
             <div className="flex items-center justify-between gap-3">
               <h2 className="font-heading text-sm font-semibold">
-                Daavi&apos;s Live session
+                Premium Collections session
               </h2>
               <Badge
                 variant={
@@ -769,7 +1260,9 @@ function LiveOperationsWorkspace({
                   : !isSessionVerified
                     ? "Unavailable"
                     : isSessionLive
-                      ? "APP SESSION ACTIVE"
+                      ? liveSession.session?.isPaused
+                        ? "SESSION PAUSED"
+                        : "APP SESSION ACTIVE"
                       : "OFFLINE"}
               </Badge>
             </div>
@@ -780,7 +1273,9 @@ function LiveOperationsWorkspace({
                   (!isSessionVerified
                     ? "The shared app-session status is unavailable."
                     : isSessionLive
-                      ? `Started ${formatDate(liveSession.session?.startedAt ?? "")}. The YouTube broadcast is not stopped when this session ends.`
+                      ? liveSession.session?.isPaused
+                        ? `Paused since ${formatDate(liveSession.session?.updatedAt ?? "")}. The YouTube broadcast continues.`
+                        : `Started ${formatDate(liveSession.session?.startedAt ?? "")}. The YouTube broadcast is not stopped when this session ends.`
                       : "This shared status controls customer access to the live shopping room.")}
             </p>
             {isSessionVerified && liveSession.session?.updatedAt && (
@@ -801,33 +1296,48 @@ function LiveOperationsWorkspace({
                 {sessionActionError ?? sessionActionMessage}
               </p>
             )}
-            <Button
-              className="mt-4 w-full"
-              disabled={
-                isUpdatingSession ||
-                !isSessionVerified ||
-                (liveSession.session?.status !== "live" && !isConnectionVerified)
-              }
-              onClick={() => void handleToggleSession()}
-              variant={
-                isSessionLive ? "secondary" : "primary"
-              }
-            >
-              {isUpdatingSession
-                ? "Updating session…"
-                : !isSessionVerified
-                  ? "Session status unavailable"
-                  : isSessionLive
-                    ? "End Daavi's Live app session"
-                    : "Start Daavi's Live app session"}
-            </Button>
-            {isSessionVerified &&
-              !isSessionLive &&
-              !isConnectionVerified && (
-              <p className="mt-2 text-xs leading-5 text-muted">
-                Connect a YouTube video before starting the customer session.
-              </p>
-              )}
+            {connection?.videoId && (
+              <div className="relative mt-4 aspect-video overflow-hidden rounded-control bg-charcoal">
+                <YouTubeLivePlayer
+                  className="absolute inset-0 size-full"
+                  onPlayerReady={(player) => {
+                    playerRef.current = player;
+                    setPlayerReady(Boolean(player));
+                    if (player) setPlayerMuted(player.isMuted());
+                  }}
+                  onStatusChange={setPlayback}
+                  remotePauseState={
+                    liveSession.session?.status === "live"
+                      ? liveSession.session.isPaused
+                      : undefined
+                  }
+                  title="Developer shared YouTube preview"
+                  videoId={connection.videoId}
+                />
+              </div>
+            )}
+            <div className="mt-4">
+              <LivePowerControl
+                canOperatorConfirmStart={canConfirmLiveStartFromPreview(connection)}
+                canStartSession={canStartSession}
+                isBusy={isUpdatingSession}
+                onSessionAction={handleSessionAction}
+                onTogglePlayerMute={() => {
+                  const player = playerRef.current;
+                  if (!player) return;
+                  if (player.isMuted()) player.unMute();
+                  else player.mute();
+                  setPlayerMuted(player.isMuted());
+                }}
+                previewPlaying={playback.status === "playing"}
+                playerMuted={playerMuted}
+                playerReady={playerReady}
+                sessionPaused={liveSession.session?.isPaused ?? false}
+                sessionError={liveSession.error}
+                sessionLoading={liveSession.isLoading}
+                sessionStatus={liveSession.session?.status ?? null}
+              />
+            </div>
           </Card>
           <Card padding="compact">
             <h2 className="font-heading text-sm font-semibold">
@@ -837,7 +1347,7 @@ function LiveOperationsWorkspace({
               <Button
                 onClick={() =>
                   onNavigate(
-                    isConnectionVerified && connection
+                    connection
                       ? `/live/${connection.videoId}`
                       : "/",
                   )
@@ -904,7 +1414,7 @@ function PwaUpdateDiagnostics() {
     try {
       await registration.update();
       const currentStatus = registration.waiting
-        ? "An update is waiting for safe activation."
+        ? "An update is downloaded and will activate automatically after open sessions are safe."
         : registration.installing
           ? "An update is downloading."
           : "No new update is currently waiting.";
@@ -933,7 +1443,7 @@ function PwaUpdateDiagnostics() {
           setRegistration(currentRegistration);
           setStatus(
             currentRegistration.waiting
-              ? "An update is waiting for safe activation."
+              ? "An update is downloaded and will activate automatically after open sessions are safe."
               : currentRegistration.installing
                 ? "An update is downloading."
                 : "Service worker is registered.",
@@ -970,43 +1480,10 @@ function PwaUpdateDiagnostics() {
   );
 }
 
-function SettingsWorkspace({
-  sessionExpiresAt,
-}: {
-  sessionExpiresAt: number;
-}) {
-  return (
-    <div className="grid gap-4">
-      <Card>
-        <div className="flex items-start gap-3">
-          <ShieldCheck aria-hidden="true" className="mt-0.5 text-secondary" size={19} />
-          <div>
-            <h2 className="font-heading text-base font-semibold">
-              Developer session
-            </h2>
-            <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-[10rem_1fr]">
-              <dt className="text-muted">Signed in as</dt>
-              <dd className="font-medium">Developer</dd>
-              <dt className="text-muted">Session expires</dt>
-              <dd className="font-medium">{formatDate(sessionExpiresAt)}</dd>
-            </dl>
-            <p className="mt-4 text-xs leading-5 text-muted">
-              Credentials and password hashes are not available in this dashboard.
-            </p>
-          </div>
-        </div>
-        <div className="mt-5 flex items-center gap-2 border-t border-border pt-4 text-xs text-muted">
-          <Wrench aria-hidden="true" size={15} />
-          Developer access and connection changes are authenticated by the backend.
-        </div>
-      </Card>
-      <PushTestWorkspace />
-      <DatabaseControlCentreWorkspace />
-    </div>
-  );
-}
-
-function PushTestWorkspace() {
+function PushBroadcastWorkspace() {
+  const [title, setTitle] = useState("Premium Collections");
+  const [body, setBody] = useState("");
+  const [destination, setDestination] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1017,40 +1494,52 @@ function PushTestWorkspace() {
     subscribed: number;
   } | null>(null);
 
-  async function sendTestNotification() {
+  async function sendBroadcast() {
     setError(null);
     setResult(null);
     setIsSending(true);
     try {
       const token = getDeveloperSessionToken();
-      const response = await fetch("/api/dev-admin/push/test", {
+      const response = await fetch("/api/dev-admin/push/broadcast", {
         method: "POST",
         headers: {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ confirm: true }),
+        body: JSON.stringify({
+          confirm: true,
+          title: title.trim(),
+          body: body.trim(),
+          ...(destination.trim()
+            ? { destination: destination.trim() }
+            : {}),
+        }),
       });
       const text = await response.text();
       if (!text.trim()) {
-        throw new Error("Push test returned an empty response.");
+        throw new Error("Push broadcast returned an empty response.");
       }
       const payload = JSON.parse(text) as unknown;
       if (!response.ok) {
+        const retryAfterSeconds =
+          isRecord(payload) && typeof payload.retryAfterSeconds === "number"
+            ? ` Try again in ${payload.retryAfterSeconds} seconds.`
+            : "";
         throw new Error(
           isRecord(payload) && typeof payload.error === "string"
-            ? payload.error
-            : `Push test failed (HTTP ${response.status}).`,
+            ? `${payload.error}${retryAfterSeconds}`
+            : `Push broadcast failed (HTTP ${response.status}).`,
         );
       }
       if (
         !isRecord(payload) ||
+        payload.broadcast !== true ||
         typeof payload.sent !== "number" ||
         typeof payload.failed !== "number" ||
         typeof payload.removedExpired !== "number" ||
         typeof payload.subscribed !== "number"
       ) {
-        throw new Error("Push test returned invalid delivery details.");
+        throw new Error("Push broadcast returned invalid delivery details.");
       }
       setResult({
         sent: payload.sent,
@@ -1063,7 +1552,7 @@ function PushTestWorkspace() {
       setError(
         requestError instanceof Error
           ? requestError.message
-          : "Push notification test failed.",
+          : "Push notification broadcast failed.",
       );
     } finally {
       setIsSending(false);
@@ -1072,33 +1561,115 @@ function PushTestWorkspace() {
 
   return (
     <Card>
-      <h2 className="font-heading text-base font-semibold">Push notification test</h2>
+      <h2 className="font-heading text-base font-semibold">
+        Compose a push notification
+      </h2>
       <p className="mt-1 text-sm leading-6 text-secondary">
-        Sends a clearly labelled diagnostic notification to every currently
-        subscribed device. This is a real push, not a local preview.
+        Write and preview your message, then send it to active devices whose
+        users have allowed notifications. Installing the app alone does not
+        grant push permission.
       </p>
-      <label className="mt-4 flex items-start gap-2 text-sm leading-5 text-secondary">
-        <input
-          checked={confirmed}
-          className="mt-1"
-          onChange={(event) => setConfirmed(event.target.checked)}
-          type="checkbox"
-        />
-        I understand this sends a notification to all subscribed devices.
-      </label>
-      <Button
-        className="mt-4"
-        disabled={!confirmed || isSending}
-        onClick={() => void sendTestNotification()}
-        variant="secondary"
-      >
-        {isSending ? "Sending test…" : "Send diagnostic notification"}
-      </Button>
+      <div className="mt-5 grid min-w-0 gap-5 lg:grid-cols-2">
+        <div className="grid min-w-0 content-start gap-4">
+          <label className="grid min-w-0 gap-1.5 text-sm font-medium">
+            Notification title
+            <input
+              className="min-h-11 w-full min-w-0 rounded-control border border-border px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-charcoal/20"
+              maxLength={60}
+              onChange={(event) => setTitle(event.target.value)}
+              value={title}
+            />
+            <span className="text-right text-xs font-normal text-muted">
+              {title.length}/60
+            </span>
+          </label>
+          <label className="grid min-w-0 gap-1.5 text-sm font-medium">
+            Message
+            <textarea
+              className="min-h-28 w-full min-w-0 resize-y rounded-control border border-border px-3 py-2 text-sm leading-6 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-charcoal/20"
+              maxLength={180}
+              onChange={(event) => setBody(event.target.value)}
+              placeholder="Write a short update for your customers."
+              value={body}
+            />
+            <span className="text-right text-xs font-normal text-muted">
+              {body.length}/180
+            </span>
+          </label>
+          <label className="grid min-w-0 gap-1.5 text-sm font-medium">
+            Destination (optional)
+            <input
+              className="min-h-11 w-full min-w-0 rounded-control border border-border px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-charcoal/20"
+              maxLength={2048}
+              onChange={(event) => setDestination(event.target.value)}
+              placeholder="/live/VIDEO_ID"
+              type="text"
+              value={destination}
+            />
+            <span className="text-xs font-normal leading-5 text-muted">
+              Opens this same-site app route when a customer taps the notification.
+            </span>
+          </label>
+          <label className="flex items-start gap-2 text-sm leading-5 text-secondary">
+            <input
+              checked={confirmed}
+              className="mt-1 shrink-0"
+              onChange={(event) => setConfirmed(event.target.checked)}
+              type="checkbox"
+            />
+            Send this message to all active, opted-in notification devices.
+          </label>
+          <Button
+            disabled={
+              !confirmed ||
+              isSending ||
+              !title.trim() ||
+              !body.trim()
+            }
+            onClick={() => void sendBroadcast()}
+          >
+            <BellRing aria-hidden="true" size={16} />
+            {isSending ? "Sending…" : "Send notification"}
+          </Button>
+        </div>
+        <div className="min-w-0 rounded-card border border-border bg-soft-grey/60 p-4">
+          <p className="text-xs font-semibold uppercase tracking-wide text-muted">
+            Live preview · not sent
+          </p>
+          <div className="mt-3 flex min-w-0 items-start gap-3 rounded-control border border-border bg-white p-3 shadow-soft">
+            <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-charcoal text-white">
+              <BellRing aria-hidden="true" size={18} />
+            </span>
+            <div className="min-w-0">
+              <p className="break-words text-sm font-semibold text-primary">
+                {title.trim() || "Premium Collections"}
+              </p>
+              <p className="mt-1 break-words text-sm leading-5 text-secondary">
+                {body.trim() || "Your message will appear here."}
+              </p>
+              <p className="mt-2 text-[0.65rem] text-muted">
+                Premium Collections · now
+              </p>
+              {destination.trim() && (
+                <p className="mt-1 break-all text-[0.65rem] text-muted">
+                  Opens {destination.trim()}
+                </p>
+              )}
+            </div>
+          </div>
+          <p className="mt-3 text-xs leading-5 text-muted">
+            Previewing does not send anything. Notifications can only reach
+            users with permission and an active browser subscription.
+          </p>
+        </div>
+      </div>
       {error && <p className="mt-3 text-sm text-error" role="alert">{error}</p>}
       {result && (
         <p className="mt-3 text-sm leading-6 text-secondary" role="status">
-          Sent {result.sent} of {result.subscribed}; failed {result.failed};
-          removed expired {result.removedExpired}.
+          {result.subscribed === 0
+            ? "No active notification subscriptions were available, so no devices were notified."
+            : `Push provider accepted ${result.sent} of ${result.subscribed} notifications.`}{" "}
+          Failed {result.failed}; removed expired {result.removedExpired}.
         </p>
       )}
     </Card>
@@ -1121,7 +1692,11 @@ function ConnectionBadge({
     return <Badge variant="neutral">Checking</Badge>;
   }
   return connection ? (
-    <Badge variant="success">URL connected</Badge>
+    <Badge variant="neutral">
+      {connection.status === "ended"
+        ? "URL saved · ended"
+        : "URL saved · unverified"}
+    </Badge>
   ) : (
     <Badge variant="warning">No video connected</Badge>
   );

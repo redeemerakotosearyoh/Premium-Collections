@@ -1,4 +1,4 @@
-firm br# 01 — Existing Design Audit (Daavi's Live frontend)
+firm br# 01 — Existing Design Audit (Premium Collections frontend)
 
 Audited against the working tree: React 19 + TypeScript + Vite + Tailwind CSS v4 (`@import "tailwindcss"` with an `@theme inline` block — there is **no** `tailwind.config.js`; tokens live in `src/styles/index.css`) + Lucide React.
 

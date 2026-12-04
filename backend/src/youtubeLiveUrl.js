@@ -12,9 +12,13 @@ export function extractYouTubeVideoId(value) {
     return null;
   }
 
+  const trimmedValue = value.trim();
+  const normalizedValue = /^[a-z][a-z\d+.-]*:\/\//i.test(trimmedValue)
+    ? trimmedValue
+    : `https://${trimmedValue}`;
   let url;
   try {
-    url = new URL(value.trim());
+    url = new URL(normalizedValue);
   } catch (error) {
     if (error instanceof TypeError) {
       return null;
@@ -35,7 +39,7 @@ export function extractYouTubeVideoId(value) {
   const pathSegments = url.pathname.split("/").filter(Boolean);
   let videoId = null;
   if (url.hostname.toLowerCase().endsWith("youtu.be")) {
-    videoId = pathSegments[0] ?? null;
+    videoId = pathSegments.length === 1 ? pathSegments[0] : null;
   } else if (url.pathname === "/watch") {
     videoId = url.searchParams.get("v");
   } else if (

@@ -13,40 +13,46 @@ const PRECACHE_URLS = [
   "/icons/favicon-16.png",
   "/icons/favicon.ico",
 ];
+let updateActivationRequested = false;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
-      const cache = await caches.open(CACHE_NAME);
-      await cache.addAll(PRECACHE_URLS);
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        await cache.addAll(PRECACHE_URLS);
 
-      const shellResponse = await fetch("/");
-      if (!shellResponse.ok) {
-        throw new Error(`Unable to precache the application shell: ${shellResponse.status}`);
-      }
-
-      const shellHtml = await shellResponse.clone().text();
-      const assetUrls = [
-        ...shellHtml.matchAll(/(?:src|href)="([^"]+\.(?:js|css)(?:\?[^"]*)?)"/g),
-      ]
-        .map((match) => match[1])
-        .filter((url) => url && url.startsWith("/") && !url.startsWith("//"));
-
-      await cache.put("/", shellResponse);
-      await cache.addAll([...new Set(assetUrls)]);
-
-      const imageUrls = [];
-      for (const assetUrl of assetUrls.filter((url) => url.endsWith(".js"))) {
-        const script = await cache.match(assetUrl);
-        if (script) {
-          const scriptText = await script.text();
-          imageUrls.push(
-            ...[...scriptText.matchAll(/\/assets\/[A-Za-z0-9._-]+\.(?:png|jpe?g|webp|svg)/g)]
-              .map((match) => match[0]),
-          );
+        const shellResponse = await fetch("/");
+        if (!shellResponse.ok) {
+          throw new Error(`Unable to precache the application shell: ${shellResponse.status}`);
         }
+
+        const shellHtml = await shellResponse.clone().text();
+        const assetUrls = [
+          ...shellHtml.matchAll(/(?:src|href)="([^"]+\.(?:js|css)(?:\?[^"]*)?)"/g),
+        ]
+          .map((match) => match[1])
+          .filter((url) => url && url.startsWith("/") && !url.startsWith("//"));
+
+        await cache.put("/", shellResponse);
+        await cache.addAll([...new Set(assetUrls)]);
+
+        const imageUrls = [];
+        for (const assetUrl of assetUrls.filter((url) => url.endsWith(".js"))) {
+          const script = await cache.match(assetUrl);
+          if (script) {
+            const scriptText = await script.text();
+            imageUrls.push(
+              ...[...scriptText.matchAll(/\/assets\/[A-Za-z0-9._-]+\.(?:png|jpe?g|webp|svg)/g)]
+                .map((match) => match[0]),
+            );
+          }
+        }
+        await cache.addAll([...new Set(imageUrls)]);
+      } catch (error) {
+        await caches.delete(CACHE_NAME);
+        throw error;
       }
-      await cache.addAll([...new Set(imageUrls)]);
     })(),
   );
 });
@@ -66,8 +72,15 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("message", (event) => {
-  if (event.data?.type === "CHECK_UPDATE_SAFETY") {
+  if (
+    event.data?.type === "ACTIVATE_UPDATE" ||
+    event.data?.type === "CHECK_UPDATE_SAFETY" ||
+    event.data?.type === "UPDATE_SAFETY_CHANGED"
+  ) {
+    updateActivationRequested = true;
     event.waitUntil(activateWhenClientsAreSafe());
+  } else if (event.data?.type === "GET_BUILD_ID") {
+    event.ports[0]?.postMessage({ buildId: BUILD_ID });
   }
 });
 
@@ -92,7 +105,7 @@ self.addEventListener("push", (event) => {
       }
 
       await self.registration.showNotification(
-        typeof payload.title === "string" ? payload.title : "Daavi's Live",
+        typeof payload.title === "string" ? payload.title : "Premium Collections",
         {
           body: typeof payload.body === "string" ? payload.body : "",
           icon: typeof payload.icon === "string"
@@ -134,15 +147,16 @@ self.addEventListener("notificationclick", (event) => {
       const existingWindow = windows[0];
       if (existingWindow) {
         try {
-          const navigatedWindow =
-            existingWindow.url === targetUrl.href
-              ? existingWindow
-              : await existingWindow.navigate(targetUrl.href);
-          await (navigatedWindow ?? existingWindow).focus();
+          const navigatedWindow = existingWindow.url === targetUrl.href
+            ? existingWindow
+            : await existingWindow.navigate(targetUrl.href);
+          if (navigatedWindow) {
+            await navigatedWindow.focus();
+            return;
+          }
         } catch {
-          await existingWindow.focus();
+          // A closed or restricted client should not block opening the target.
         }
-        return;
       }
 
       await self.clients.openWindow(targetUrl.href);
@@ -239,7 +253,15 @@ async function activateWhenClientsAreSafe() {
     windows.map((client) => requestClientSafety(client)),
   );
   if (safetyChecks.every((isSafe) => isSafe === true)) {
+    for (const client of windows) {
+      client.postMessage({ type: "UPDATE_ACTIVATING" });
+    }
     await self.skipWaiting();
+    return;
+  }
+
+  for (const client of windows) {
+    client.postMessage({ type: "UPDATE_DEFERRED" });
   }
 }
 
@@ -257,9 +279,18 @@ function requestClientSafety(client) {
       resolve(event.data?.active === false);
     };
 
-    client.postMessage(
-      { type: "CHECK_LIVE_SESSION_BEFORE_UPDATE" },
-      [channel.port2],
-    );
+    try {
+      client.postMessage(
+        {
+          type: "CHECK_LIVE_SESSION_BEFORE_UPDATE",
+          activationRequested: true,
+        },
+        [channel.port2],
+      );
+    } catch {
+      clearTimeout(timeout);
+      channel.port1.close();
+      resolve(false);
+    }
   });
 }

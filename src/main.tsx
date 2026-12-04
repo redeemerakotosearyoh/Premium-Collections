@@ -2,9 +2,12 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import { SharedLiveSessionProvider } from "./features/live/SharedLiveSession";
-import { registerServiceWorker } from "./features/pwa/registerServiceWorker";
 import { SharedYouTubeConnectionProvider } from "./features/live/SharedYouTubeConnection";
+import { registerServiceWorker } from "./features/pwa/registerServiceWorker";
+import { configureApiTransport } from "./apiConfig";
 import "./styles/index.css";
+
+configureApiTransport();
 
 const rootElement = document.getElementById("root");
 

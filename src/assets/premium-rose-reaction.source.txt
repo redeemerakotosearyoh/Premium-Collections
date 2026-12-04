@@ -1,0 +1,2 @@
+Source: rose artwork cropped from a user-provided visual reference for the application.
+Processing: cropped and color-masked to remove the screenshot background; saved as a 130x125 transparent PNG for small 22px/28px display.

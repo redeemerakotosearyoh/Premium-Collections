@@ -1,0 +1,45 @@
+services:
+  - type: web
+    name: premium-collections
+    runtime: node
+    plan: free
+    numInstances: 1
+    branch: main
+    rootDir: .
+    autoDeployTrigger: commit
+    buildCommand: npm ci && npm run build
+    startCommand: npm run backend
+    healthCheckPath: /api/health/ready
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DEV_AUTH_USERNAME
+        sync: false
+      - key: DEV_AUTH_PASSWORD_HASH
+        sync: false
+      - key: DEV_SESSION_SECRET
+        sync: false
+      - key: DEV_ADMIN_USERNAME
+        sync: false
+      - key: DEV_ADMIN_PASSWORD_HASH
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_EXPECTED_PROJECT_REF
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: APP_PUBLIC_ORIGIN
+        sync: false
+      - key: YOUTUBE_API_KEY
+        sync: false
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false
+      - key: PUSH_STORAGE_ENCRYPTION_KEY
+        sync: false
+      - key: PUSH_STORAGE_ENCRYPTION_KEY_PREVIOUS
+        sync: false

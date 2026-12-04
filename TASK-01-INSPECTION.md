@@ -1,6 +1,6 @@
-DAAVI'S LIVE — TASK 01: PROJECT INSPECTION
+PREMIUM COLLECTIONS — TASK 01: PROJECT INSPECTION
 
-You are working on Daavi's Live, a mobile-first live-shopping web application for a Ghanaian clothing business.
+You are working on Premium Collections, a mobile-first live-shopping web application for a Ghanaian clothing business.
 
 Read the complete "CLAUDE.md" file in the project root before doing anything.
 
@@ -17,7 +17,7 @@ Instructions
 5. Check for existing code that should be preserved.
 6. Identify missing foundations required for our proposed React, TypeScript and Vite application.
 7. Identify any technical conflicts, duplicate files, configuration problems or potential risks.
-8. Recommend a clean, maintainable folder structure for Daavi's Live, explaining the responsibility of each major folder.
+8. Recommend a clean, maintainable folder structure for Premium Collections, explaining the responsibility of each major folder.
 9. Separate what already exists from what still needs to be created.
 
 Strict restrictions
@@ -42,11 +42,11 @@ Return a report containing:
 6. Exact next steps you recommend.
 
 Stop after producing the report. Wait for my explicit approval before making any changes.
-DAAVI'S LIVE — TASK 02: CREATE THE PROJECT STRUCTURE
+PREMIUM COLLECTIONS — TASK 02: CREATE THE PROJECT STRUCTURE
 
 Project context
 
-We are building Daavi's Live, a mobile-first live-shopping web application for a Ghanaian clothing business.
+We are building Premium Collections, a mobile-first live-shopping web application for a Ghanaian clothing business.
 
 The application will allow customers to watch an embedded YouTube Live broadcast, enter a display name, comment, react, view pinned announcements and submit purchase requests.
 
@@ -61,7 +61,7 @@ Read the permanent project instructions in "CLAUDE.md" before proceeding.
 
 Task objective
 
-Create a clean, organized folder and file structure for the Daavi's Live application in the VS Code Explorer.
+Create a clean, organized folder and file structure for the Premium Collections application in the VS Code Explorer.
 
 This task is strictly about establishing the project foundation. Do not build the actual interfaces or business functionality yet.
 
@@ -135,7 +135,7 @@ Do not create empty files everywhere unnecessarily. Only create additional files
 5. Establish basic application startup
 
 - Ensure the React application can start.
-- Add a minimal temporary startup screen identifying the project as Daavi's Live.
+- Add a minimal temporary startup screen identifying the project as Premium Collections.
 - Do not design the actual customer interface yet.
 - Do not create dashboard interfaces yet.
 - Do not connect Supabase or YouTube yet.

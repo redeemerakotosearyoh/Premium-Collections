@@ -4,7 +4,11 @@ import { DatabaseControlCentre } from "../src/databaseControlCentre.js";
 
 const rpcNames = [
   "set_live_room_youtube",
+  "set_live_room_youtube_verification",
+  "set_live_room_youtube_status",
+  "clear_live_room_youtube",
   "set_live_room_session",
+  "set_live_room_session_paused",
   "create_live_message",
   "create_live_reaction",
   "remove_live_message",
@@ -15,6 +19,14 @@ const rpcNames = [
   "save_business_settings",
   "save_business_settings_with_payment_instructions",
   "save_live_session_overlay",
+  "set_live_session_pinned_text",
+  "set_live_customer_moderation",
+  "heartbeat_live_room_viewer",
+  "leave_live_room_viewer",
+  "get_live_room_viewer_count",
+  "get_live_room_viewers",
+  "get_daavi_follow_state",
+  "set_daavi_customer_follow",
   "record_live_room_audit",
   "page_live_messages",
   "record_dashboard_auth_event",
@@ -24,6 +36,10 @@ const rpcNames = [
   "get_daavi_database_overview",
   "get_daavi_database_diagnostics",
   "get_push_notification_delivery_summary",
+  "enqueue_push_notification_run",
+  "claim_push_notification_deliveries",
+  "complete_push_notification_delivery",
+  "cancel_push_notification_run",
 ];
 const deliverySummary = {
   pendingDeliveries: 1,
@@ -34,6 +50,23 @@ const deliverySummary = {
   expiredSubscriptions: 6,
   lastSuccessfulDelivery: new Date().toISOString(),
 };
+const writeRpcsNotProbed = [
+  "set_live_session_pinned_text",
+  "set_live_room_session_paused",
+  "set_live_customer_moderation",
+  "heartbeat_live_room_viewer",
+  "leave_live_room_viewer",
+  "get_live_room_viewer_count",
+  "get_live_room_viewers",
+  "get_daavi_follow_state",
+  "set_daavi_customer_follow",
+  "set_live_room_youtube_status",
+  "clear_live_room_youtube",
+  "enqueue_push_notification_run",
+  "claim_push_notification_deliveries",
+  "complete_push_notification_delivery",
+  "cancel_push_notification_run",
+];
 
 test("database readiness verifies API, expected tables, RPCs, and real counts", async () => {
   const requests = [];
@@ -113,6 +146,27 @@ test("database readiness verifies API, expected tables, RPCs, and real counts", 
   assert.equal(result.errors.length, 0);
   assert.equal(requests.some(({ init }) => init.method === "DELETE"), false);
   assert.equal(requests.some(({ init }) => init.method === "PATCH"), false);
+
+  const moderationTableRequest = requests.find(({ url }) =>
+    url.pathname.endsWith("/live_customer_moderation"),
+  );
+  assert.ok(moderationTableRequest);
+  assert.equal(
+    moderationTableRequest.url.searchParams.get("select"),
+    "session_id,customer_id,customer_name,is_muted,is_blocked,updated_at,updated_by_role,updated_by_identity",
+  );
+  assert.equal(moderationTableRequest.url.searchParams.get("limit"), "0");
+
+  for (const rpcName of writeRpcsNotProbed) {
+    assert.equal(result.rpcs[rpcName].advertised, true, rpcName);
+    assert.equal(result.rpcs[rpcName].executable, null, rpcName);
+    assert.ok(result.requiredRpcsNotExecuted.includes(rpcName), rpcName);
+    assert.equal(
+      requests.some(({ url }) => url.pathname.endsWith(`/rpc/${rpcName}`)),
+      false,
+      `${rpcName} must not be executed by a health check`,
+    );
+  }
 });
 
 test("database readiness reports missing schema without claiming operation", async () => {
@@ -143,6 +197,100 @@ test("database readiness reports missing schema without claiming operation", asy
   assert.equal(result.databaseOperational, false);
   assert.equal(result.recordCounts, null);
 });
+
+for (const missingObject of [
+  {
+    name: "live_customer_moderation table",
+    fetchOptions: { missingTable: "live_customer_moderation" },
+    verify(result) {
+      assert.equal(result.tables.live_customer_moderation.available, false);
+      assert.equal(result.requiredTablesAvailable, false);
+    },
+  },
+  {
+    name: "set_live_session_pinned_text RPC",
+    fetchOptions: { missingRpc: "set_live_session_pinned_text" },
+    verify(result) {
+      assert.equal(result.rpcs.set_live_session_pinned_text.advertised, false);
+      assert.equal(result.requiredRpcsAvailable, false);
+    },
+  },
+  {
+    name: "set_live_customer_moderation RPC",
+    fetchOptions: { missingRpc: "set_live_customer_moderation" },
+    verify(result) {
+      assert.equal(result.rpcs.set_live_customer_moderation.advertised, false);
+      assert.equal(result.requiredRpcsAvailable, false);
+    },
+  },
+  {
+    name: "set_live_room_youtube_status RPC",
+    fetchOptions: { missingRpc: "set_live_room_youtube_status" },
+    verify(result) {
+      assert.equal(result.rpcs.set_live_room_youtube_status.advertised, false);
+      assert.equal(result.requiredRpcsAvailable, false);
+    },
+  },
+  {
+    name: "clear_live_room_youtube RPC",
+    fetchOptions: { missingRpc: "clear_live_room_youtube" },
+    verify(result) {
+      assert.equal(result.rpcs.clear_live_room_youtube.advertised, false);
+      assert.equal(result.requiredRpcsAvailable, false);
+    },
+  },
+  {
+    name: "enqueue_push_notification_run RPC",
+    fetchOptions: { missingRpc: "enqueue_push_notification_run" },
+    verify(result) {
+      assert.equal(result.rpcs.enqueue_push_notification_run.advertised, false);
+      assert.equal(result.requiredRpcsAvailable, false);
+    },
+  },
+  {
+    name: "claim_push_notification_deliveries RPC",
+    fetchOptions: { missingRpc: "claim_push_notification_deliveries" },
+    verify(result) {
+      assert.equal(
+        result.rpcs.claim_push_notification_deliveries.advertised,
+        false,
+      );
+      assert.equal(result.requiredRpcsAvailable, false);
+    },
+  },
+  {
+    name: "complete_push_notification_delivery RPC",
+    fetchOptions: { missingRpc: "complete_push_notification_delivery" },
+    verify(result) {
+      assert.equal(
+        result.rpcs.complete_push_notification_delivery.advertised,
+        false,
+      );
+      assert.equal(result.requiredRpcsAvailable, false);
+    },
+  },
+  {
+    name: "cancel_push_notification_run RPC",
+    fetchOptions: { missingRpc: "cancel_push_notification_run" },
+    verify(result) {
+      assert.equal(result.rpcs.cancel_push_notification_run.advertised, false);
+      assert.equal(result.requiredRpcsAvailable, false);
+    },
+  },
+]) {
+  test(`database readiness detects a missing ${missingObject.name}`, async () => {
+    const centre = new DatabaseControlCentre({
+      supabaseUrl: "https://project.example.invalid",
+      serviceRoleKey: "server-only-test-key",
+      fetchImpl: createHealthyFetch(null, missingObject.fetchOptions),
+    });
+
+    const result = await centre.inspect();
+
+    missingObject.verify(result);
+    assert.equal(result.databaseOperational, false);
+  });
+}
 
 test("database readiness rejects an advertised but failing pagination RPC", async () => {
   const centre = new DatabaseControlCentre({
@@ -262,13 +410,23 @@ test("database readiness remains responsive when Supabase does not answer", asyn
   assert.ok(Date.now() - startedAt < 1_000);
 });
 
-function createHealthyFetch(failedRpc = null) {
+function createHealthyFetch(
+  failedRpc = null,
+  { missingTable = null, missingRpc = null } = {},
+) {
   return async (input, init) => {
     const url = new URL(input);
     if (url.pathname === "/rest/v1/") {
       return jsonResponse({
-        paths: Object.fromEntries(rpcNames.map((name) => [`/rpc/${name}`, {}])),
+        paths: Object.fromEntries(
+          rpcNames
+            .filter((name) => name !== missingRpc)
+            .map((name) => [`/rpc/${name}`, {}]),
+        ),
       });
+    }
+    if (missingTable && url.pathname.endsWith(`/${missingTable}`)) {
+      return new Response("{}", { status: 404 });
     }
     if (
       failedRpc &&

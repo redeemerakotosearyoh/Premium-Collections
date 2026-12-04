@@ -9,6 +9,7 @@ import { SharedConnectionReadGuard } from "./sharedConnectionReadGuard";
 import {
   SharedYouTubeConnectionContext,
   type LiveRoomConnection,
+  type YouTubeVerificationResult,
 } from "./sharedYouTubeConnectionContext";
 
 const videoIdPattern = /^[A-Za-z0-9_-]{11}$/;
@@ -37,7 +38,9 @@ export function SharedYouTubeConnectionProvider({
       if (!readGuard.isCurrentRead(read)) {
         return null;
       }
-      setConnection(nextConnection);
+      setConnection((current) =>
+        retainVerificationReason(current, nextConnection),
+      );
       setError(null);
       return nextConnection;
     } catch (requestError) {
@@ -58,18 +61,19 @@ export function SharedYouTubeConnectionProvider({
   }, [readGuard]);
 
   const updateConnection = useCallback(
-    async (videoId: string, token: string | null) => {
+    async (youtubeUrl: string, token: string | null) => {
       if (!token) {
         throw new Error("Your dashboard session is missing. Sign in again.");
       }
 
+      const expectedConnection = getConnectionSnapshot(connection);
       const response = await fetch("/api/live/youtube", {
         method: "PUT",
         headers: {
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ videoId }),
+        body: JSON.stringify({ youtubeUrl, expectedConnection }),
       });
 
       if (response.status === 401) {
@@ -78,8 +82,11 @@ export function SharedYouTubeConnectionProvider({
       if (response.status === 403) {
         throw new Error("Your account is not permitted to connect this stream.");
       }
-      if (response.status === 400) {
+      if ([400, 409, 422].includes(response.status)) {
         const payload: unknown = await response.json();
+        if (response.status === 409) {
+          await refresh();
+        }
         throw new Error(readApiError(payload));
       }
       if (!response.ok) {
@@ -93,10 +100,59 @@ export function SharedYouTubeConnectionProvider({
       if (!nextConnection) {
         throw new Error("The shared stream service returned no connection.");
       }
+      const verification = parseVerificationPayload(payload);
+      const verifiedConnection = {
+        ...nextConnection,
+        verificationReason: verification.reason,
+      };
       readGuard.noteConnectionUpdate();
-      setConnection(nextConnection);
+      setConnection(verifiedConnection);
       setError(null);
-      return nextConnection;
+      return { connection: verifiedConnection, verification };
+    },
+    [connection, readGuard, refresh],
+  );
+
+  const verifyConnection = useCallback(
+    async (token: string | null) => {
+      if (!token) {
+        throw new Error("Your dashboard session is missing. Sign in again.");
+      }
+
+      const response = await fetch("/api/live/youtube/verify", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) {
+        if (response.status === 401) {
+          throw new Error("Your dashboard session has expired. Sign in again.");
+        }
+        if (response.status === 403) {
+          throw new Error("Your account is not permitted to verify this stream.");
+        }
+        if (response.status === 409) {
+          const payload: unknown = await response.json();
+          throw new Error(readApiError(payload));
+        }
+        throw new Error(
+          `Could not verify the shared stream connection (status ${response.status}).`,
+        );
+      }
+
+      const payload: unknown = await response.json();
+      const nextConnection = parseConnectionPayload(payload);
+      if (!nextConnection) {
+        throw new Error("The shared stream service returned no connection.");
+      }
+      const verification = parseVerificationPayload(payload);
+      const verifiedConnection = {
+        ...nextConnection,
+        verificationReason: verification.reason,
+      };
+      readGuard.noteConnectionUpdate();
+      setConnection(verifiedConnection);
+      setError(null);
+      return { connection: verifiedConnection, verification };
     },
     [readGuard],
   );
@@ -106,11 +162,21 @@ export function SharedYouTubeConnectionProvider({
       if (!token) {
         throw new Error("Your dashboard session is missing. Sign in again.");
       }
+      const expectedConnection = getConnectionSnapshot(connection);
       const response = await fetch("/api/live/youtube", {
         method: "DELETE",
-        headers: { Authorization: `Bearer ${token}` },
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ expectedConnection }),
       });
       if (!response.ok) {
+        if (response.status === 409) {
+          const payload: unknown = await response.json();
+          await refresh();
+          throw new Error(readApiError(payload));
+        }
         throw new Error(
           response.status === 401
             ? "Your dashboard session has expired. Sign in again."
@@ -126,7 +192,7 @@ export function SharedYouTubeConnectionProvider({
       setConnection(null);
       setError(null);
     },
-    [readGuard],
+    [connection, readGuard, refresh],
   );
 
   const markEnded = useCallback(
@@ -134,15 +200,21 @@ export function SharedYouTubeConnectionProvider({
       if (!token) {
         throw new Error("Your dashboard session is missing. Sign in again.");
       }
+      const expectedConnection = getConnectionSnapshot(connection);
       const response = await fetch("/api/live/youtube", {
         method: "PATCH",
         headers: {
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ status: "ended" }),
+        body: JSON.stringify({ status: "ended", expectedConnection }),
       });
       if (!response.ok) {
+        if (response.status === 409) {
+          const payload: unknown = await response.json();
+          await refresh();
+          throw new Error(readApiError(payload));
+        }
         throw new Error(
           response.status === 401
             ? "Your dashboard session has expired. Sign in again."
@@ -155,17 +227,28 @@ export function SharedYouTubeConnectionProvider({
         throw new Error("The shared stream service returned an invalid end status.");
       }
       readGuard.noteConnectionUpdate();
-      setConnection(nextConnection);
+      setConnection((current) =>
+        retainVerificationReason(current, nextConnection),
+      );
       setError(null);
       return nextConnection;
     },
-    [readGuard],
+    [connection, readGuard, refresh],
   );
 
   useEffect(() => {
-    const initialLoad = window.setTimeout(() => {
-      void refresh();
-    }, 0);
+    let fallbackPoll: number | null = null;
+    const startFallbackPoll = () => {
+      if (fallbackPoll === null) {
+        fallbackPoll = window.setInterval(() => void refresh(), 10_000);
+      }
+    };
+    const stopFallbackPoll = () => {
+      if (fallbackPoll !== null) {
+        window.clearInterval(fallbackPoll);
+        fallbackPoll = null;
+      }
+    };
     const updates = new EventSource("/api/live/youtube/events");
     const handleUpdate = (event: Event) => {
       try {
@@ -174,7 +257,10 @@ export function SharedYouTubeConnectionProvider({
         );
         const nextConnection = parseConnectionPayload(payload);
         readGuard.noteConnectionUpdate();
-        setConnection(nextConnection);
+        stopFallbackPoll();
+        setConnection((current) =>
+          retainVerificationReason(current, nextConnection),
+        );
         setError(null);
         setIsLoading(false);
       } catch (eventError) {
@@ -190,15 +276,12 @@ export function SharedYouTubeConnectionProvider({
     updates.onerror = () => {
       setError("The shared YouTube connection is reconnecting.");
       void refresh();
+      startFallbackPoll();
     };
-    const fallbackPoll = window.setInterval(() => {
-      void refresh();
-    }, 10_000);
 
     return () => {
-      window.clearTimeout(initialLoad);
       updates.close();
-      window.clearInterval(fallbackPoll);
+      stopFallbackPoll();
     };
   }, [readGuard, refresh]);
 
@@ -209,6 +292,7 @@ export function SharedYouTubeConnectionProvider({
       error,
       refresh,
       updateConnection,
+      verifyConnection,
       disconnect,
       markEnded,
     }),
@@ -218,6 +302,7 @@ export function SharedYouTubeConnectionProvider({
       isLoading,
       refresh,
       updateConnection,
+      verifyConnection,
       disconnect,
       markEnded,
     ],
@@ -264,24 +349,57 @@ function parseConnectionPayload(value: unknown): LiveRoomConnection | null {
       : null;
   if (
     (status !== "live" &&
+    status !== "not_live" &&
+      status !== "upcoming" &&
       status !== "ended" &&
       status !== "unverified" &&
       status !== "unavailable" &&
       status !== "reconnecting") ||
-    (verifiedAt !== null && typeof verifiedAt !== "string") ||
-    (status === "live" &&
+    (verifiedAt !== null &&
       (typeof verifiedAt !== "string" ||
         Number.isNaN(Date.parse(verifiedAt))))
   ) {
     throw new Error("The shared stream service returned an invalid connection status.");
   }
 
+  const isVerifiedLive =
+    status === "live" &&
+    typeof verifiedAt === "string" &&
+    !Number.isNaN(Date.parse(verifiedAt));
   return {
     videoId: connection.videoId,
-    status,
-    verifiedAt,
+    status: status === "live" && !isVerifiedLive ? "unverified" : status,
+    verifiedAt: isVerifiedLive ? verifiedAt : null,
     updatedAt: connection.updatedAt,
     updatedBy: connection.updatedBy,
+  };
+}
+
+function parseVerificationPayload(
+  value: unknown,
+): YouTubeVerificationResult {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    !("verification" in value) ||
+    typeof value.verification !== "object" ||
+    value.verification === null ||
+    !("status" in value.verification) ||
+    (value.verification.status !== "live" &&
+      value.verification.status !== "not_live" &&
+      value.verification.status !== "upcoming" &&
+      value.verification.status !== "ended" &&
+      value.verification.status !== "unavailable") ||
+    !("reason" in value.verification) ||
+    (value.verification.reason !== null &&
+      typeof value.verification.reason !== "string")
+  ) {
+    throw new Error("The shared stream service returned invalid verification details.");
+  }
+
+  return {
+    status: value.verification.status,
+    reason: value.verification.reason,
   };
 }
 
@@ -295,4 +413,30 @@ function readApiError(value: unknown) {
     return value.error;
   }
   return "The YouTube URL was rejected.";
+}
+
+function getConnectionSnapshot(
+  connection: LiveRoomConnection | null,
+): Pick<LiveRoomConnection, "videoId" | "updatedAt"> | null {
+  return connection
+    ? { videoId: connection.videoId, updatedAt: connection.updatedAt }
+    : null;
+}
+
+function retainVerificationReason(
+  current: LiveRoomConnection | null,
+  next: LiveRoomConnection | null,
+): LiveRoomConnection | null {
+  if (
+    current &&
+    next &&
+    current.videoId === next.videoId &&
+    current.updatedAt === next.updatedAt
+  ) {
+    return {
+      ...next,
+      verificationReason: current.verificationReason ?? null,
+    };
+  }
+  return next;
 }

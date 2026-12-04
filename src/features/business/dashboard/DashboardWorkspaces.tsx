@@ -69,7 +69,11 @@ function LiveStudioWorkspace() {
           </div>
           <Badge variant="neutral">Offline</Badge>
         </div>
-        <LiveVideoPlaceholder showAudiencePanel={false}>
+        <LiveVideoPlaceholder
+          announcements={null}
+          likeCount={null}
+          liveStatus="unavailable"
+        >
           <LiveCommentsWorkspace />
         </LiveVideoPlaceholder>
       </section>
@@ -106,7 +110,7 @@ function LiveStudioWorkspace() {
                 </p>
                 <p className="mt-1 text-sm leading-6 text-secondary">
                   Start the broadcast on Phone 1. This page prepares the
-                  Daavi&apos;s Live room; it does not start the camera or
+                  Premium Collections room; it does not start the camera or
                   broadcast.
                 </p>
               </div>
@@ -145,17 +149,18 @@ function LiveStudioWorkspace() {
           </Card>
         </div>
 
-        <div aria-labelledby="playback-controls-heading">
+        <div aria-labelledby="video-controls-heading">
           <div className="mb-3">
             <h2
               className="font-heading text-lg font-semibold tracking-tight"
-              id="playback-controls-heading"
+              id="video-controls-heading"
             >
-              Customer playback controls
+              Customer video controls
             </h2>
             <p className="mt-1 text-sm leading-6 text-secondary">
-              Future controls will affect the embedded player in Daavi&apos;s
-              Live, not the YouTube broadcast or the seller&apos;s microphone.
+              Future controls will affect the embedded player in Premium
+              Collections, not the YouTube broadcast or the seller&apos;s
+              microphone.
             </p>
           </div>
           <Card>
@@ -173,7 +178,7 @@ function LiveStudioWorkspace() {
               ))}
             </div>
             <p className="mt-4 text-xs leading-5 text-muted">
-              Controls are unavailable until customer playback synchronization
+              Controls are unavailable until customer video synchronization
               is implemented.
             </p>
           </Card>
@@ -264,7 +269,7 @@ function ClaimsWorkspace() {
             </h2>
             <p className="mt-1 max-w-3xl text-sm leading-6 text-secondary">
               Customers comment W when interested. Identify them by their
-              TikTok name, then label the garment yourself. Daavi&apos;s Live
+              TikTok name, then label the garment yourself. Premium Collections
               does not automatically assign products.
             </p>
           </div>
@@ -370,7 +375,7 @@ function SessionHistoryWorkspace() {
   return (
     <Card className="min-h-72">
       <WorkspaceEmptyState
-        description="Previous Daavi’s Live sessions will be listed here after session history is connected."
+        description="Previous Premium Collections sessions will be listed here after session history is connected."
         icon={Clock3}
         title="No session history available"
       />

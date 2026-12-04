@@ -10,8 +10,10 @@ import bcrypt from "bcryptjs";
 import { LiveRoomStore } from "../src/liveRoomStore.js";
 import { PushSubscriptionStore } from "../src/pushSubscriptionStore.js";
 import {
+  normalizePushNotificationDestination,
   sendDiagnosticPushNotifications,
   sendLiveSessionNotifications,
+  sendPushBroadcast,
 } from "../src/pushNotifications.js";
 import {
   createTrustedPushAgent,
@@ -26,12 +28,13 @@ const require = createRequire(import.meta.url);
 const webPush = require("web-push");
 const temporaryDirectory = await mkdtemp(join(tmpdir(), "daavis-live-test-"));
 const testPassword = randomBytes(32).toString("base64url");
+const ownerPassword = randomBytes(32).toString("base64url");
 const encryptionKey = randomBytes(32).toString("base64");
 const vapidKeys = webPush.generateVAPIDKeys();
 const environment = {
   NODE_ENV: "development",
   DEV_AUTH_USERNAME: "demo-owner",
-  DEV_AUTH_PASSWORD: randomBytes(32).toString("base64url"),
+  DEV_AUTH_PASSWORD_HASH: await bcrypt.hash(ownerPassword, 12),
   DEV_SESSION_SECRET: randomBytes(32).toString("base64url"),
   DEV_ADMIN_USERNAME: "websterdeveloper",
   DEV_ADMIN_PASSWORD_HASH: await bcrypt.hash(testPassword, 12),
@@ -61,12 +64,19 @@ test("SSE subscribers receive updates while their initial snapshot is loading", 
   const store = new LiveRoomStore(
     resolve(temporaryDirectory, "sse-initialization.json"),
   );
+  let gateInitialSnapshot = true;
   const gatedStore = {
     async getYouTubeConnection() {
       const snapshot = await store.getYouTubeConnection();
-      signalSnapshotStarted();
-      await snapshotGate;
+      if (gateInitialSnapshot) {
+        gateInitialSnapshot = false;
+        signalSnapshotStarted();
+        await snapshotGate;
+      }
       return snapshot;
+    },
+    getLiveSession() {
+      return store.getLiveSession();
     },
     setYouTubeConnection(videoId, updatedBy) {
       return store.setYouTubeConnection(videoId, updatedBy);
@@ -247,14 +257,62 @@ test("backend refuses partial Supabase configuration and production local persis
     /required outside development and test/,
   );
   assert.doesNotThrow(() => createApp({ env: environment }));
+  assert.throws(
+    () =>
+      createApp({
+        env: {
+          ...environment,
+          DEV_AUTH_PASSWORD_HASH: "owner-password-in-plaintext",
+        },
+      }),
+    /bcrypt DEV_AUTH_PASSWORD_HASH/,
+  );
   assert.doesNotThrow(() =>
     createApp({
       env: {
         ...environment,
-        SUPABASE_URL: "https://project.example.invalid",
+        SUPABASE_URL: "https://abcdefghijklmnopqrst.supabase.co",
+        SUPABASE_EXPECTED_PROJECT_REF: "abcdefghijklmnopqrst",
         SUPABASE_SERVICE_ROLE_KEY: "server-only-test-key",
       },
     }),
+  );
+  const productionEnvironment = {
+    ...environment,
+    NODE_ENV: "production",
+    SUPABASE_EXPECTED_PROJECT_REF: "abcdefghijklmnopqrst",
+    SUPABASE_URL: "https://abcdefghijklmnopqrst.supabase.co",
+    SUPABASE_SERVICE_ROLE_KEY: "server-only-test-key",
+  };
+  assert.throws(
+    () =>
+      createApp({
+        env: {
+          ...productionEnvironment,
+          SUPABASE_URL: "http://project-ref.supabase.co",
+        },
+      }),
+    /does not match SUPABASE_EXPECTED_PROJECT_REF/,
+  );
+  assert.throws(
+    () =>
+      createApp({
+        env: {
+          ...productionEnvironment,
+          DEV_ADMIN_PASSWORD_HASH: "",
+        },
+      }),
+    /DEV_ADMIN_USERNAME and a bcrypt DEV_ADMIN_PASSWORD_HASH/,
+  );
+  assert.throws(
+    () =>
+      createApp({
+        env: {
+          ...productionEnvironment,
+          APP_PUBLIC_ORIGIN: "http://example.invalid",
+        },
+      }),
+    /APP_PUBLIC_ORIGIN must be an HTTPS origin/,
   );
 });
 
@@ -301,6 +359,9 @@ test("owner and developer login do not depend on database audit availability", a
         databaseAuditAttempts += 1;
         throw new Error("database audit unavailable");
       },
+      async isDashboardSessionRevoked() {
+        throw new Error("database revocation check unavailable");
+      },
     },
     dashboardAuthLogger(event) {
       loggedEvents.push(event);
@@ -318,11 +379,13 @@ test("owner and developer login do not depend on database audit availability", a
   }
 
   try {
-    assert.equal(
-      (await login("/api/dev-auth/login", "demo-owner", environment.DEV_AUTH_PASSWORD))
-        .status,
-      200,
+    const ownerLoginResponse = await login(
+      "/api/dev-auth/login",
+      "demo-owner",
+      ownerPassword,
     );
+    assert.equal(ownerLoginResponse.status, 200);
+    const ownerToken = (await ownerLoginResponse.json()).token;
     assert.equal(
       (await login("/api/dev-auth/login", "demo-owner", "wrong-password")).status,
       401,
@@ -342,7 +405,12 @@ test("owner and developer login do not depend on database audit availability", a
         .status,
       401,
     );
-    assert.equal(databaseAuditAttempts, 0);
+    assert.equal(databaseAuditAttempts, 4);
+    const protectedResponse = await fetch(
+      `${testOrigin}/api/dev-auth/session`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    assert.equal(protectedResponse.status, 503);
     assert.deepEqual(
       loggedEvents.map((event) => [
         event.action,
@@ -389,7 +457,7 @@ test("owner and developer login do not depend on database audit availability", a
     );
     assert.equal(JSON.stringify(loggedEvents).includes(testPassword), false);
     assert.equal(
-      JSON.stringify(loggedEvents).includes(environment.DEV_AUTH_PASSWORD),
+      JSON.stringify(loggedEvents).includes(ownerPassword),
       false,
     );
   } finally {
@@ -421,7 +489,7 @@ test("dashboard login outcomes remain credential-based when local logging fails"
         await login(
           "/api/dev-auth/login",
           "demo-owner",
-          environment.DEV_AUTH_PASSWORD,
+          ownerPassword,
         )
       ).status,
       200,
@@ -530,7 +598,7 @@ test("developer authentication is separate and protects backend routes", async (
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       username: environment.DEV_AUTH_USERNAME,
-      password: environment.DEV_AUTH_PASSWORD,
+      password: ownerPassword,
     }),
   });
   assert.equal(businessLogin.status, 200);
@@ -580,39 +648,53 @@ test("developer authentication is separate and protects backend routes", async (
     const developerConnection = await developerConnectionResponse.json();
     assert.deepEqual(developerConnection.connection, {
       videoId: "dQw4w9WgXcQ",
-      status: "live",
-      verifiedAt: developerConnection.connection.verifiedAt,
+      status: "unverified",
+      verifiedAt: null,
       updatedBy: "developer",
       updatedAt: developerConnection.connection.updatedAt,
     });
     assert.equal(Number.isNaN(Date.parse(developerConnection.connection.updatedAt)), false);
-    assert.equal(
-      Number.isNaN(Date.parse(developerConnection.connection.verifiedAt)),
-      false,
-    );
-    assert.deepEqual(await readSseEvent(ownerEventReader), developerConnection);
-    assert.deepEqual(await readSseEvent(developerEventReader), developerConnection);
+    assert.deepEqual(await readSseEvent(ownerEventReader), {
+      connection: developerConnection.connection,
+    });
+    assert.deepEqual(await readSseEvent(developerEventReader), {
+      connection: developerConnection.connection,
+    });
 
     const ownerConnectionResponse = await updateYouTubeConnection(
       businessSession.token,
       "abcDEF_1234",
+      origin,
+      {
+        videoId: developerConnection.connection.videoId,
+        updatedAt: developerConnection.connection.updatedAt,
+      },
     );
     assert.equal(ownerConnectionResponse.status, 200);
     const ownerConnection = await ownerConnectionResponse.json();
     assert.equal(ownerConnection.connection.videoId, "abcDEF_1234");
     assert.equal(ownerConnection.connection.updatedBy, "business-owner");
-    assert.deepEqual(await readSseEvent(ownerEventReader), ownerConnection);
-    assert.deepEqual(await readSseEvent(developerEventReader), ownerConnection);
+    assert.deepEqual(await readSseEvent(ownerEventReader), {
+      connection: ownerConnection.connection,
+    });
+    assert.deepEqual(await readSseEvent(developerEventReader), {
+      connection: ownerConnection.connection,
+    });
 
     const invalidUrlResponse = await updateYouTubeConnection(
       developerSession.token,
       "not-a-valid-id",
     );
     assert.equal(invalidUrlResponse.status, 400);
-    assert.match((await invalidUrlResponse.json()).error, /verified YouTube video ID/);
+    assert.match(
+      (await invalidUrlResponse.json()).error,
+      /viewer-facing watch, live, embed, or youtu\.be URL/,
+    );
 
     const latestConnection = await fetch(`${origin}/api/live-room/youtube`);
-    assert.deepEqual(await latestConnection.json(), ownerConnection);
+    assert.deepEqual(await latestConnection.json(), {
+      connection: ownerConnection.connection,
+    });
     const auditState = JSON.parse(
       await readFile(environment.LIVE_ROOM_CONFIG_FILE, "utf8"),
     );
@@ -694,6 +776,110 @@ test("developer authentication is separate and protects backend routes", async (
         entry.action === "push.diagnostic.requested" &&
         entry.actorRole === "developer" &&
         entry.actorIdentity === environment.DEV_ADMIN_USERNAME,
+    ),
+  );
+
+  const unauthenticatedBroadcast = await fetch(
+    `${origin}/api/dev-admin/push/broadcast`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        confirm: true,
+        title: "Daavi is live",
+        body: "Join now.",
+      }),
+    },
+  );
+  assert.equal(unauthenticatedBroadcast.status, 401);
+
+  const invalidBroadcast = await fetch(
+    `${origin}/api/dev-admin/push/broadcast`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${developerSession.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ confirm: true, title: "", body: "Join now." }),
+    },
+  );
+  assert.equal(invalidBroadcast.status, 400);
+
+  const invalidDestinationBroadcast = await fetch(
+    `${origin}/api/dev-admin/push/broadcast`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${developerSession.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        confirm: true,
+        title: "Premium Collections",
+        body: "Join now.",
+        destination: "https://outside.example/",
+      }),
+    },
+  );
+  assert.equal(invalidDestinationBroadcast.status, 400);
+
+  const allowedPushDestination = "/live/abcDEF_1234?source=announcement";
+  const authorizedBroadcast = await fetch(
+    `${origin}/api/dev-admin/push/broadcast`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${developerSession.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        confirm: true,
+        title: "Daavi is live",
+        body: "Join us for new styles.",
+        destination: allowedPushDestination,
+      }),
+    },
+  );
+  assert.equal(authorizedBroadcast.status, 200);
+  assert.deepEqual(await authorizedBroadcast.json(), {
+    broadcast: true,
+    sent: 0,
+    failed: 0,
+    removedExpired: 0,
+    subscribed: 0,
+  });
+
+  const rateLimitedBroadcast = await fetch(
+    `${origin}/api/dev-admin/push/broadcast`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${developerSession.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        confirm: true,
+        title: "Daavi is live",
+        body: "Join us for new styles.",
+      }),
+    },
+  );
+  assert.equal(rateLimitedBroadcast.status, 429);
+
+  const broadcastAuditState = JSON.parse(
+    await readFile(environment.LIVE_OPERATIONS_FILE, "utf8"),
+  );
+  assert.ok(
+    broadcastAuditState.auditLogs.some(
+      (entry) =>
+        entry.action === "push.broadcast.requested" &&
+        entry.actorRole === "developer" &&
+        entry.actorIdentity === environment.DEV_ADMIN_USERNAME &&
+        entry.details.title === "Daavi is live" &&
+        entry.details.body === "Join us for new styles." &&
+        entry.details.destination ===
+          `${environment.APP_PUBLIC_ORIGIN}${allowedPushDestination}`,
     ),
   );
 
@@ -787,6 +973,63 @@ test("push subscriptions are encrypted at rest and expired endpoints are removed
   assert.match(diagnosticPayload.title, /notification test/i);
   assert.equal(diagnosticPayload.data.url, `${environment.APP_PUBLIC_ORIGIN}/`);
 
+  let broadcastPayload;
+  const broadcastDelivery = await sendPushBroadcast({
+    appOrigin: environment.APP_PUBLIC_ORIGIN,
+    body: "Daavi is live now. Join us for new styles.",
+    store,
+    title: "Daavi is live now",
+    vapidPrivateKey: environment.VAPID_PRIVATE_KEY,
+    vapidPublicKey: environment.VAPID_PUBLIC_KEY,
+    vapidSubject: environment.VAPID_SUBJECT,
+    pushClient: {
+      setVapidDetails() {},
+      async sendNotification(_subscription, payload) {
+        broadcastPayload = JSON.parse(payload);
+      },
+    },
+  });
+  assert.equal(broadcastDelivery.sent, 1);
+  assert.equal(broadcastPayload.title, "Daavi is live now");
+  assert.equal(broadcastPayload.body, "Daavi is live now. Join us for new styles.");
+  assert.match(broadcastPayload.tag, /^daavis-live-message-/);
+  assert.equal(broadcastPayload.data.url, `${environment.APP_PUBLIC_ORIGIN}/`);
+
+  let destinationPayload;
+  await sendPushBroadcast({
+    appOrigin: environment.APP_PUBLIC_ORIGIN,
+    body: "A new collection is on.",
+    destination: "/collections/new?source=push",
+    store,
+    title: "New collection",
+    vapidPrivateKey: environment.VAPID_PRIVATE_KEY,
+    vapidPublicKey: environment.VAPID_PUBLIC_KEY,
+    vapidSubject: environment.VAPID_SUBJECT,
+    pushClient: {
+      setVapidDetails() {},
+      async sendNotification(_subscription, payload) {
+        destinationPayload = JSON.parse(payload);
+      },
+    },
+  });
+  assert.equal(
+    destinationPayload.data.url,
+    `${environment.APP_PUBLIC_ORIGIN}/collections/new?source=push`,
+  );
+  await assert.rejects(
+    sendPushBroadcast({
+      appOrigin: environment.APP_PUBLIC_ORIGIN,
+      body: "A new collection is on.",
+      destination: "https://outside.example/",
+      store,
+      title: "New collection",
+      vapidPrivateKey: environment.VAPID_PRIVATE_KEY,
+      vapidPublicKey: environment.VAPID_PUBLIC_KEY,
+      vapidSubject: environment.VAPID_SUBJECT,
+    }),
+    /same-origin app URL/,
+  );
+
   const failedDelivery = await sendLiveSessionNotifications({
     ...sendOptions,
     sessionId: "ZXYwVuTsRqP",
@@ -848,13 +1091,97 @@ test("push subscriptions are encrypted at rest and expired endpoints are removed
   assert.equal(expiredDelivery.removedExpired, 1);
   assert.equal(expiredDelivery.subscribed, 1);
   assert.deepEqual(await store.list(), []);
-
   const removeResponse = await fetch(`${origin}/api/push/subscriptions`, {
     method: "DELETE",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ endpoint: subscription.endpoint }),
   });
   assert.equal(removeResponse.status, 200);
+});
+
+test("ending a session cancels its retryable push deliveries", async () => {
+  const store = new PushSubscriptionStore({
+    encryptionKey,
+    filePath: resolve(temporaryDirectory, "cancelled-push-session.enc"),
+  });
+  const subscription = {
+    endpoint: "https://fcm.googleapis.com/fcm/send/cancelled-session-token",
+    expirationTime: null,
+    keys: {
+      p256dh: Buffer.alloc(65, 3).toString("base64url"),
+      auth: Buffer.alloc(16, 4).toString("base64url"),
+    },
+  };
+  const sessionId = randomUUID();
+  await store.upsert(subscription);
+  await store.enqueueNotificationRun(sessionId, "dQw4w9WgXcQ");
+  const [delivery] = await store.claimNotificationDeliveries({
+    sessionId,
+    limit: 1,
+  });
+  assert.ok(delivery);
+  await store.completeNotificationDelivery({
+    deliveryId: delivery.deliveryId,
+    leaseToken: delivery.leaseToken,
+    outcome: "retryable_failure",
+    failureCode: "provider_unavailable",
+  });
+
+  const [retryingDelivery] = await store.claimNotificationDeliveries({
+    sessionId,
+    limit: 1,
+    now: Date.now() + 60_000,
+  });
+  assert.ok(retryingDelivery);
+  assert.deepEqual(await store.cancelNotificationRun(sessionId), {
+    sessionId,
+    cancelledDeliveries: 1,
+  });
+  assert.deepEqual(
+    await store.claimNotificationDeliveries({ sessionId, limit: 1 }),
+    [],
+  );
+  assert.equal((await store.getDeliverySummary()).processingDeliveries, 0);
+  assert.equal((await store.getDeliverySummary()).retryableFailures, 0);
+  assert.deepEqual(
+    await store.completeNotificationDelivery({
+      deliveryId: retryingDelivery.deliveryId,
+      leaseToken: retryingDelivery.leaseToken,
+      outcome: "delivered",
+    }),
+    { applied: false },
+  );
+});
+
+test("notification destinations accept only safe same-origin app URLs", () => {
+  assert.equal(
+    normalizePushNotificationDestination(
+      "/live/abcDEF_1234?sessionId=123",
+      environment.APP_PUBLIC_ORIGIN,
+    ),
+    `${environment.APP_PUBLIC_ORIGIN}/live/abcDEF_1234?sessionId=123`,
+  );
+  for (const destination of [
+    "//outside.example/",
+    "https://outside.example/",
+    "javascript:alert(1)",
+    "https://user@daavis.example/private",
+    "/\\outside.example/",
+    "/live\n/abcDEF_1234",
+  ]) {
+    assert.equal(
+      normalizePushNotificationDestination(
+        destination,
+        environment.APP_PUBLIC_ORIGIN,
+      ),
+      null,
+      destination,
+    );
+  }
+  assert.equal(
+    normalizePushNotificationDestination("", environment.APP_PUBLIC_ORIGIN),
+    `${environment.APP_PUBLIC_ORIGIN}/`,
+  );
 });
 
 test("public push subscription intake rejects internal targets and enforces limits", async () => {
@@ -1004,7 +1331,7 @@ test("database control routes require Developer access and explicit cleanup conf
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         username: environment.DEV_AUTH_USERNAME,
-        password: environment.DEV_AUTH_PASSWORD,
+        password: ownerPassword,
       }),
     });
     assert.equal(developerLogin.status, 200);
@@ -1173,6 +1500,7 @@ test("database health remains available and truthful when room-store reads fail"
     assert.equal(healthResponse.status, 200);
     const health = await healthResponse.json();
     assert.equal(health.database.status, "not-configured");
+    assert.equal(health.backend.environment, environment.NODE_ENV);
     assert.equal(health.database.persistenceMode, "local-json");
     assert.equal(health.database.apiReachable, false);
     assert.equal(health.database.liveRoomStoreOperational, false);
@@ -1180,6 +1508,49 @@ test("database health remains available and truthful when room-store reads fail"
     assert.equal(health.push.storageMode, "local-encrypted-file");
     assert.equal(health.push.deliveryLifecycle, "unavailable");
     assert.equal(health.youtube.status, "unavailable");
+  } finally {
+    await closeServer(testServer);
+  }
+});
+
+test("system health reports the current YouTube broadcast verification", async () => {
+  const connection = { videoId: "abcdefghijk" };
+  const testServer = createApp({
+    env: environment,
+    liveRoomStore: {
+      async getYouTubeConnection() {
+        return connection;
+      },
+      async getLiveSession() {
+        return null;
+      },
+      async checkDatabase() {
+        return true;
+      },
+    },
+    async youtubeLiveVerifier(videoId) {
+      assert.equal(videoId, connection.videoId);
+      return { status: "live" };
+    },
+  }).listen(0, "127.0.0.1");
+  await once(testServer, "listening");
+  const testOrigin = `http://127.0.0.1:${testServer.address().port}`;
+
+  try {
+    const developerLogin = await login(
+      environment.DEV_ADMIN_USERNAME,
+      testPassword,
+      testOrigin,
+    );
+    const { token } = await developerLogin.json();
+    const healthResponse = await fetch(
+      `${testOrigin}/api/dev-admin/system/health`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    assert.equal(healthResponse.status, 200);
+    const health = await healthResponse.json();
+    assert.equal(health.youtube.status, "url-connected");
+    assert.equal(health.youtube.broadcastStatus, "live");
   } finally {
     await closeServer(testServer);
   }
@@ -1206,14 +1577,19 @@ async function login(username, password, apiOrigin = origin) {
   });
 }
 
-async function updateYouTubeConnection(token, videoId, apiOrigin = origin) {
+async function updateYouTubeConnection(
+  token,
+  videoId,
+  apiOrigin = origin,
+  expectedConnection = null,
+) {
   return fetch(`${apiOrigin}/api/live-room/youtube`, {
     method: "PUT",
     headers: {
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ videoId }),
+    body: JSON.stringify({ videoId, expectedConnection }),
   });
 }
 

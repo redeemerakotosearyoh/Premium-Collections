@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import ts from "typescript";
+import { extractYouTubeVideoId } from "../src/youtubeLiveUrl.js";
 
 const source = await readFile(
   new URL("../../src/features/live/youtubeLiveUrl.ts", import.meta.url),
@@ -13,9 +14,42 @@ const compiled = ts.transpileModule(source, {
     target: ts.ScriptTarget.ES2022,
   },
 }).outputText;
-const { parseYouTubeLiveUrl } = await import(
+const { buildYouTubeEmbedUrl, parseYouTubeLiveUrl } = await import(
   `data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`
 );
+
+test("backend URL validation extracts supported YouTube video identifiers", () => {
+  const videoId = "dQw4w9WgXcQ";
+  assert.equal(
+    extractYouTubeVideoId(`https://www.youtube.com/watch?v=${videoId}&feature=share`),
+    videoId,
+  );
+  assert.equal(
+    extractYouTubeVideoId(`https://www.youtube.com/live/${videoId}?si=tracking`),
+    videoId,
+  );
+  assert.equal(extractYouTubeVideoId(`https://youtu.be/${videoId}`), videoId);
+  assert.equal(extractYouTubeVideoId(`https://m.youtube.com/embed/${videoId}`), videoId);
+  assert.equal(extractYouTubeVideoId(`www.youtube.com/live/${videoId}`), videoId);
+});
+
+test("backend URL validation rejects missing IDs and unsupported URL forms", () => {
+  assert.equal(extractYouTubeVideoId("https://www.youtube.com/watch?v="), null);
+  assert.equal(extractYouTubeVideoId("https://youtu.be/dQw4w9WgXcQ/extra"), null);
+  assert.equal(extractYouTubeVideoId("https://youtube.com/shorts/dQw4w9WgXcQ"), null);
+  assert.equal(
+    extractYouTubeVideoId("https://youtube.com.evil/watch?v=dQw4w9WgXcQ"),
+    null,
+  );
+  assert.equal(extractYouTubeVideoId("http://youtu.be/dQw4w9WgXcQ"), null);
+  assert.equal(
+    extractYouTubeVideoId(
+      "https://studio.youtube.com/video/dQw4w9WgXcQ/livestreaming",
+    ),
+    null,
+  );
+  assert.equal(extractYouTubeVideoId("not a URL"), null);
+});
 
 test("YouTube Live URL parser accepts supported URL forms and ignores tracking parameters", () => {
   const videoId = "dQw4w9WgXcQ";
@@ -26,6 +60,7 @@ test("YouTube Live URL parser accepts supported URL forms and ignores tracking p
   assert.equal(parseYouTubeLiveUrl(`https://youtu.be/${videoId}?si=tracking`), videoId);
   assert.equal(parseYouTubeLiveUrl(`https://www.youtube.com/live/${videoId}`), videoId);
   assert.equal(parseYouTubeLiveUrl(`https://www.youtube.com/embed/${videoId}`), videoId);
+  assert.equal(parseYouTubeLiveUrl(`youtube.com/live/${videoId}`), videoId);
 });
 
 test("YouTube Live URL parser rejects Shorts, invalid IDs, and untrusted URL forms", () => {
@@ -39,5 +74,27 @@ test("YouTube Live URL parser rejects Shorts, invalid IDs, and untrusted URL for
     null,
   );
   assert.equal(parseYouTubeLiveUrl("http://youtu.be/dQw4w9WgXcQ"), null);
+  assert.equal(
+    parseYouTubeLiveUrl(
+      "https://studio.youtube.com/video/dQw4w9WgXcQ/livestreaming",
+    ),
+    null,
+  );
   assert.equal(parseYouTubeLiveUrl("not a URL"), null);
+});
+
+test("YouTube embed URL uses the privacy-enhanced player and app origin", () => {
+  const embedUrl = new URL(
+    buildYouTubeEmbedUrl("dQw4w9WgXcQ", "https://shop.example"),
+  );
+  assert.equal(embedUrl.origin, "https://www.youtube-nocookie.com");
+  assert.equal(embedUrl.pathname, "/embed/dQw4w9WgXcQ");
+  assert.equal(embedUrl.searchParams.get("enablejsapi"), "1");
+  assert.equal(embedUrl.searchParams.get("origin"), "https://shop.example");
+  assert.equal(embedUrl.searchParams.get("playsinline"), "1");
+  assert.equal(embedUrl.searchParams.get("controls"), "1");
+  assert.equal(embedUrl.searchParams.get("rel"), "0");
+  assert.throws(() => buildYouTubeEmbedUrl("invalid", "https://shop.example"), {
+    name: "TypeError",
+  });
 });

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { beginPwaUpdateDeferral } from "../pwa/pwaUpdateDeferral.js";
 
 export type SharedLiveMessage = {
   id: string;
@@ -22,6 +23,15 @@ export type SharedLiveReaction = {
   createdAt: string;
 };
 
+export type SharedLiveActivityEvent = {
+  id: string;
+  sessionId: string;
+  type: "like" | "join";
+  displayName: string;
+  createdAt: string;
+  requestId?: string;
+};
+
 export type SharedLiveClaim = {
   id: string;
   messageId: string | null;
@@ -30,6 +40,8 @@ export type SharedLiveClaim = {
   tiktokName: string;
   status: "new" | "noted" | "labelled" | "completed" | "cancelled";
   garmentLabel: string;
+  size: string;
+  colour: string;
   notes: string;
   createdAt: string;
   updatedAt: string;
@@ -69,7 +81,17 @@ export type SharedLiveSessionOverlay = {
   sessionId: string;
   title: string;
   message: string;
-  position: "top-center" | "bottom-center";
+  position:
+    | "top-left"
+    | "top-center"
+    | "top-right"
+    | "center-left"
+    | "center"
+    | "center-right"
+    | "bottom-left"
+    | "bottom-center"
+    | "bottom-right";
+  textSize: number;
   isActive: boolean;
   isPinned: boolean;
   expiresAt: string | null;
@@ -79,6 +101,23 @@ export type SharedLiveSessionOverlay = {
   createdByIdentity?: string;
   updatedByRole?: "business-owner" | "developer" | "system";
   updatedByIdentity?: string;
+};
+
+export type SharedCustomerModeration = {
+  sessionId: string;
+  customerId: string;
+  customerName: string;
+  isMuted: boolean;
+  mutedUntil: string | null;
+  isBlocked: boolean;
+  updatedAt: string | null;
+  updatedByRole: "business-owner" | "developer" | null;
+  updatedByIdentity: string | null;
+};
+
+export type ViewerModeration = {
+  isMuted: boolean;
+  isBlocked: boolean;
 };
 
 export type SharedBusinessSettings = {
@@ -101,10 +140,18 @@ export type SharedLiveOperationsSnapshot = {
   messages: SharedLiveMessage[];
   hasOlderMessages: boolean;
   reactions: SharedLiveReaction[];
+  activityEvents: SharedLiveActivityEvent[];
+  likeCount: number | null;
+  roseCount: number | null;
+  viewerCount: number | null;
+  followerCount: number | null;
+  viewers: SharedLiveViewer[];
   claims: SharedLiveClaim[];
   claimStatusHistoryAvailable?: boolean;
   announcements: SharedAnnouncement[];
   sessionOverlays: SharedLiveSessionOverlay[];
+  customerModeration: SharedCustomerModeration[];
+  viewerModeration: ViewerModeration | null;
   businessSettings: SharedBusinessSettings;
   sessionHistory: {
     id: string;
@@ -128,6 +175,15 @@ export type SharedLiveOperationsSnapshot = {
   }[];
 };
 
+export type SharedLiveViewer = {
+  rank: number;
+  displayName: string;
+  reactionCount: number;
+  joinedAt: string;
+  lastSeenAt: string;
+  customerId?: string;
+};
+
 type UseSharedLiveOperationsOptions = {
   token?: string | null;
   enabled?: boolean;
@@ -140,10 +196,16 @@ export function useSharedLiveOperations({
   const [snapshot, setSnapshot] =
     useState<SharedLiveOperationsSnapshot | null>(null);
   const snapshotRef = useRef<SharedLiveOperationsSnapshot | null>(null);
+  const pendingReactionCounts = useRef<
+    Record<string, Partial<Record<"❤️" | "🌹", number>>>
+  >({});
+  const pendingLikeRequests = useRef(new Map<string, string>());
+  const [pendingLikeCount, setPendingLikeCount] = useState(0);
   const [isLoading, setIsLoading] = useState(enabled);
   const [error, setError] = useState<string | null>(null);
   const latestRead = useRef(0);
   const olderRequest = useRef(false);
+  const olderHistoryLoaded = useRef(false);
   const [isLoadingOlderMessages, setIsLoadingOlderMessages] = useState(false);
   const [olderMessagesError, setOlderMessagesError] = useState<string | null>(null);
   const [hasOlderMessages, setHasOlderMessages] = useState(false);
@@ -164,17 +226,43 @@ export function useSharedLiveOperations({
       if (latestRead.current !== readId) {
         return;
       }
+      for (const [requestId, sessionId] of pendingLikeRequests.current) {
+        if (
+          sessionId !== nextSnapshot.session.sessionId ||
+          nextSnapshot.activityEvents.some(
+            (event) => event.requestId === requestId,
+          )
+        ) {
+          pendingLikeRequests.current.delete(requestId);
+        }
+      }
+      setPendingLikeCount(
+        countPendingLikes(
+          pendingLikeRequests.current,
+          nextSnapshot.session.sessionId,
+        ),
+      );
       const current = snapshotRef.current;
+      const sessionChanged =
+        !current || current.session.sessionId !== nextSnapshot.session.sessionId;
       const mergedSnapshot =
-        current?.session.sessionId === nextSnapshot.session.sessionId
+        !sessionChanged && current
           ? {
               ...nextSnapshot,
               messages: mergeMessages(current.messages, nextSnapshot.messages),
             }
           : nextSnapshot;
+      const pendingForSession =
+        pendingReactionCounts.current[nextSnapshot.session.sessionId ?? ""] ??
+        {};
+      mergedSnapshot.roseCount =
+        (mergedSnapshot.roseCount ?? 0) + (pendingForSession["🌹"] ?? 0);
       snapshotRef.current = mergedSnapshot;
       setSnapshot(mergedSnapshot);
-      if (!current || current.session.sessionId !== nextSnapshot.session.sessionId) {
+      if (sessionChanged) {
+        olderHistoryLoaded.current = false;
+        setHasOlderMessages(nextSnapshot.hasOlderMessages);
+      } else if (!olderHistoryLoaded.current) {
         setHasOlderMessages(nextSnapshot.hasOlderMessages);
       }
       setError(null);
@@ -232,8 +320,9 @@ export function useSharedLiveOperations({
         };
         snapshotRef.current = mergedSnapshot;
         setSnapshot(mergedSnapshot);
+        olderHistoryLoaded.current = true;
+        setHasOlderMessages(page.hasMore);
       }
-      setHasOlderMessages(page.hasMore);
     } catch (requestError) {
       setOlderMessagesError(
         requestError instanceof Error
@@ -252,24 +341,29 @@ export function useSharedLiveOperations({
       method: "POST" | "PATCH" | "PUT" | "DELETE",
       body?: unknown,
     ): Promise<T> => {
-      const headers: Record<string, string> = {};
-      if (token) {
-        headers.Authorization = `Bearer ${token}`;
+      const releaseUpdateDeferral = beginPwaUpdateDeferral("live-operation");
+      try {
+        const headers: Record<string, string> = {};
+        if (token) {
+          headers.Authorization = `Bearer ${token}`;
+        }
+        if (body !== undefined) {
+          headers["Content-Type"] = "application/json";
+        }
+        const response = await request(path, {
+          method,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        const payload = await readJson(response);
+        if (!response.ok) {
+          throw new Error(readError(payload));
+        }
+        await refresh();
+        return payload as T;
+      } finally {
+        releaseUpdateDeferral();
       }
-      if (body !== undefined) {
-        headers["Content-Type"] = "application/json";
-      }
-      const response = await request(path, {
-        method,
-        headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-      });
-      const payload = await readJson(response);
-      if (!response.ok) {
-        throw new Error(readError(payload));
-      }
-      await refresh();
-      return payload as T;
     },
     [refresh, token],
   );
@@ -278,14 +372,35 @@ export function useSharedLiveOperations({
     if (!enabled) {
       return;
     }
-    const timer = window.setTimeout(() => void refresh(), 0);
+    let receivedInitialUpdate = false;
+    let fallbackPoll: number | null = null;
+    const startFallbackPoll = () => {
+      if (fallbackPoll === null) {
+        fallbackPoll = window.setInterval(() => void refresh(), 8_000);
+      }
+    };
+    const stopFallbackPoll = () => {
+      if (fallbackPoll !== null) {
+        window.clearInterval(fallbackPoll);
+        fallbackPoll = null;
+      }
+    };
     const updates = new EventSource("/api/live-room/operations/events");
-    updates.addEventListener("operations", () => void refresh());
-    const fallbackPoll = window.setInterval(() => void refresh(), 8_000);
+    updates.addEventListener("operations", () => {
+      receivedInitialUpdate = true;
+      stopFallbackPoll();
+      void refresh();
+    });
+    updates.onerror = () => {
+      if (!receivedInitialUpdate) {
+        receivedInitialUpdate = true;
+        void refresh();
+      }
+      startFallbackPoll();
+    };
     return () => {
-      window.clearTimeout(timer);
       updates.close();
-      window.clearInterval(fallbackPoll);
+      stopFallbackPoll();
     };
   }, [enabled, refresh]);
 
@@ -294,10 +409,140 @@ export function useSharedLiveOperations({
       mutate("/api/live-room/messages", "POST", { message, authorName }),
     [mutate],
   );
+  const sendLike = useCallback(async () => {
+    const current = snapshotRef.current;
+    const sessionId =
+      current?.session.status === "live"
+        ? current.session.sessionId
+        : null;
+    if (!sessionId) {
+      throw new Error("Premium Collections is currently offline.");
+    }
+
+    const requestId = crypto.randomUUID();
+    pendingLikeRequests.current.set(requestId, sessionId);
+    setPendingLikeCount(
+      countPendingLikes(pendingLikeRequests.current, sessionId),
+    );
+    const releaseUpdateDeferral = beginPwaUpdateDeferral("live-like");
+    try {
+      const response = await request("/api/live-room/likes", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ requestId }),
+      });
+      const payload = await readJson(response);
+      if (!response.ok) {
+        throw new Error(readError(payload));
+      }
+      const result = parseLiveLikeResult(payload, sessionId, requestId);
+      const latest = snapshotRef.current;
+      if (latest?.session.sessionId === sessionId) {
+        const updated = {
+          ...latest,
+          likeCount: Math.max(latest.likeCount ?? 0, result.likeCount),
+          activityEvents: mergeActivityEvents(
+            latest.activityEvents,
+            result.activityEvent,
+          ),
+        };
+        snapshotRef.current = updated;
+        setSnapshot(updated);
+      }
+      pendingLikeRequests.current.delete(requestId);
+      setPendingLikeCount(
+        countPendingLikes(pendingLikeRequests.current, sessionId),
+      );
+      await refresh();
+      return result;
+    } catch (error) {
+      pendingLikeRequests.current.delete(requestId);
+      setPendingLikeCount(
+        countPendingLikes(pendingLikeRequests.current, sessionId),
+      );
+      await refresh();
+      throw error;
+    } finally {
+      releaseUpdateDeferral();
+    }
+  }, [refresh, token]);
   const sendReaction = useCallback(
-    (emoji: string, authorName?: string) =>
-      mutate("/api/live-room/reactions", "POST", { emoji, authorName }),
-    [mutate],
+    async (emoji: string, authorName?: string) => {
+      const releaseUpdateDeferral = beginPwaUpdateDeferral("live-reaction");
+      const reactionSessionId =
+        snapshotRef.current?.session.sessionId ?? null;
+      if (emoji === "🌹") {
+        const current = snapshotRef.current;
+        if (reactionSessionId) {
+          const currentPending =
+            pendingReactionCounts.current[reactionSessionId] ?? {};
+          pendingReactionCounts.current[reactionSessionId] = {
+            ...currentPending,
+            [emoji]: (currentPending[emoji] ?? 0) + 1,
+          };
+        }
+        if (current) {
+          const optimistic = {
+            ...current,
+            roseCount: (current.roseCount ?? 0) + 1,
+          };
+          snapshotRef.current = optimistic;
+          setSnapshot(optimistic);
+        }
+      }
+
+      const finishPending = () => {
+        if (emoji === "🌹") {
+          const pendingForSession = reactionSessionId
+            ? pendingReactionCounts.current[reactionSessionId]
+            : undefined;
+          if (pendingForSession) {
+            const nextPendingCount = Math.max(
+              0,
+              (pendingForSession[emoji] ?? 1) - 1,
+            );
+            if (
+              reactionSessionId &&
+              nextPendingCount === 0
+            ) {
+              delete pendingReactionCounts.current[reactionSessionId];
+            } else if (reactionSessionId) {
+              pendingReactionCounts.current[reactionSessionId] = {
+                ...pendingForSession,
+                [emoji]: nextPendingCount,
+              };
+            }
+          }
+        }
+      };
+      try {
+        const response = await request("/api/live-room/reactions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ emoji, authorName }),
+        });
+        const payload = await readJson(response);
+        if (!response.ok) {
+          throw new Error(readError(payload));
+        }
+        finishPending();
+        await refresh();
+        return payload;
+      } catch (error) {
+        finishPending();
+        await refresh();
+        throw error;
+      } finally {
+        releaseUpdateDeferral();
+      }
+    },
+    [refresh, token],
   );
   const removeMessage = useCallback(
     (messageId: string) =>
@@ -305,7 +550,13 @@ export function useSharedLiveOperations({
     [mutate],
   );
   const updateClaim = useCallback(
-    (claimId: string, update: Pick<SharedLiveClaim, "status" | "garmentLabel" | "notes">) =>
+    (
+      claimId: string,
+      update: Pick<
+        SharedLiveClaim,
+        "status" | "garmentLabel" | "size" | "colour" | "notes"
+      >,
+    ) =>
       mutate(`/api/live-room/claims/${claimId}`, "PATCH", update),
     [mutate],
   );
@@ -333,6 +584,36 @@ export function useSharedLiveOperations({
     }),
     [mutate],
   );
+  const setPinnedText = useCallback(
+    (
+      message: string | null,
+      position: SharedLiveSessionOverlay["position"] = "top-center",
+      textSize = 20,
+    ) =>
+      mutate("/api/live-room/pinned-text", "POST", {
+        message,
+        position,
+        textSize,
+      }),
+    [mutate],
+  );
+  const setCustomerModeration = useCallback(
+    (
+      customerId: string,
+      customerName: string,
+      action: "mute" | "block",
+      enabled: boolean,
+      muteDurationMinutes: number | null = null,
+    ) =>
+      mutate("/api/live-room/customer-moderation", "POST", {
+        customerId,
+        customerName,
+        action,
+        enabled,
+        muteDurationMinutes,
+      }),
+    [mutate],
+  );
   const deleteAnnouncement = useCallback(
     (announcementId: string) =>
       mutate(`/api/live-room/announcements/${announcementId}`, "DELETE"),
@@ -345,6 +626,10 @@ export function useSharedLiveOperations({
   );
   return {
     snapshot,
+    likeCount:
+      snapshot?.likeCount === null || !snapshot
+        ? null
+        : snapshot.likeCount + pendingLikeCount,
     isLoading,
     error,
     hasOlderMessages,
@@ -353,12 +638,15 @@ export function useSharedLiveOperations({
     loadOlderMessages,
     refresh,
     sendMessage,
+    sendLike,
     sendReaction,
     removeMessage,
     updateClaim,
     saveAnnouncement,
     deleteAnnouncement,
     saveSessionOverlay,
+    setPinnedText,
+    setCustomerModeration,
     saveBusinessSettings,
   };
 }
@@ -369,7 +657,33 @@ function parseSnapshot(value: unknown): SharedLiveOperationsSnapshot {
     !isRecord(value.session) ||
     (value.persistenceMode !== "supabase" && value.persistenceMode !== "local-json") ||
     (value.session.status !== "live" && value.session.status !== "offline") ||
-    !(value.session.sessionId === null || typeof value.session.sessionId === "string")
+    !(value.session.sessionId === null || typeof value.session.sessionId === "string") ||
+    !(
+      value.viewerModeration === null ||
+      (isRecord(value.viewerModeration) &&
+        typeof value.viewerModeration.isMuted === "boolean" &&
+        typeof value.viewerModeration.isBlocked === "boolean")
+    ) ||
+    (value.likeCount !== undefined &&
+      value.likeCount !== null &&
+      (typeof value.likeCount !== "number" ||
+        !Number.isSafeInteger(value.likeCount) ||
+        value.likeCount < 0))
+    || (value.roseCount !== undefined &&
+      value.roseCount !== null &&
+      (typeof value.roseCount !== "number" ||
+        !Number.isSafeInteger(value.roseCount) ||
+        value.roseCount < 0))
+    || (value.viewerCount !== undefined &&
+      value.viewerCount !== null &&
+      (typeof value.viewerCount !== "number" ||
+        !Number.isSafeInteger(value.viewerCount) ||
+        value.viewerCount < 0))
+    || (value.followerCount !== undefined &&
+      value.followerCount !== null &&
+      (typeof value.followerCount !== "number" ||
+        !Number.isSafeInteger(value.followerCount) ||
+        value.followerCount < 0))
   ) {
     throw new Error("Shared live-room data returned an invalid session.");
   }
@@ -379,17 +693,147 @@ function parseSnapshot(value: unknown): SharedLiveOperationsSnapshot {
     "claims",
     "announcements",
     "sessionOverlays",
+    "customerModeration",
     "sessionHistory",
     "auditLogs",
+    "viewers",
   ] as const;
   if (
     arrayKeys.some((key) => !Array.isArray(value[key])) ||
+    (value.activityEvents !== undefined &&
+      !Array.isArray(value.activityEvents)) ||
     !isRecord(value.businessSettings)
     || typeof value.hasOlderMessages !== "boolean"
   ) {
     throw new Error("Shared live-room data returned an invalid snapshot.");
   }
-  return value as unknown as SharedLiveOperationsSnapshot;
+  return {
+    ...value,
+    activityEvents: ((value.activityEvents as unknown[] | undefined) ?? []).map(
+      parseLiveActivityEvent,
+    ),
+    likeCount: value.likeCount ?? null,
+    roseCount: value.roseCount ?? null,
+    viewerCount: value.viewerCount ?? null,
+    followerCount: value.followerCount ?? null,
+    viewers: (value.viewers as unknown[]).map(parseLiveViewer),
+  } as unknown as SharedLiveOperationsSnapshot;
+}
+
+function parseLiveActivityEvent(value: unknown): SharedLiveActivityEvent {
+  if (
+    !isRecord(value) ||
+    typeof value.id !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      value.id,
+    ) ||
+    typeof value.sessionId !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      value.sessionId,
+    ) ||
+    (value.type !== "like" && value.type !== "join") ||
+    typeof value.displayName !== "string" ||
+    value.displayName.trim().length < 1 ||
+    value.displayName.length > 80 ||
+    typeof value.createdAt !== "string" ||
+    Number.isNaN(Date.parse(value.createdAt)) ||
+    (value.requestId !== undefined &&
+      (typeof value.requestId !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+          value.requestId,
+        ))) ||
+    (value.type === "like" && typeof value.requestId !== "string")
+  ) {
+    throw new Error("Shared live-room activity data is invalid.");
+  }
+  return {
+    id: value.id,
+    sessionId: value.sessionId,
+    type: value.type,
+    displayName: value.displayName.trim(),
+    createdAt: value.createdAt,
+    ...(typeof value.requestId === "string"
+      ? { requestId: value.requestId }
+      : {}),
+  };
+}
+
+function parseLiveLikeResult(
+  value: unknown,
+  sessionId: string,
+  requestId: string,
+): { likeCount: number; activityEvent: SharedLiveActivityEvent } {
+  if (
+    !isRecord(value) ||
+    typeof value.likeCount !== "number" ||
+    !Number.isSafeInteger(value.likeCount) ||
+    value.likeCount < 1
+  ) {
+    throw new Error("The live-like service returned an invalid response.");
+  }
+  const activityEvent = parseLiveActivityEvent(value.activityEvent);
+  if (
+    activityEvent.type !== "like" ||
+    activityEvent.sessionId !== sessionId ||
+    activityEvent.requestId !== requestId
+  ) {
+    throw new Error("The live-like service returned an invalid activity event.");
+  }
+  return { likeCount: value.likeCount, activityEvent };
+}
+
+function countPendingLikes(
+  pending: ReadonlyMap<string, string>,
+  sessionId: string | null,
+) {
+  if (!sessionId) return 0;
+  return [...pending.values()].filter((pendingSessionId) => pendingSessionId === sessionId)
+    .length;
+}
+
+function mergeActivityEvents(
+  current: SharedLiveActivityEvent[],
+  activityEvent: SharedLiveActivityEvent,
+) {
+  const events = new Map(current.map((event) => [event.id, event]));
+  events.set(activityEvent.id, activityEvent);
+  return [...events.values()].slice(-100);
+}
+
+function parseLiveViewer(value: unknown): SharedLiveViewer {
+  if (
+    !isRecord(value) ||
+    typeof value.rank !== "number" ||
+    !Number.isSafeInteger(value.rank) ||
+    value.rank < 1 ||
+    typeof value.displayName !== "string" ||
+    value.displayName.trim().length < 1 ||
+    value.displayName.length > 80 ||
+    typeof value.reactionCount !== "number" ||
+    !Number.isSafeInteger(value.reactionCount) ||
+    value.reactionCount < 0 ||
+    typeof value.joinedAt !== "string" ||
+    typeof value.lastSeenAt !== "string" ||
+    Number.isNaN(Date.parse(value.joinedAt)) ||
+    Number.isNaN(Date.parse(value.lastSeenAt)) ||
+    (value.customerId !== undefined &&
+      (typeof value.customerId !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+          value.customerId,
+        )))
+  ) {
+    throw new Error("Shared live-room viewer data is invalid.");
+  }
+  return {
+    rank: value.rank,
+    displayName: value.displayName.trim(),
+    reactionCount: value.reactionCount,
+    joinedAt: value.joinedAt,
+    lastSeenAt: value.lastSeenAt,
+    ...(typeof value.customerId === "string"
+      ? { customerId: value.customerId }
+      : {}),
+  };
 }
 
 function parseMessagePage(

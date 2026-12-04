@@ -13,7 +13,7 @@ Voice: friendly-professional, direct, honest about limits (existing strength —
 5. Errors say what happened + what to do, ≤2 clauses: "The username or password is incorrect. Check your details and try again." (existing — perfect, reuse).
 6. Never blame the user; no "oops", no "invalid input". "Enter your username." (existing).
 7. Numbers: use digits ("3 comments"), tabular; durations "1m 30s".
-8. No exclamation marks except the fixed notification title "Daavi's Live is NOW LIVE!" (marketing push copy, already shipped).
+8. No exclamation marks except the fixed notification title "Premium Collections is NOW LIVE!" (marketing push copy, already shipped).
 
 ## 2. Canonical renames (implementation checklist)
 
@@ -29,18 +29,18 @@ Current → target (from the brief; only rename when the longer string exists):
 | "Track customer W requests as garments are labelled."                                                                                   | "Track customer W requests."                                                                                                               |
 | "Prepare the messages customers need during a live session."                                                                            | "Prepare messages for the live session."                                                                                                   |
 | "See reliable viewer activity when it is available."                                                                                    | "Viewer activity when available."                                                                                                          |
-| "Review previous Daavi's Live sessions."                                                                                                | "Previous sessions."                                                                                                                       |
+| "Review previous Premium Collections sessions."                                                                                         | "Previous sessions."                                                                                                                       |
 | "Business profile, owner access and preferences."                                                                                       | "Profile, access and preferences."                                                                                                         |
 | "The video and customer comments stay together in this workspace."                                                                      | drop (self-evident)                                                                                                                        |
 | "Use the same YouTube Live link whether you broadcast with YouTube or PRISM."                                                           | "Works with YouTube and PRISM."                                                                                                            |
-| "Future controls will affect the embedded player in Daavi's Live, not the YouTube broadcast or the seller's microphone."                | "Controls affect the customer player only — not your broadcast or microphone."                                                             |
+| "Future controls will affect the embedded player in Premium Collections, not the YouTube broadcast or the seller's microphone."         | "Controls affect the customer player only — not your broadcast or microphone."                                                             |
 | "Link saving and shared session storage are not connected yet. Nothing entered here would be saved."                                    | "Not connected yet — nothing you enter is saved."                                                                                          |
 | "Scroll the comments to see earlier messages." (repeated on every screen)                                                               | keep on customer room only; drop in studio where the affordance is obvious                                                                 |
 | "Records unavailable until backend connection"                                                                                          | "Not connected yet"                                                                                                                        |
 | "No viewer counts or engagement statistics are being estimated."                                                                        | "No viewer counts are estimated."                                                                                                          |
 | "Live comments and moderation are not connected to a shared backend yet."                                                               | "Moderation activates when live chat is connected."                                                                                        |
 | "A connected video URL does not start or verify the YouTube broadcast." (dev overview)                                                  | keep — this is a real safety fact                                                                                                          |
-| "Connecting a URL does not start YouTube or confirm that it is live. The owner must start broadcasting separately on YouTube or PRISM." | "Connecting a link does not start the broadcast — Daavi starts it on YouTube or PRISM."                                                    |
+| "Connecting a URL does not start YouTube or confirm that it is live. The owner must start broadcasting separately on YouTube or PRISM." | "Connecting a link does not start the broadcast — the owner starts it on YouTube or PRISM."                                                    |
 | "Customer names and claim updates will be listed here when live comments are connected."                                                | "Claims appear here during a live session."                                                                                                |
 | "Customer joins, comments and claim updates will appear when session activity is connected."                                            | "Activity appears here during a live session."                                                                                             |
 | "Business details will be available after account settings are connected."                                                              | "Add your business profile in Settings."                                                                                                   |
@@ -83,7 +83,7 @@ Current → target (from the brief; only rename when the longer string exists):
 
 ### Notifications (push)
 
-- Title: "Daavi's Live is NOW LIVE!" (fixed). Body: "The live shopping session has started. Tap to join." (existing body is fine — keep).
+- Title: "Premium Collections is NOW LIVE!" (fixed). Body: "The live shopping session has started. Tap to join." (existing body is fine — keep).
 
 ### Empty states
 

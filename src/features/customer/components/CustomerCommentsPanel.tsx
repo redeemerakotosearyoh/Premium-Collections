@@ -1,33 +1,49 @@
+import type { ReactNode } from "react";
 import {
+  MessageCircle,
+  Send,
+  Trash2,
+} from "lucide-react";
+import {
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
 } from "react";
-import { MessageCircle, Send } from "lucide-react";
 import { Badge } from "../../../components/ui/Badge";
 import { Button } from "../../../components/ui/Button";
+import giftIcon from "../../../assets/reference-gift-icon.png";
+import roseReactionImage from "../../../assets/premium-rose-reaction.png";
 import {
   MAX_LIVE_COMMENT_LENGTH,
   REACTION_OPTIONS,
   type LiveComment,
   type LiveReaction,
-  type ReactionEmoji,
 } from "../types";
 
-type CustomerCommentsPanelProps = {
+type CustomerCommentsPanelBaseProps = {
   comments: LiveComment[];
   customerName: string;
+  roseCount: number | null;
+  shareControl?: ReactNode;
   identityLabel?: string;
   previewLabel?: string;
   onSendComment: (message: string) => boolean | Promise<boolean>;
-  onSendReaction: (emoji: ReactionEmoji) => void | Promise<void>;
   reactions: LiveReaction[];
   hasOlderComments?: boolean;
   isLoadingOlderComments?: boolean;
   olderCommentsError?: string | null;
   onLoadOlderComments?: () => void;
+  onRemoveComment?: (commentId: string) => void | Promise<void>;
+  isMuted?: boolean;
+  isBusy?: boolean;
+  interactionDisabledMessage?: string | null;
+  interactionHint?: string;
+  showClaimHint?: boolean;
 };
+
+type CustomerCommentsPanelProps = CustomerCommentsPanelBaseProps;
 
 function formatCommentTime(timestamp: number) {
   return new Intl.DateTimeFormat(undefined, {
@@ -36,22 +52,35 @@ function formatCommentTime(timestamp: number) {
   }).format(new Date(timestamp));
 }
 
-export function CustomerCommentsPanel({
-  comments,
-  customerName,
-  identityLabel = "Joining as",
-  previewLabel = "Local preview",
-  onSendComment,
-  onSendReaction,
-  reactions,
-  hasOlderComments = false,
-  isLoadingOlderComments = false,
-  olderCommentsError = null,
-  onLoadOlderComments,
-}: CustomerCommentsPanelProps) {
+export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
+  const {
+    comments,
+    customerName,
+    roseCount,
+    shareControl,
+    identityLabel = "Joining as",
+    previewLabel = "Local preview",
+    onSendComment,
+    reactions,
+    hasOlderComments = false,
+    isLoadingOlderComments = false,
+    olderCommentsError = null,
+    onLoadOlderComments,
+    onRemoveComment,
+    isMuted = false,
+    isBusy = false,
+    interactionDisabledMessage = null,
+    interactionHint = "Tap the video to like · type W to claim",
+    showClaimHint = true,
+  } = props;
   const [message, setMessage] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const [removingCommentId, setRemovingCommentId] = useState<string | null>(
+    null,
+  );
   const commentsContainerRef = useRef<HTMLDivElement>(null);
   const followNewCommentsRef = useRef(true);
   const previousScrollRef = useRef<{
@@ -59,6 +88,16 @@ export function CustomerCommentsPanel({
     scrollHeight: number;
     scrollTop: number;
   }>({ firstId: null, scrollHeight: 0, scrollTop: 0 });
+  const isInteractionDisabled = Boolean(isMuted || interactionDisabledMessage);
+
+  useEffect(
+    () => () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    },
+    [],
+  );
 
   useLayoutEffect(() => {
     const container = commentsContainerRef.current;
@@ -102,7 +141,9 @@ export function CustomerCommentsPanel({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!message.trim() || isSending || isInteractionDisabled) return;
     setActionError(null);
+    setActionNotice(null);
     setIsSending(true);
     try {
       if (await onSendComment(message)) {
@@ -117,21 +158,39 @@ export function CustomerCommentsPanel({
     }
   }
 
-  async function handleSendReaction(emoji: ReactionEmoji) {
+  function showGiftUnavailableNotice() {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
     setActionError(null);
+    setActionNotice("Sending Gifts to support the live is not available yet.");
+    noticeTimerRef.current = window.setTimeout(() => {
+      setActionNotice(null);
+      noticeTimerRef.current = null;
+    }, 3000);
+  }
+
+  async function handleRemoveComment(commentId: string) {
+    if (!onRemoveComment) {
+      return;
+    }
+    setActionError(null);
+    setRemovingCommentId(commentId);
     try {
-      await onSendReaction(emoji);
+      await onRemoveComment(commentId);
     } catch (error) {
       setActionError(
-        error instanceof Error ? error.message : "Your reaction could not be sent.",
+        error instanceof Error ? error.message : "The comment could not be removed.",
       );
+    } finally {
+      setRemovingCommentId(null);
     }
   }
 
   return (
     <section
       aria-labelledby="customer-comments-title"
-      className="flex min-w-0 flex-col gap-2 border-t border-white/10 bg-white/[0.05] px-3 py-3 text-white backdrop-blur-md sm:px-4"
+      className="live-comments-overlay flex min-w-0 flex-col gap-2 border-t border-white/10 bg-white/[0.05] px-3 py-3 text-white backdrop-blur-md sm:px-4"
     >
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
@@ -164,7 +223,8 @@ export function CustomerCommentsPanel({
       <div
         aria-label="Live comments. Scroll to see earlier messages."
         aria-live="polite"
-        className="min-h-16 max-h-[min(28svh,14rem)] overflow-y-auto overscroll-contain rounded-control border border-white/15 bg-charcoal/25 p-2.5"
+        className="live-comments-feed min-h-16 max-h-[min(28svh,14rem)] overflow-y-auto overscroll-contain rounded-control border border-white/15 bg-charcoal/25 p-2.5"
+        data-empty={comments.length === 0}
         onScroll={handleCommentsScroll}
         ref={commentsContainerRef}
         role="log"
@@ -186,14 +246,6 @@ export function CustomerCommentsPanel({
             </button>
           </div>
         )}
-        {!hasOlderComments &&
-          comments.length > 0 &&
-          !isLoadingOlderComments &&
-          !olderCommentsError && (
-            <p className="mb-2 text-center text-xs text-white/55">
-              You&apos;re viewing the start of this comment history.
-            </p>
-          )}
         {comments.length === 0 ? (
           <div className="grid min-h-16 place-items-center text-center">
             <p className="text-sm leading-5 text-white/75">
@@ -206,35 +258,35 @@ export function CustomerCommentsPanel({
               const isClaim = comment.message.trim().toUpperCase() === "W";
 
               return (
-                <li className="flex min-w-0 gap-2.5" key={comment.id}>
-                  <span
-                    aria-hidden="true"
-                    className="grid size-8 shrink-0 place-items-center rounded-full bg-white/15 text-xs font-semibold text-white"
-                  >
-                    {comment.tiktokName.slice(0, 1).toUpperCase()}
-                  </span>
+                <li className="live-comment-entry" key={comment.id}>
                   <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <span className="break-all text-sm font-semibold text-white">
+                    <p className="live-comment-entry__copy">
+                      <span className="live-comment-entry__name">
                         {comment.tiktokName}
                       </span>
+                      <span className="live-comment-entry__message">
+                        {comment.message}
+                      </span>
+                    </p>
+                    <div className="live-comment-entry__meta">
                       {comment.isOwn && <Badge>You</Badge>}
-                      <time
-                        className="text-xs text-white/60"
-                        dateTime={new Date(comment.createdAt).toISOString()}
-                      >
+                      <time dateTime={new Date(comment.createdAt).toISOString()}>
                         {formatCommentTime(comment.createdAt)}
                       </time>
                     </div>
-                    <p className="mt-1 break-words text-sm leading-5 text-white/90">
-                      {comment.message}
-                    </p>
-                    {isClaim && (
-                      <Badge className="mt-2">
-                        Garment claim · W
-                      </Badge>
-                    )}
+                    {isClaim && <Badge className="mt-1">Garment claim · W</Badge>}
                   </div>
+                  {onRemoveComment && (
+                    <button
+                      aria-label={`Remove comment by ${comment.tiktokName}`}
+                      className="inline-flex size-8 shrink-0 items-center justify-center rounded-control text-white/65 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 disabled:opacity-50"
+                      disabled={removingCommentId !== null || isBusy}
+                      onClick={() => void handleRemoveComment(comment.id)}
+                      type="button"
+                    >
+                      <Trash2 aria-hidden="true" size={15} />
+                    </button>
+                  )}
                 </li>
               );
             })}
@@ -242,78 +294,119 @@ export function CustomerCommentsPanel({
         )}
       </div>
 
-      <div className="grid gap-1 sm:flex sm:items-center sm:justify-between">
-        <p className="text-xs font-medium text-white/75">
-          React · type W to claim
+      <div className="live-interaction-row">
+        <p
+          className="sr-only"
+          id="live-comment-interaction-hint"
+        >
+          {interactionDisabledMessage ??
+            (isMuted
+              ? "Comments and reactions are muted for this live session."
+              : interactionHint)}
         </p>
-        <div className="flex items-center gap-1.5">
-          {REACTION_OPTIONS.map(({ emoji, label }) => {
-            const count = reactions.filter(
-              (reaction) => reaction.emoji === emoji,
-            ).length;
+        <form
+          className="live-comment-composer grid min-w-0 grid-cols-1 gap-1.5"
+          onSubmit={handleSubmit}
+        >
+          {showClaimHint && (
+            <p className="sr-only" id="live-comment-claim-hint">
+              Type W to claim a garment.
+            </p>
+          )}
+          <label className="sr-only" htmlFor="live-comment-input">
+            Write a comment
+          </label>
+          <div className="live-comment-composer__field relative w-full min-w-0">
+            <input
+              aria-describedby={
+                showClaimHint
+                  ? "live-comment-claim-hint live-comment-interaction-hint"
+                  : "live-comment-interaction-hint"
+              }
+              autoComplete="off"
+              className="min-h-11 w-full min-w-0 rounded-pill border border-white/20 bg-white/95 px-4 pr-12 text-sm text-primary placeholder:text-muted focus-visible:border-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+              id="live-comment-input"
+              maxLength={MAX_LIVE_COMMENT_LENGTH}
+              disabled={isSending || isInteractionDisabled}
+              enterKeyHint="send"
+              onChange={(event) => setMessage(event.target.value)}
+              placeholder="Add comment..."
+              type="text"
+              value={message}
+            />
+            <Button
+              aria-label="Send comment"
+              disabled={
+                !message.trim() || isSending || isInteractionDisabled
+              }
+              type="submit"
+              className="live-comment-composer__send absolute right-1 top-1/2 grid size-9 min-h-9 min-w-9 -translate-y-1/2 place-items-center rounded-full p-0 font-semibold"
+              variant="secondary"
+            >
+              <Send aria-hidden="true" size={18} strokeWidth={2.2} />
+              <span className="sr-only">Send</span>
+            </Button>
+          </div>
+        </form>
+        <div className="live-interaction-bar live-reaction-controls relative flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+          {REACTION_OPTIONS.filter(({ emoji }) => emoji === "🌹").map(({ emoji }) => {
+            const count =
+              emoji === "🌹" && roseCount !== null
+                ? roseCount
+                : reactions.filter((reaction) => reaction.emoji === emoji).length;
 
             return (
               <Button
-                aria-label={`Send ${label} reaction`}
-                className="min-h-10 min-w-10 px-2"
+                aria-label="Rose gift support is not available yet"
+                className="live-action-button live-action-button--rose min-h-10 min-w-10 px-2"
                 key={emoji}
-                onClick={() => void handleSendReaction(emoji)}
-                title={`Send ${label} reaction`}
+                onClick={showGiftUnavailableNotice}
+                title="Gift support is not available yet."
+                type="button"
                 variant="secondary"
               >
-                <span aria-hidden="true" className="text-base">
-                  {emoji}
-                </span>
-                {count > 0 && (
-                  <span className="text-xs text-muted">{count}</span>
-                )}
+                <img alt="" className="live-rose-image" height="22" src={roseReactionImage} width="22" />
+                <span className="live-action-label">Rose</span>
+                {count > 0 && <span className="live-action-count text-xs text-muted">{count}</span>}
               </Button>
             );
           })}
+          <div className="relative">
+            <Button
+              aria-label="Gift support is not available yet"
+              className="live-action-button live-action-button--gift min-h-10 min-w-10 px-2"
+              onClick={showGiftUnavailableNotice}
+              title="Gift support is not available yet."
+              type="button"
+              variant="secondary"
+            >
+              <img
+                alt=""
+                className="live-gift-image"
+                height="24"
+                src={giftIcon}
+                width="24"
+              />
+              <span className="live-action-label">Gifts</span>
+            </Button>
+          </div>
+          {shareControl}
         </div>
       </div>
 
+      {actionNotice && (
+        <p
+          className="rounded-control border border-white/15 bg-white/[0.08] px-3 py-2 text-xs leading-5 text-white/80"
+          role="status"
+        >
+          {actionNotice}
+        </p>
+      )}
       {actionError && (
         <p className="text-xs leading-5 text-red-100" role="alert">
           {actionError}
         </p>
       )}
-
-      <form
-        className="grid gap-1.5"
-        onSubmit={handleSubmit}
-      >
-        <p className="sr-only" id="live-comment-claim-hint">
-          Type W to claim a garment.
-        </p>
-        <label className="sr-only" htmlFor="live-comment-input">
-          Write a comment
-        </label>
-        <div className="flex items-center gap-2">
-          <input
-            aria-describedby="live-comment-claim-hint"
-            autoComplete="off"
-            className="min-h-11 min-w-0 flex-1 rounded-control border border-white/20 bg-white/95 px-3 text-sm text-primary placeholder:text-muted focus-visible:border-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
-            id="live-comment-input"
-            maxLength={MAX_LIVE_COMMENT_LENGTH}
-            disabled={isSending}
-            onChange={(event) => setMessage(event.target.value)}
-            placeholder="Write a comment..."
-            type="text"
-            value={message}
-          />
-          <Button
-            aria-label="Send comment"
-            disabled={!message.trim() || isSending}
-            type="submit"
-            className="min-h-12 min-w-24 shrink-0 border-2 border-white px-4 font-semibold shadow-[0_2px_12px_rgb(0_0_0/35%)] disabled:border-white/80 disabled:bg-white/90 disabled:text-charcoal/70 disabled:opacity-100"
-            variant="secondary"
-          >
-            <Send aria-hidden="true" size={18} strokeWidth={2.2} />
-            <span>Send</span>
-          </Button>
-        </div>
-      </form>
     </section>
   );
 }

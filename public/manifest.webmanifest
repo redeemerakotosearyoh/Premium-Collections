@@ -1,10 +1,14 @@
 {
   "id": "/",
-  "name": "Daavi's Live",
-  "short_name": "Daavi's Live",
-  "description": "Join Daavi's Live fashion shopping sessions.",
+  "name": "Premium Collections",
+  "short_name": "Premium Collections",
+  "description": "Join Premium Collections live fashion shopping sessions.",
   "start_url": "/",
   "scope": "/",
+  "handle_links": "preferred",
+  "launch_handler": {
+    "client_mode": "navigate-existing"
+  },
   "display": "standalone",
   "background_color": "#E9B81E",
   "theme_color": "#E9B81E",

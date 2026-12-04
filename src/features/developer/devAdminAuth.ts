@@ -8,26 +8,42 @@ const sessionStorageKey = "daavis-live-developer-session";
 export async function authenticateDeveloper(
   credentials: DeveloperCredentials,
 ): Promise<boolean> {
-  if (!import.meta.env.DEV) {
-    throw new Error("Developer sign-in is available only in development.");
-  }
-
   sessionStorage.removeItem(sessionStorageKey);
+  const controller = new AbortController();
+  const timeout = globalThis.setTimeout(() => controller.abort(), 10_000);
   let response: Response;
   try {
-    response = await fetch("/api/dev-admin/login", {
+    response = await fetch(getApiUrl("/api/dev-admin/login"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(credentials),
+      credentials: "include",
+      signal: controller.signal,
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw new Error(
+        "The Developer sign-in request timed out. Check the backend connection and try again.",
+        { cause: error },
+      );
+    }
     throw new Error(
-      "The Developer sign-in service is unavailable. Start the local backend and try again.",
+      "The Developer sign-in service is unavailable. Check the backend URL and confirm the backend is running.",
+      { cause: error },
     );
+  } finally {
+    globalThis.clearTimeout(timeout);
   }
 
   if (response.status === 401) {
     return false;
+  }
+  if ([502, 503, 504].includes(response.status)) {
+    const payload = await readJsonResponse(response, "Developer sign-in");
+    throw new Error(
+      readAuthenticationError(payload) ??
+        "The Developer sign-in service is unavailable. Check the backend and try again.",
+    );
   }
   const payload = await readJsonResponse(response, "Developer sign-in");
   if (!response.ok) {
@@ -51,10 +67,6 @@ export async function authenticateDeveloper(
 }
 
 export async function validateDeveloperSession(): Promise<number | null> {
-  if (!import.meta.env.DEV) {
-    return null;
-  }
-
   const token = getDeveloperSessionToken();
   if (!token) {
     return null;
@@ -62,8 +74,9 @@ export async function validateDeveloperSession(): Promise<number | null> {
 
   let response: Response;
   try {
-    response = await fetch("/api/dev-admin/session", {
+    response = await fetch(getApiUrl("/api/dev-admin/session"), {
       headers: { Authorization: `Bearer ${token}` },
+      credentials: "include",
     });
   } catch {
     throw new Error(
@@ -111,7 +124,7 @@ async function readJsonResponse(
     return JSON.parse(body) as unknown;
   } catch {
     throw new Error(
-      `${operation} returned an invalid response (HTTP ${response.status}). Check that the local backend is running and try again.`,
+      `${operation} returned invalid JSON (HTTP ${response.status}). Check that the backend is running and try again.`,
     );
   }
 }
@@ -122,6 +135,33 @@ export function getDeveloperSessionToken(): string | null {
 
 export function clearDeveloperSession() {
   sessionStorage.removeItem(sessionStorageKey);
+}
+
+function getApiUrl(path: string): string {
+  const viteEnvironment =
+    "env" in import.meta ? import.meta.env : undefined;
+  const configured =
+    typeof viteEnvironment?.VITE_API_BASE_URL === "string"
+      ? viteEnvironment.VITE_API_BASE_URL.trim().replace(/\/+$/, "")
+      : "";
+  if (!configured) {
+    return path;
+  }
+  try {
+    const base = new URL(configured);
+    if (
+      base.username ||
+      base.password ||
+      (base.protocol !== "https:" &&
+        !(base.protocol === "http:" &&
+          ["localhost", "127.0.0.1", "::1"].includes(base.hostname)))
+    ) {
+      throw new Error("invalid API origin");
+    }
+  } catch {
+    throw new Error("VITE_API_BASE_URL is not a valid API origin.");
+  }
+  return `${configured}${path}`;
 }
 
 function readAuthenticationError(value: unknown): string | null {

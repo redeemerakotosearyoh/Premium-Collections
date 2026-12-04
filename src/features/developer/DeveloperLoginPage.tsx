@@ -1,6 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
-  ArrowLeft,
   ArrowUpRight,
   Check,
   Eye,
@@ -9,7 +8,7 @@ import {
   LoaderCircle,
   ShieldCheck,
 } from "lucide-react";
-import { readPublicReturnPath } from "../../components/publicReturnPath";
+import { NavigationBackButton } from "../../components/RoleAwareNavigation";
 import { Button } from "../../components/ui/Button";
 import { Input } from "../../components/ui/Input";
 import { authenticateDeveloper } from "./devAdminAuth";
@@ -19,11 +18,13 @@ type LoginState = "idle" | "loading" | "invalid" | "error" | "authenticated";
 export function DeveloperLoginPage({
   onAuthenticated,
   notice,
+  onBack,
 }: {
   onAuthenticated: () => void;
   notice?: string;
+  onBack: () => void;
+  onNavigate: (path: string) => void;
 }) {
-  const backDestination = readPublicReturnPath() ?? "/";
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -32,7 +33,7 @@ export function DeveloperLoginPage({
 
   useEffect(() => {
     const previousTitle = document.title;
-    document.title = "Developer Access | Daavi's Live";
+    document.title = "Developer Access | Premium Collections";
     return () => {
       document.title = previousTitle;
     };
@@ -75,26 +76,33 @@ export function DeveloperLoginPage({
 
   return (
     <main className="developer-access-shell">
-      <div aria-hidden="true" className="developer-access-grid" />
       <div className="developer-access-frame">
         <header className="developer-access-header">
-          <a
-            aria-label="Daavi's Live home"
-            className="developer-access-brand"
-            href="/"
-          >
-            <span className="developer-access-brand-mark">
-              <LockKeyhole aria-hidden="true" size={18} strokeWidth={1.8} />
+          <div className="flex items-center gap-3">
+            <NavigationBackButton
+              backLabel="Back to the previous page"
+              onBack={onBack}
+            />
+            <a
+              aria-label="Premium Collections home"
+              className="developer-access-brand"
+              href="/"
+            >
+              <span className="developer-access-brand-mark">
+                <LockKeyhole aria-hidden="true" size={18} strokeWidth={1.8} />
+              </span>
+              <span className="developer-access-brand-copy">
+                <span>PREMIUM COLLECTIONS</span>
+                <span>DEVELOPER ACCESS</span>
+              </span>
+            </a>
+          </div>
+          <div className="flex items-center gap-3">
+            <span className="developer-access-private hidden sm:inline-flex">
+              <span aria-hidden="true" />
+              PRIVATE ADMIN PORTAL
             </span>
-            <span className="developer-access-brand-copy">
-              <span>DAAVI&apos;S LIVE</span>
-              <span>DEVELOPER ACCESS</span>
-            </span>
-          </a>
-          <span className="developer-access-private">
-            <span aria-hidden="true" />
-            PRIVATE ADMIN PORTAL
-          </span>
+          </div>
         </header>
 
         <div className="developer-access-content">
@@ -196,7 +204,7 @@ export function DeveloperLoginPage({
                 Built for live.
               </h2>
               <p>
-                A private workspace for the systems that power Daavi&apos;s Live.
+                A private workspace for the systems that power Premium Collections.
               </p>
             </div>
           </section>
@@ -205,14 +213,6 @@ export function DeveloperLoginPage({
             aria-labelledby="developer-login-title"
             className="developer-access-panel"
           >
-            <a
-              aria-label="Back to the previous page or Daavi's Live"
-              className="developer-access-back"
-              href={backDestination}
-            >
-              <ArrowLeft aria-hidden="true" size={15} />
-              Back to Daavi&apos;s Live
-            </a>
 
             <div className="developer-access-panel-heading">
               <span className="developer-access-panel-icon">
@@ -325,7 +325,7 @@ export function DeveloperLoginPage({
 
         <footer className="developer-access-footer">
           <span>
-            DAAVI&apos;S LIVE <span aria-hidden="true">/</span> PLATFORM CONTROL
+            PREMIUM COLLECTIONS <span aria-hidden="true">/</span> PLATFORM CONTROL
           </span>
           <span>AUTHORIZED ACCESS ONLY</span>
         </footer>

@@ -88,13 +88,25 @@ const retentionFields: {
   >;
   label: string;
 }[] = [
-  { key: "commentsAfterSessionDays", label: "Ended-session comments (days)" },
-  { key: "reactionsAfterSessionDays", label: "Reactions (days)" },
-  { key: "resolvedClaimsAfterUpdateDays", label: "Resolved/cancelled claims (days)" },
-  { key: "expiredPushAfterDays", label: "Expired push subscriptions (days)" },
+  {
+    key: "commentsAfterSessionDays",
+    label: "Comments after session ends (days)",
+  },
+  {
+    key: "reactionsAfterSessionDays",
+    label: "Reactions after session ends (days)",
+  },
+  {
+    key: "resolvedClaimsAfterUpdateDays",
+    label: "Resolved/cancelled W claims after update (days)",
+  },
+  {
+    key: "expiredPushAfterDays",
+    label: "Expired push subscriptions (days)",
+  },
   {
     key: "pushNotificationMarkersAfterSessionDays",
-    label: "Push notification markers (days)",
+    label: "Notification markers after session ends (days)",
   },
 ];
 
@@ -163,6 +175,8 @@ export function DatabaseControlCentreWorkspace() {
     setIsSavingRetention(true);
     try {
       await requestJson("/api/dev-admin/database/retention", "PUT", values);
+      setPreview(null);
+      setConfirmation("");
       await refresh();
     } catch (requestError) {
       setError(
@@ -240,8 +254,9 @@ export function DatabaseControlCentreWorkspace() {
                 Database &amp; Backend Control Centre
               </h2>
               <p className="mt-1 text-sm leading-6 text-secondary">
-                Read-only readiness checks and guarded retention controls. No
-                cleanup runs automatically.
+                Review database readiness and performance, set post-session
+                retention, and manually clean eligible live data. Nothing is
+                deleted automatically.
               </p>
             </div>
           </div>
@@ -400,11 +415,15 @@ export function DatabaseControlCentreWorkspace() {
           </Card>
 
           <Card>
-            <h3 className="font-heading text-sm font-semibold">Safe cleanup</h3>
+            <h3 className="font-heading text-sm font-semibold">
+              Clean up old live data
+            </h3>
             <p className="mt-1 text-sm leading-6 text-secondary">
-              Preview eligible record counts first. Cleanup is Developer-only,
-              requires a fresh preview and exact confirmation, and is never
-              scheduled automatically.
+              Only data past its retention period is eligible: ended-session
+              comments and reactions, resolved or cancelled W claims, expired
+              push subscriptions, and old notification markers. Active-session
+              comments and unresolved claims are preserved. Review a fresh
+              preview and type CLEAN UP to run this Developer-only action.
             </p>
             <Button className="mt-4" onClick={() => void loadCleanupPreview()} variant="secondary">
               Preview eligible records
@@ -451,36 +470,84 @@ export function DatabaseControlCentreWorkspace() {
                 <h3 className="font-heading text-sm font-semibold">Performance diagnostics</h3>
                 <p className="mt-1 text-xs leading-5 text-secondary">
                   PostgreSQL table statistics are estimates, not query-level
-                  tracing or a performance guarantee.
+                  tracing or a performance guarantee. Deleted rows become
+                  reusable after vacuum/autovacuum; the database's reported
+                  size may not shrink immediately.
                 </p>
               </div>
             </div>
             {data.diagnostics?.tables.length ? (
-              <div className="mt-4 overflow-x-auto">
-                <table className="w-full min-w-[42rem] text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-border text-muted">
-                      <th className="py-2 pr-3">Table</th>
-                      <th className="py-2 pr-3">Live rows (est.)</th>
-                      <th className="py-2 pr-3">Dead rows (est.)</th>
-                      <th className="py-2 pr-3">Seq scans</th>
-                      <th className="py-2 pr-3">Index scans</th>
-                      <th className="py-2">Last vacuum</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data.diagnostics.tables.map((row) => (
-                      <tr className="border-b border-border/70" key={row.table}>
-                        <td className="py-2 pr-3 font-medium">{row.table}</td>
-                        <td className="py-2 pr-3">{row.estimatedLiveRows.toLocaleString()}</td>
-                        <td className="py-2 pr-3">{row.estimatedDeadRows.toLocaleString()}</td>
-                        <td className="py-2 pr-3">{row.sequentialScans.toLocaleString()}</td>
-                        <td className="py-2 pr-3">{row.indexScans.toLocaleString()}</td>
-                        <td className="py-2">{row.lastVacuum ? formatDate(row.lastVacuum) : "not reported"}</td>
+              <div className="mt-4">
+                <div className="grid gap-3 xl:hidden">
+                  {data.diagnostics.tables.map((row) => (
+                    <article
+                      className="min-w-0 rounded-control border border-border p-3"
+                      key={row.table}
+                    >
+                      <h4 className="break-words text-sm font-semibold">
+                        {row.table}
+                      </h4>
+                      <dl className="mt-3 grid grid-cols-2 gap-3 text-xs">
+                        <DiagnosticValue
+                          label="Live rows (est.)"
+                          value={row.estimatedLiveRows.toLocaleString()}
+                        />
+                        <DiagnosticValue
+                          label="Dead rows (est.)"
+                          value={row.estimatedDeadRows.toLocaleString()}
+                        />
+                        <DiagnosticValue
+                          label="Sequential scans"
+                          value={row.sequentialScans.toLocaleString()}
+                        />
+                        <DiagnosticValue
+                          label="Index scans"
+                          value={row.indexScans.toLocaleString()}
+                        />
+                        <DiagnosticValue
+                          label="Last vacuum"
+                          value={row.lastVacuum ? formatDate(row.lastVacuum) : "not reported"}
+                        />
+                        <DiagnosticValue
+                          label="Last autovacuum"
+                          value={
+                            row.lastAutovacuum
+                              ? formatDate(row.lastAutovacuum)
+                              : "not reported"
+                          }
+                        />
+                      </dl>
+                    </article>
+                  ))}
+                </div>
+                <div className="hidden overflow-hidden rounded-control border border-border xl:block">
+                  <table className="w-full table-fixed text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-border text-muted">
+                        <th className="w-[18%] break-words px-2 py-2">Table</th>
+                        <th className="w-[12%] break-words px-2 py-2">Live rows (est.)</th>
+                        <th className="w-[12%] break-words px-2 py-2">Dead rows (est.)</th>
+                        <th className="w-[12%] break-words px-2 py-2">Seq scans</th>
+                        <th className="w-[12%] break-words px-2 py-2">Index scans</th>
+                        <th className="w-[17%] break-words px-2 py-2">Last vacuum</th>
+                        <th className="w-[17%] break-words px-2 py-2">Last autovacuum</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {data.diagnostics.tables.map((row) => (
+                        <tr className="border-b border-border/70" key={row.table}>
+                          <td className="break-words px-2 py-2 align-top font-medium">{row.table}</td>
+                          <td className="break-words px-2 py-2 align-top">{row.estimatedLiveRows.toLocaleString()}</td>
+                          <td className="break-words px-2 py-2 align-top">{row.estimatedDeadRows.toLocaleString()}</td>
+                          <td className="break-words px-2 py-2 align-top">{row.sequentialScans.toLocaleString()}</td>
+                          <td className="break-words px-2 py-2 align-top">{row.indexScans.toLocaleString()}</td>
+                          <td className="break-words px-2 py-2 align-top">{row.lastVacuum ? formatDate(row.lastVacuum) : "not reported"}</td>
+                          <td className="break-words px-2 py-2 align-top">{row.lastAutovacuum ? formatDate(row.lastAutovacuum) : "not reported"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             ) : (
               <p className="mt-3 text-sm text-muted">
@@ -528,6 +595,15 @@ export function DatabaseControlCentreWorkspace() {
           )}
         </>
       )}
+    </div>
+  );
+}
+
+function DiagnosticValue({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-muted">{label}</dt>
+      <dd className="mt-1 break-words font-medium text-primary">{value}</dd>
     </div>
   );
 }

@@ -83,7 +83,7 @@ Performance stance for low-end Android: no blur on static surfaces (`backdrop-bl
 8. Form fields labelled programmatically (existing ✔).
 9. Landmarks: `header`, `main`, `nav[aria-label]` per screen (existing ✔).
 10. Focus order matches visual order; modals trap and restore focus.
-11. Screen-reader names: "Daavi's Live" brand; buttons read verb-first ("End Daavi's Live session" — existing ✔).
+11. Screen-reader names: "Premium Collections" brand; buttons read verb-first ("End Premium Collections session" — existing ✔).
 12. Non-text contrast ≥3:1 for boundaries/focus indicators where they carry meaning (WCAG 1.4.11).
 
 ## 10. Known accessibility fixes for implementation

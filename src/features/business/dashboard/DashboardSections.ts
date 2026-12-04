@@ -60,7 +60,7 @@ export const dashboardNavigation: readonly DashboardNavigationItem[] = [
   {
     id: "session-history",
     label: "Session History",
-    description: "Review previous Daavi’s Live sessions.",
+    description: "Review previous Premium Collections sessions.",
     icon: History,
   },
   {

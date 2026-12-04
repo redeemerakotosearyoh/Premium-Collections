@@ -17,7 +17,7 @@ Sources:
 
 | Element                        | Token                                                     | Notes                                   |
 | ------------------------------ | --------------------------------------------------------- | --------------------------------------- |
-| Brand mark "DAAVI'S LIVE"      | heading-4 (14/20) weight 700, tracking +0.16em, uppercase | existing pattern                        |
+| Brand mark "PREMIUM COLLECTIONS" | heading-4 (14/20) weight 700, tracking +0.16em, uppercase | existing pattern                        |
 | h1 "Live Shopping, Made Easy." | display (40/44 → 48 on ≥lg) weight 600, tracking −0.025em | second line `text-secondary` (existing) |
 | Card heading                   | none — the form's own labels carry hierarchy              |                                         |
 

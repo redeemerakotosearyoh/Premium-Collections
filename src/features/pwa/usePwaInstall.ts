@@ -9,6 +9,7 @@ type InstallStatus =
   | "cancelled"
   | "installed"
   | "failed";
+type InstallResult = "accepted" | "cancelled" | "failed";
 type ConnectionStatus = "online" | "offline" | "reconnected";
 
 type InstallPromptEvent = Event & {
@@ -89,6 +90,7 @@ export function usePwaInstall() {
     const handleAppInstalled = () => {
       promptEvent.current = null;
       setHasNativePrompt(false);
+      setIsInstalled(true);
       setInstallStatus("installed");
     };
 
@@ -142,11 +144,11 @@ export function usePwaInstall() {
     };
   }, []);
 
-  const install = useCallback(async () => {
+  const install = useCallback(async (): Promise<InstallResult> => {
     const prompt = promptEvent.current;
     if (!prompt) {
       setInstallStatus("failed");
-      return;
+      return "failed";
     }
 
     setInstallStatus("installing");
@@ -155,12 +157,16 @@ export function usePwaInstall() {
       const choice = await prompt.userChoice;
       promptEvent.current = null;
       setHasNativePrompt(false);
-      setInstallStatus(choice.outcome === "accepted" ? "accepted" : "cancelled");
+      const result =
+        choice.outcome === "accepted" ? "accepted" : "cancelled";
+      setInstallStatus(result);
+      return result;
     } catch (error) {
       console.error("The browser installation prompt failed.", error);
       promptEvent.current = null;
       setHasNativePrompt(false);
       setInstallStatus("failed");
+      return "failed";
     }
   }, []);
 
@@ -170,7 +176,9 @@ export function usePwaInstall() {
     hasNativePrompt,
     install,
     installStatus,
+    secureContext: window.isSecureContext,
     isInstalled,
+    isStandalone: isStandaloneLaunch(),
   };
 }
 

@@ -13,9 +13,12 @@ export class SupabasePushSubscriptionStore {
   #client;
   #cipher;
 
-  constructor({ encryptionKey, ...clientOptions } = {}) {
+  constructor({ encryptionKey, previousEncryptionKey, ...clientOptions } = {}) {
     this.#client = new SupabaseRestClient(clientOptions);
-    this.#cipher = new PushSubscriptionCipher(encryptionKey);
+    this.#cipher = new PushSubscriptionCipher(
+      encryptionKey,
+      previousEncryptionKey,
+    );
   }
 
   get isConfigured() {
@@ -135,6 +138,25 @@ export class SupabasePushSubscriptionStore {
       !["pending", "processing", "completed"].includes(result.status)
     ) {
       throw new Error("Supabase returned an invalid push notification run.");
+    }
+    return result;
+  }
+
+  async cancelNotificationRun(sessionId) {
+    assertSessionId(sessionId);
+    const result = await this.#client.request(
+      "POST",
+      "rpc/cancel_push_notification_run",
+      { body: { p_session_id: sessionId } },
+    );
+    if (
+      !result ||
+      typeof result !== "object" ||
+      result.sessionId !== sessionId ||
+      !Number.isSafeInteger(result.cancelledDeliveries) ||
+      result.cancelledDeliveries < 0
+    ) {
+      throw new Error("Supabase returned an invalid push cancellation result.");
     }
     return result;
   }

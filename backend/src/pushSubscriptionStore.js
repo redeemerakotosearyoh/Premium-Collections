@@ -30,8 +30,11 @@ export class PushSubscriptionStore {
   #cipher;
   #writeQueue = Promise.resolve();
 
-  constructor({ encryptionKey, filePath } = {}) {
-    this.#cipher = new PushSubscriptionCipher(encryptionKey);
+  constructor({ encryptionKey, previousEncryptionKey, filePath } = {}) {
+    this.#cipher = new PushSubscriptionCipher(
+      encryptionKey,
+      previousEncryptionKey,
+    );
     this.#filePath = resolve(
       filePath ?? resolve(currentDirectory, "../data/push-subscriptions.enc"),
     );
@@ -167,6 +170,33 @@ export class PushSubscriptionStore {
         totalDeliveries: run.totalDeliveries,
         status: run.status,
       };
+    });
+  }
+
+  async cancelNotificationRun(sessionId) {
+    assertDurableSessionId(sessionId);
+    return this.#mutate((state) => {
+      const timestamp = new Date().toISOString();
+      let cancelledDeliveries = 0;
+      for (const delivery of state.notificationDeliveries) {
+        if (
+          delivery.sessionId === sessionId &&
+          ["pending", "processing", "retryable_failure"].includes(
+            delivery.status,
+          )
+        ) {
+          delivery.status = "cancelled";
+          delivery.lastFailureCode = null;
+          delivery.deliveredAt = null;
+          delivery.completedAt = timestamp;
+          delivery.leaseToken = null;
+          delivery.leaseExpiresAt = null;
+          delivery.updatedAt = timestamp;
+          cancelledDeliveries += 1;
+        }
+      }
+      refreshRuns(state, [sessionId], timestamp);
+      return { sessionId, cancelledDeliveries };
     });
   }
 

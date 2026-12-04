@@ -1,4 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
+import {
+  SupabaseRestClient,
+  SupabaseRestError,
+} from "./supabaseRestClient.js";
 
 const customerColumns = "id,tiktok_name,registered_at,last_seen_at,metadata";
 const uuidPattern =
@@ -6,19 +10,14 @@ const uuidPattern =
 const deviceCredentialPattern = /^[A-Za-z0-9_-]{43}$/;
 
 export class CustomerIdentityStore {
-  #baseUrl;
-  #serviceRoleKey;
-  #fetch;
+  #client;
 
-  constructor({ supabaseUrl, serviceRoleKey, fetchImpl = fetch } = {}) {
-    this.#baseUrl =
-      typeof supabaseUrl === "string" ? supabaseUrl.replace(/\/+$/, "") : "";
-    this.#serviceRoleKey = serviceRoleKey;
-    this.#fetch = fetchImpl;
+  constructor(options = {}) {
+    this.#client = new SupabaseRestClient(options);
   }
 
   get isConfigured() {
-    return Boolean(this.#baseUrl && this.#serviceRoleKey);
+    return this.#client.isConfigured;
   }
 
   async create(tiktokName) {
@@ -42,7 +41,7 @@ export class CustomerIdentityStore {
     };
   }
 
-  async findByCredential(deviceCredential) {
+  async findByCredential(deviceCredential, { touchLastSeen = false } = {}) {
     this.#requireConfiguration();
     if (!deviceCredentialPattern.test(deviceCredential)) {
       return null;
@@ -64,6 +63,10 @@ export class CustomerIdentityStore {
     }
 
     const customer = readCustomer(rows[0]);
+    if (!touchLastSeen) {
+      return customer;
+    }
+
     const updatedRows = await this.#request(
       "PATCH",
       "customer_identities",
@@ -97,41 +100,59 @@ export class CustomerIdentityStore {
     return readCustomer(rows[0]);
   }
 
+  async getFollowState(customerId = null) {
+    this.#requireConfiguration();
+    if (customerId !== null && !uuidPattern.test(customerId)) {
+      throw new Error("A valid customer ID is required to read follow state.");
+    }
+    return readFollowState(
+      await this.#client.request("POST", "rpc/get_daavi_follow_state", {
+        body: { p_customer_id: customerId },
+      }),
+    );
+  }
+
+  async setFollowing(customerId, isFollowing) {
+    this.#requireConfiguration();
+    if (
+      typeof customerId !== "string" ||
+      !uuidPattern.test(customerId) ||
+      typeof isFollowing !== "boolean"
+    ) {
+      throw new Error("The customer follow update is invalid.");
+    }
+    return readFollowState(
+      await this.#client.request("POST", "rpc/set_daavi_customer_follow", {
+        body: {
+          p_customer_id: customerId,
+          p_is_following: isFollowing,
+        },
+      }),
+    );
+  }
+
   async #request(method, table, body, filters = {}) {
-    const url = new URL(`${this.#baseUrl}/rest/v1/${table}`);
-    for (const [key, value] of Object.entries(filters)) {
-      url.searchParams.set(key, value);
+    let rows;
+    try {
+      rows = await this.#client.request(method, table, {
+        body,
+        query: filters,
+        prefer: body === undefined ? undefined : "return=representation",
+      });
+    } catch (error) {
+      if (error instanceof SupabaseRestError) {
+        throw new Error(
+          `Customer identity database request failed (HTTP ${error.status}).`,
+        );
+      }
+      throw error;
     }
-
-    const headers = {
-      apikey: this.#serviceRoleKey,
-      Authorization: `Bearer ${this.#serviceRoleKey}`,
-      Accept: "application/json",
-    };
-    if (body !== undefined) {
-      headers["Content-Type"] = "application/json";
-      headers.Prefer = "return=representation";
-    }
-
-    const response = await this.#fetch(url, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    if (!response.ok) {
+    if (!Array.isArray(rows)) {
       throw new Error(
-        `Customer identity database request failed (HTTP ${response.status}).`,
+        "Customer identity database returned an invalid response.",
       );
     }
-    if (response.status === 204) {
-      return [];
-    }
-
-    const result = await response.json();
-    if (!Array.isArray(result)) {
-      throw new Error("Customer identity database returned an invalid response.");
-    }
-    return result;
+    return rows;
   }
 
   #requireConfiguration() {
@@ -167,5 +188,20 @@ function readCustomer(row) {
     registeredAt: row.registered_at,
     lastSeenAt: row.last_seen_at,
     metadata: row.metadata,
+  };
+}
+
+function readFollowState(value) {
+  if (
+    !value ||
+    (value.isFollowing !== null && typeof value.isFollowing !== "boolean") ||
+    !Number.isSafeInteger(value.followerCount) ||
+    value.followerCount < 0
+  ) {
+    throw new Error("Supabase returned an invalid business follow state.");
+  }
+  return {
+    isFollowing: value.isFollowing,
+    followerCount: value.followerCount,
   };
 }

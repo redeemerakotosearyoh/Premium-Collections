@@ -15,7 +15,7 @@ export type YouTubePlaybackState = {
 
 export const INITIAL_YOUTUBE_PLAYBACK: YouTubePlaybackState = {
   status: "checking",
-  message: "Checking YouTube playback.",
+  message: "Checking the YouTube video.",
 };
 
 export function getYouTubePlaybackMessage(
@@ -23,21 +23,21 @@ export function getYouTubePlaybackMessage(
 ): string {
   switch (status) {
     case "checking":
-      return "Checking YouTube playback.";
+      return "Loading the YouTube player.";
     case "ready":
-      return "YouTube player ready; waiting for playback. Live status is unverified.";
+      return "YouTube video is ready. Start it in the player.";
     case "playing":
-      return "YouTube video playing; live broadcast status is unverified.";
+      return "The YouTube video is playing.";
     case "paused":
-      return "YouTube video is paused; live broadcast status is unverified.";
+      return "The YouTube video is paused.";
     case "buffering":
-      return "YouTube is buffering or reconnecting; live status is unverified.";
+      return "YouTube is buffering or reconnecting.";
     case "ended":
-      return "YouTube playback ended; broadcast status is unverified.";
+      return "The YouTube broadcast ended.";
     case "unavailable":
       return "This YouTube video is private, unavailable, or does not allow embedding.";
     case "error":
-      return "YouTube playback status could not be verified. The embedded player may still be available.";
+      return "The YouTube video could not be verified. Reload the player or check the broadcast link.";
   }
 }
 
@@ -46,18 +46,20 @@ export function getYouTubePlaybackLabel(
 ): string {
   switch (status) {
     case "checking":
+      return "PLAYER LOADING";
     case "ready":
-    case "paused":
-      return "WAITING · LIVE UNVERIFIED";
+      return "READY · TAP TO PLAY";
     case "playing":
-      return "PLAYING · LIVE UNVERIFIED";
+      return "PLAYING";
+    case "paused":
+      return "PAUSED";
     case "buffering":
-      return "RECONNECTING · LIVE UNVERIFIED";
+      return "BUFFERING";
     case "ended":
-      return "ENDED · LIVE UNVERIFIED";
+      return "BROADCAST ENDED";
     case "unavailable":
       return "VIDEO UNAVAILABLE";
     case "error":
-      return "PLAYER STATUS UNAVAILABLE";
+      return "PLAYER ERROR";
   }
 }

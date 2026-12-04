@@ -10,6 +10,12 @@ const requiredTables = [
   ["business_announcements", "id,overlay_enabled,overlay_position"],
   ["business_settings", "room_key,payment_instructions"],
   ["live_session_overlays", "id"],
+  ["live_room_viewer_presence", "session_id,customer_id,client_id,first_seen_at,last_seen_at"],
+  ["business_follows", "customer_id,business_key,created_at"],
+  [
+    "live_customer_moderation",
+    "session_id,customer_id,customer_name,is_muted,is_blocked,updated_at,updated_by_role,updated_by_identity",
+  ],
   ["audit_logs", "id"],
   ["live_claim_status_history", "id"],
   ["live_data_retention_settings", "singleton"],
@@ -22,7 +28,11 @@ const requiredTables = [
 
 const requiredRpcs = [
   "set_live_room_youtube",
+  "set_live_room_youtube_verification",
+  "set_live_room_youtube_status",
+  "clear_live_room_youtube",
   "set_live_room_session",
+  "set_live_room_session_paused",
   "create_live_message",
   "create_live_reaction",
   "remove_live_message",
@@ -33,6 +43,14 @@ const requiredRpcs = [
   "save_business_settings",
   "save_business_settings_with_payment_instructions",
   "save_live_session_overlay",
+  "set_live_session_pinned_text",
+  "set_live_customer_moderation",
+  "heartbeat_live_room_viewer",
+  "leave_live_room_viewer",
+  "get_live_room_viewer_count",
+  "get_live_room_viewers",
+  "get_daavi_follow_state",
+  "set_daavi_customer_follow",
   "record_live_room_audit",
   "page_live_messages",
   "record_dashboard_auth_event",
@@ -42,6 +60,10 @@ const requiredRpcs = [
   "get_daavi_database_overview",
   "get_daavi_database_diagnostics",
   "get_push_notification_delivery_summary",
+  "enqueue_push_notification_run",
+  "claim_push_notification_deliveries",
+  "complete_push_notification_delivery",
+  "cancel_push_notification_run",
 ];
 
 const executableHealthRpcs = [
