@@ -892,27 +892,11 @@ export default function App() {
     <CustomerSessionHome
       customer={customerIdentity.details}
       isReturning={isReturningCustomer}
-      isSessionLoading={liveSession.isLoading}
       onEditName={() => setIsEditingCustomerName(true)}
       onBack={() => setIsEditingCustomerName(true)}
       onNavigate={navigate}
-      onJoinLive={() => {
-        if (activeCustomerLiveSessionId) {
-          setJoinedLiveSessionId(activeCustomerLiveSessionId);
-        }
-      }}
-      session={liveSession.session}
       sessionError={liveSession.error}
-      isYouTubeConnectionLoading={sharedYouTube.isLoading}
       youTubeConnectionError={sharedYouTube.error}
-      youtubeNotLive={sharedYouTube.connection?.status === "not_live"}
-      youtubeUpcoming={sharedYouTube.connection?.status === "upcoming"}
-      youtubeEnded={sharedYouTube.connection?.status === "ended"}
-      youtubeUnavailable={sharedYouTube.connection?.status === "unavailable"}
-      videoAvailable={
-        isVerifiedLiveConnection(sharedYouTube.connection) ||
-        activeSessionUsesConnectedVideo
-      }
       showBackButton={!pwa.isStandalone}
     />
   ) : (

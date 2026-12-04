@@ -1069,17 +1069,17 @@ button:disabled {
   z-index: 0;
   bottom: 8%;
   left: 50%;
-  width: 76%;
+  width: 84%;
   aspect-ratio: 1;
   border-radius: 50%;
   background: radial-gradient(
     circle,
-    rgb(231 84 147 / 34%) 0%,
-    rgb(184 230 92 / 18%) 42%,
+    rgb(231 84 147 / 40%) 0%,
+    rgb(184 230 92 / 22%) 42%,
     transparent 72%
   );
   filter: blur(1.25rem);
-  opacity: 0.7;
+  opacity: 0.76;
   pointer-events: none;
   content: "";
   transform: translateX(-50%);
@@ -1094,13 +1094,13 @@ button:disabled {
 @keyframes customer-offline-light-glow {
   0%,
   100% {
-    opacity: 0.45;
-    transform: translateX(-50%) scale(0.9);
+    opacity: 0.42;
+    transform: translateX(-50%) scale(0.82);
   }
 
   50% {
-    opacity: 0.9;
-    transform: translateX(-50%) scale(1.08);
+    opacity: 0.96;
+    transform: translateX(-50%) scale(1.14);
   }
 }
 
@@ -1136,13 +1136,23 @@ button:disabled {
     cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 
-.customer-offline-typewriter {
+.customer-offline-searching-label {
+  display: inline-block;
+  width: 0;
   min-height: 1.75rem;
-  margin: 1.35rem auto 0;
   overflow: hidden;
   color: #69665f;
   font-family: var(--font-heading);
+  border-right: 2px solid #9d526f;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  line-height: 1.5;
   text-align: center;
+  white-space: nowrap;
+  animation:
+    customer-offline-search-type 4s steps(21, end) infinite,
+    customer-offline-caret 750ms steps(1, end) infinite;
 }
 
 .customer-session-home .customer-session-home__access-links {
@@ -1167,22 +1177,6 @@ button:disabled {
 
 .customer-session-home .customer-session-home__access-links a:hover {
   color: #171717;
-}
-
-.customer-offline-typewriter span {
-  display: inline-block;
-  width: 28ch;
-  max-width: 100%;
-  overflow: hidden;
-  border-right: 2px solid #9d526f;
-  font-size: clamp(0.95rem, 4vw, 1.15rem);
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  line-height: 1.5;
-  white-space: nowrap;
-  animation:
-    customer-offline-type 5s steps(28, end) infinite,
-    customer-offline-caret 750ms steps(1, end) infinite;
 }
 
 .customer-offline-notification {
@@ -1219,7 +1213,7 @@ button:disabled {
   }
 }
 
-@keyframes customer-offline-type {
+@keyframes customer-offline-search-type {
   0%,
   8% {
     width: 0;
@@ -1227,7 +1221,7 @@ button:disabled {
 
   48%,
   72% {
-    width: 28ch;
+    width: 24ch;
   }
 
   100% {
@@ -1259,7 +1253,7 @@ button:disabled {
 @media (prefers-reduced-motion: reduce) {
   .customer-offline-character,
   .customer-offline-message,
-  .customer-offline-typewriter span,
+  .customer-offline-searching-label,
   .customer-offline-notification,
   .customer-offline-status-dot {
     animation: none;
@@ -1270,8 +1264,8 @@ button:disabled {
     opacity: 0.65;
   }
 
-  .customer-offline-typewriter span {
-    width: auto;
+  .customer-offline-searching-label {
+    width: max-content;
     border: 0;
   }
 }
@@ -6386,11 +6380,6 @@ button.live-room-profile__likes:disabled {
   .customer-session-home > footer {
     padding-top: 0.4rem;
     padding-bottom: 0.4rem;
-  }
-
-  .customer-session-home .customer-offline-typewriter {
-    min-height: 1.4rem;
-    margin-top: 0.65rem;
   }
 
   .customer-session-home > footer nav {
