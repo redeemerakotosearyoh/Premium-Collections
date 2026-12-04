@@ -894,9 +894,6 @@ export default function App() {
       isReturning={isReturningCustomer}
       onEditName={() => setIsEditingCustomerName(true)}
       onBack={() => setIsEditingCustomerName(true)}
-      onNavigate={navigate}
-      sessionError={liveSession.error}
-      youTubeConnectionError={sharedYouTube.error}
       showBackButton={!pwa.isStandalone}
     />
   ) : (

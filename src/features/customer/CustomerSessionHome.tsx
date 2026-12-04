@@ -10,19 +10,14 @@ import type { CustomerEntryDetails } from "./types";
 type CustomerSessionHomeProps = {
   customer: CustomerEntryDetails;
   isReturning: boolean;
-  sessionError: string | null;
-  youTubeConnectionError: string | null;
   onEditName: () => void;
   onBack: () => void;
-  onNavigate: (path: string) => void;
   showBackButton: boolean;
 };
 
 export function CustomerSessionHome({
   customer,
   isReturning,
-  sessionError,
-  youTubeConnectionError,
   onEditName,
   onBack,
   showBackButton,
@@ -34,8 +29,6 @@ export function CustomerSessionHome({
         : `@${customer.tiktokName}`,
     [customer.tiktokName],
   );
-  const statusError = sessionError || youTubeConnectionError;
-
   return (
     <div className="customer-session-home flex h-[100svh] min-h-[100svh] flex-col overflow-hidden bg-[#f7f6f3] text-primary">
       <header
@@ -55,9 +48,9 @@ export function CustomerSessionHome({
         />
       </header>
 
-      <main className="mx-auto grid min-h-0 w-full max-w-7xl flex-1 grid-cols-1 items-center gap-1 overflow-hidden px-3 pb-3 pt-1 sm:px-8 lg:grid-cols-[minmax(0,0.96fr)_minmax(0,1.04fr)] lg:gap-8 lg:py-4">
+      <main className="mx-auto grid min-h-0 w-full max-w-7xl flex-1 grid-cols-1 items-center gap-1 overflow-x-hidden overflow-y-auto px-3 pb-3 pt-1 sm:px-8 lg:grid-cols-[minmax(0,0.96fr)_minmax(0,1.04fr)] lg:gap-8 lg:py-4">
         <div className="order-1 mx-auto w-full max-w-[30rem] lg:max-w-[38rem]">
-          <figure className="customer-offline-character h-[clamp(15rem,38svh,32rem)] w-full lg:h-[min(86svh,52rem)]">
+          <figure className="customer-offline-character h-[clamp(10rem,32svh,27rem)] w-full lg:h-[min(86svh,52rem)]">
             <img
               alt="Daavi, wearing a pink top and olive skirt, presenting the live shopping experience."
               className="h-full w-full object-contain object-bottom"
@@ -83,12 +76,8 @@ export function CustomerSessionHome({
                 aria-hidden="true"
                 className="customer-offline-status-dot size-2 rounded-full bg-[#e75493]"
               />
-              <span
-                className={
-                  statusError ? undefined : "customer-offline-searching-label"
-                }
-              >
-                {statusError ? "LIVE STATUS UNAVAILABLE" : "SEARCHING FOR LIVE..."}
+              <span className="customer-offline-searching-label">
+                SEARCHING FOR LIVE...
               </span>
             </p>
             <h1
@@ -97,14 +86,6 @@ export function CustomerSessionHome({
             >
               Daavi’s live will appear here.
             </h1>
-            {statusError && (
-              <p
-                className="mx-auto mt-3 max-w-md text-sm leading-6 text-secondary"
-                role="alert"
-              >
-                Live status could not be checked. {statusError}
-              </p>
-            )}
           </div>
 
           <CustomerPushNotifications variant="landing" />
