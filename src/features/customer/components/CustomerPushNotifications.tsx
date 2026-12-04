@@ -26,6 +26,15 @@ export function CustomerPushNotifications({
   }
 
   if (variant === "landing") {
+    if (
+      push.status === "subscribed" ||
+      push.status === "checking" ||
+      push.status === "denied" ||
+      push.status === "unsupported"
+    ) {
+      return null;
+    }
+
     const canEnable =
       push.status === "prompt" ||
       push.status === "dismissed" ||
@@ -33,34 +42,6 @@ export function CustomerPushNotifications({
 
     return (
       <section aria-label="Live notifications" className="customer-offline-notification mt-7 text-center">
-        {push.status === "subscribed" && (
-          <p className="mt-1 text-sm leading-6 text-secondary" role="status">
-            <Check aria-hidden="true" className="mr-1 inline" size={15} />
-            Notifications are on for this device.
-          </p>
-        )}
-        {push.status === "denied" && (
-          <p className="mx-auto max-w-xs text-sm leading-5 text-secondary" role="status">
-            Notifications are blocked. Allow them in your browser or device settings.
-          </p>
-        )}
-        {push.status === "unsupported" && (
-          <p className="mx-auto max-w-xs text-sm leading-5 text-secondary" role="status">
-            Push is unavailable here. On iPhone or iPad, open Premium Collections
-            from the Home Screen; otherwise use a supported browser.
-          </p>
-        )}
-        {canEnable && (
-          <p className="mx-auto max-w-xs text-sm leading-5 text-secondary">
-            Choose whether to receive an alert when Premium Collections goes live.
-          </p>
-        )}
-        {push.status === "error" && (
-          <p className="mt-1 text-sm leading-5 text-error" role="alert">
-            {push.errorMessage}
-          </p>
-        )}
-
         <div className="mt-3 flex justify-center">
           {canEnable && (
             <button
@@ -73,11 +54,6 @@ export function CustomerPushNotifications({
                 ? "Try again"
                 : "Enable notifications"}
             </button>
-          )}
-          {push.status === "checking" && (
-            <span className="sr-only" role="status">
-              Checking notification support
-            </span>
           )}
           {push.status === "working" && (
             <span
@@ -93,21 +69,6 @@ export function CustomerPushNotifications({
             </span>
           )}
         </div>
-        {push.status === "subscribed" && (
-          <button
-            className="mt-2 min-h-10 rounded-full px-3 text-sm font-medium text-secondary hover:bg-soft-grey focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-charcoal/30"
-            onClick={() => void push.disable()}
-            type="button"
-          >
-            Turn off notifications
-          </button>
-        )}
-        {push.status === "working" && (
-          <span className="mt-2 inline-flex min-h-10 items-center gap-2 text-sm text-secondary" role="status">
-            <LoaderCircle aria-hidden="true" className="animate-spin" size={15} />
-            Updating notification settings
-          </span>
-        )}
       </section>
     );
   }

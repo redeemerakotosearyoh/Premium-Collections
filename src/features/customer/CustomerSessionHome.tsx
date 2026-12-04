@@ -9,18 +9,14 @@ import type { CustomerEntryDetails } from "./types";
 
 type CustomerSessionHomeProps = {
   customer: CustomerEntryDetails;
-  isReturning: boolean;
   onEditName: () => void;
   onBack: () => void;
-  showBackButton: boolean;
 };
 
 export function CustomerSessionHome({
   customer,
-  isReturning,
   onEditName,
   onBack,
-  showBackButton,
 }: CustomerSessionHomeProps) {
   const displayName = useMemo(
     () =>
@@ -29,14 +25,24 @@ export function CustomerSessionHome({
         : `@${customer.tiktokName}`,
     [customer.tiktokName],
   );
+
   return (
     <div className="customer-session-home flex h-[100svh] min-h-[100svh] flex-col overflow-hidden bg-[#f7f6f3] text-primary">
       <header
         className="relative mx-auto flex min-h-16 w-full max-w-7xl flex-none items-center justify-between gap-3 px-4 pt-3 sm:px-8"
       >
-        {showBackButton && <NavigationBackButton onBack={onBack} />}
-        <span className="absolute left-1/2 max-w-[calc(100%-10rem)] -translate-x-1/2 truncate text-center font-heading text-sm font-bold tracking-tight text-[#573b48] sm:max-w-none sm:text-base">
-          Premium Collections
+        <NavigationBackButton
+          backLabel="Back to welcome"
+          onBack={onBack}
+        />
+        <span className="customer-session-home__brand absolute left-1/2 max-w-[calc(100%-10rem)] -translate-x-1/2 text-center font-heading text-sm font-bold tracking-tight text-[#573b48] sm:max-w-none sm:text-base">
+          <span
+            aria-hidden="true"
+            className="customer-session-home__brand-glow"
+          />
+          <span className="customer-session-home__brand-text">
+            Premium Collections
+          </span>
         </span>
         <img
           alt=""
@@ -50,7 +56,7 @@ export function CustomerSessionHome({
 
       <main className="mx-auto grid min-h-0 w-full max-w-7xl flex-1 grid-cols-1 items-center gap-1 overflow-x-hidden overflow-y-auto px-3 pb-3 pt-1 sm:px-8 lg:grid-cols-[minmax(0,0.96fr)_minmax(0,1.04fr)] lg:gap-8 lg:py-4">
         <div className="order-1 mx-auto w-full max-w-[30rem] lg:max-w-[38rem]">
-          <figure className="customer-offline-character h-[clamp(10rem,32svh,27rem)] w-full lg:h-[min(86svh,52rem)]">
+          <figure className="customer-offline-character h-[clamp(11rem,36svh,29rem)] w-full lg:h-[min(86svh,52rem)]">
             <img
               alt="Daavi, wearing a pink top and olive skirt, presenting the live shopping experience."
               className="h-full w-full object-contain object-bottom"
@@ -74,15 +80,15 @@ export function CustomerSessionHome({
             >
               <span
                 aria-hidden="true"
-                className="customer-offline-status-dot size-2 rounded-full bg-[#b8738c]"
+                className="customer-offline-status-indicator"
               />
               <span className="customer-offline-searching-label">
-                <span className="customer-offline-searching-label__text">
+                <span className="customer-offline-searching-label__text customer-offline-searching-label__text--typing">
                   SEARCHING FOR LIVE
                 </span>
                 <span
                   aria-hidden="true"
-                  className="customer-offline-searching-label__cursor"
+                  className="customer-offline-searching-label__cursor customer-offline-searching-label__cursor--typing"
                 />
               </span>
             </p>
@@ -94,13 +100,12 @@ export function CustomerSessionHome({
             </h1>
           </div>
 
-          <CustomerPushNotifications variant="landing" />
-
           <CustomerIdentitySection
             displayName={displayName}
-            isReturning={isReturning}
             onEditName={onEditName}
           />
+
+          <CustomerPushNotifications variant="landing" />
         </section>
       </main>
 
@@ -113,28 +118,17 @@ export function CustomerSessionHome({
 
 function CustomerIdentitySection({
   displayName,
-  isReturning,
   onEditName,
 }: {
   displayName: string;
-  isReturning: boolean;
   onEditName: () => void;
 }) {
   return (
     <section
       aria-label="Customer identity"
-      className="mt-7 border-t border-[#e4dfdc] pt-5 text-center"
+      className="mt-5 pt-4 text-center"
     >
-      {!isReturning && (
-        <p className="mx-auto inline-flex w-fit max-w-full rounded-full border border-[#e4dfdc] bg-white px-2 py-1 text-[0.52rem] font-semibold leading-none tracking-[0.08em] text-[#69665f]">
-          YOUR TIKTOK NAME
-        </p>
-      )}
-      <div
-        className={`mx-auto ${
-          isReturning ? "mt-0" : "mt-2"
-        } flex w-full max-w-[21rem] flex-nowrap items-center justify-between gap-2 rounded-full border border-[#e1dadd] bg-white p-1 shadow-sm`}
-      >
+      <div className="mx-auto flex w-full max-w-[21rem] flex-nowrap items-center justify-between gap-2 rounded-full border border-[#e1dadd] bg-white p-1 shadow-sm">
         <div className="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-1.5">
           <img
             alt="TikTok"

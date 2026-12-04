@@ -4,6 +4,7 @@ type InputProps = InputHTMLAttributes<HTMLInputElement> & {
   error?: string;
   hint?: string;
   label: string;
+  labelClassName?: string;
 };
 
 export function Input({
@@ -14,6 +15,7 @@ export function Input({
   hint,
   id,
   label,
+  labelClassName = "",
   ...props
 }: InputProps) {
   const generatedId = useId();
@@ -28,7 +30,10 @@ export function Input({
 
   return (
     <div className="grid gap-2">
-      <label className="text-sm font-medium text-primary" htmlFor={inputId}>
+      <label
+        className={`text-sm font-medium text-primary ${labelClassName}`}
+        htmlFor={inputId}
+      >
         {label}
       </label>
       <input

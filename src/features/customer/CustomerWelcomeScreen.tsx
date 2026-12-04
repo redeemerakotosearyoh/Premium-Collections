@@ -1,9 +1,15 @@
+import { useEffect, useState } from "react";
 import { PublicAccessLinks } from "../../components/PublicAccessLinks";
-import { Card } from "../../components/ui/Card";
 import { NavigationBackButton } from "../../components/RoleAwareNavigation";
 import daavisOriginalPhoto from "../../assets/daavis-live-original-circular-photo.png";
 import { CustomerEntryForm } from "./CustomerEntryForm";
 import type { CustomerEntryDetails } from "./types";
+
+const welcomeMessages = [
+  "Welcome to Premium Collections",
+  "Discover beautiful thrift styles.",
+  "Find your next favourite look.",
+];
 
 type CustomerWelcomeScreenProps = {
   initialName?: string;
@@ -21,117 +27,83 @@ export function CustomerWelcomeScreen({
   onBack,
   showBackButton,
 }: CustomerWelcomeScreenProps) {
+  const [prefersReducedMotion] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+  );
+  const [welcomeState, setWelcomeState] = useState({
+    messageIndex: 0,
+    typedMessage: "",
+  });
+
+  useEffect(() => {
+    if (prefersReducedMotion) return;
+
+    const message = welcomeMessages[welcomeState.messageIndex];
+    let characterIndex = 0;
+    let timer: number;
+    let isActive = true;
+
+    const typeNextCharacter = () => {
+      if (!isActive) return;
+
+      characterIndex += 1;
+      setWelcomeState((currentState) => ({
+        ...currentState,
+        typedMessage: message.slice(0, characterIndex),
+      }));
+
+      if (characterIndex === message.length) {
+        timer = window.setTimeout(() => {
+          if (!isActive) return;
+          setWelcomeState((currentState) => ({
+            messageIndex:
+              (currentState.messageIndex + 1) % welcomeMessages.length,
+            typedMessage: "",
+          }));
+        }, 1_300);
+        return;
+      }
+
+      timer = window.setTimeout(typeNextCharacter, 68);
+    };
+
+    timer = window.setTimeout(typeNextCharacter, 200);
+    return () => {
+      isActive = false;
+      window.clearTimeout(timer);
+    };
+  }, [prefersReducedMotion, welcomeState.messageIndex]);
+
   return (
     <div className="customer-welcome-page min-h-[100svh] bg-canvas">
       <div className="customer-welcome-shell mx-auto flex min-h-[100svh] w-full min-w-0 max-w-7xl flex-col px-4 sm:px-8">
-        <header className="customer-welcome-header flex items-center py-5 sm:py-7">
-          {showBackButton && <NavigationBackButton onBack={onBack} />}
+        <header className="customer-welcome-header">
+          {showBackButton ? (
+            <NavigationBackButton onBack={onBack} />
+          ) : (
+            <span aria-hidden="true" className="customer-welcome-header__side" />
+          )}
+          <h1
+            aria-live="off"
+            className="customer-welcome-title__heading"
+          >
+            <span aria-hidden="true">
+              {prefersReducedMotion
+                ? welcomeMessages[0]
+                : welcomeState.typedMessage}
+              <span className="customer-welcome-title__cursor" />
+            </span>
+            <span className="sr-only">
+              {welcomeMessages[welcomeState.messageIndex]}
+            </span>
+          </h1>
+          <span aria-hidden="true" className="customer-welcome-header__side" />
         </header>
 
-        <main className="customer-welcome-layout grid w-full min-w-0 flex-1 content-center items-center gap-6 pb-8 pt-2 sm:gap-9 sm:py-8 lg:grid-cols-[minmax(0,0.96fr)_minmax(0,1.04fr)] lg:gap-14">
-          <div className="customer-welcome-title lg:col-span-2">
-            <h1 className="sr-only">Welcome to Premium Collections</h1>
-            <p className="sr-only">
-              Discover your next favorite look. Enter your exact TikTok name to
-              join. Watch Daavi showcase new styles live. Share your thoughts
-              with the community. Enjoy a front-row seat to fashion. Find a
-              look that feels like you.
-            </p>
-            <svg
-              aria-hidden="true"
-              className="customer-welcome-title__svg"
-              focusable="false"
-              viewBox="0 0 1000 100"
-            >
-              <defs>
-                <clipPath
-                  clipPathUnits="userSpaceOnUse"
-                  id="customer-welcome-title-clip"
-                >
-                  <rect
-                    className="customer-welcome-title__reveal"
-                    height="100"
-                    width="1000"
-                  />
-                </clipPath>
-              </defs>
-              <text
-                className="customer-welcome-title__text customer-welcome-title__line customer-welcome-title__line--one"
-                clipPath="url(#customer-welcome-title-clip)"
-                lengthAdjust="spacingAndGlyphs"
-                textLength="940"
-                x="30"
-                y="66"
-              >
-                Welcome to Premium Collections
-              </text>
-              <text
-                className="customer-welcome-title__text customer-welcome-title__line customer-welcome-title__line--two"
-                clipPath="url(#customer-welcome-title-clip)"
-                lengthAdjust="spacingAndGlyphs"
-                textLength="940"
-                x="30"
-                y="66"
-              >
-                Discover your next favorite look
-              </text>
-              <text
-                className="customer-welcome-title__text customer-welcome-title__line customer-welcome-title__line--three"
-                clipPath="url(#customer-welcome-title-clip)"
-                lengthAdjust="spacingAndGlyphs"
-                textLength="940"
-                x="30"
-                y="66"
-              >
-                Enter your exact TikTok name to join
-              </text>
-              <text
-                className="customer-welcome-title__text customer-welcome-title__line customer-welcome-title__line--four"
-                clipPath="url(#customer-welcome-title-clip)"
-                lengthAdjust="spacingAndGlyphs"
-                textLength="940"
-                x="30"
-                y="66"
-              >
-                Watch Daavi showcase new styles live
-              </text>
-              <text
-                className="customer-welcome-title__text customer-welcome-title__line customer-welcome-title__line--five"
-                clipPath="url(#customer-welcome-title-clip)"
-                lengthAdjust="spacingAndGlyphs"
-                textLength="940"
-                x="30"
-                y="66"
-              >
-                Share your thoughts with the community
-              </text>
-              <text
-                className="customer-welcome-title__text customer-welcome-title__line customer-welcome-title__line--six"
-                clipPath="url(#customer-welcome-title-clip)"
-                lengthAdjust="spacingAndGlyphs"
-                textLength="940"
-                x="30"
-                y="66"
-              >
-                Find a look that feels like you
-              </text>
-              <rect
-                className="customer-welcome-title__cursor"
-                height="52"
-                rx="2"
-                width="4"
-                x="30"
-                y="22"
-              />
-              <g className="customer-welcome-title__dots">
-                <circle cx="982" cy="34" r="3" />
-                <circle cx="992" cy="34" r="3" />
-                <circle cx="982" cy="45" r="3" />
-              </g>
-            </svg>
-          </div>
-
-          <figure className="customer-welcome-portrait order-1 mx-auto w-[min(52vw,16rem)] min-w-0 sm:w-[min(60vw,20rem)] lg:order-2 lg:w-full lg:max-w-[24rem]">
+        <main className="customer-welcome-layout grid w-full min-w-0 flex-1 items-center">
+          <figure className="customer-welcome-portrait mx-auto w-[min(52vw,15rem)] min-w-0 sm:w-[min(56vw,19rem)] lg:w-full">
             <div className="customer-welcome-portrait__frame">
               <svg
                 aria-hidden="true"
@@ -177,36 +149,28 @@ export function CustomerWelcomeScreen({
             </div>
           </figure>
 
-          <section className="customer-welcome-copy order-2 grid min-w-0 content-center gap-5 lg:order-1">
-            <div>
-              <p className="customer-welcome-copy__eyebrow">
-                <span aria-hidden="true" />
-                YOUR FRONT ROW TO FASHION
-              </p>
-              <h2 className="customer-welcome-copy__heading font-heading text-4xl font-semibold leading-[1.08] tracking-tight sm:text-5xl">
-                Live Shopping,
-                <br />
-                <span className="text-secondary">Made Easy.</span>
-              </h2>
-              <p className="customer-welcome-copy__intro">
-                When Daavi is live, enjoy every look and join the conversation.
-              </p>
-            </div>
+          <img
+            alt="Three coordinated thrift-fashion outfits arranged together"
+            className="customer-welcome-fashion"
+            decoding="async"
+            height={768}
+            src="/assets/premium-collections-fashion-composition.png"
+            width={768}
+          />
 
-            <Card className="customer-welcome-form-card shadow-soft" padding="comfortable">
-              {notice && (
-                <p
-                  className="mb-4 rounded-control bg-warning-surface px-3 py-2 text-xs leading-5 text-warning"
-                  role="status"
-                >
-                  {notice}
-                </p>
-              )}
-              <CustomerEntryForm
-                initialName={initialName}
-                onContinue={onContinue}
-              />
-            </Card>
+          <section className="customer-welcome-copy mx-auto grid w-full min-w-0 max-w-lg gap-4">
+            {notice && (
+              <p
+                className="rounded-control bg-warning-surface px-3 py-2 text-xs leading-5 text-warning"
+                role="status"
+              >
+                {notice}
+              </p>
+            )}
+            <CustomerEntryForm
+              initialName={initialName}
+              onContinue={onContinue}
+            />
           </section>
         </main>
 

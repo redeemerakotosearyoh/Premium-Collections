@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { ArrowRight, LoaderCircle } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { Input } from "../../components/ui/Input";
+import tiktokLogo from "../../assets/tiktok-logo.svg";
 import {
   MAX_TIKTOK_NAME_LENGTH,
   type CustomerEntryDetails,
@@ -87,32 +88,52 @@ export function CustomerEntryForm({
         </p>
       )}
 
-      <Input
-        autoCapitalize="none"
-        autoComplete="off"
-        disabled={isSaving}
-        error={tiktokNameError || undefined}
-        hint="Enter your exact TikTok display name. No TikTok login is needed."
-        id="customer-tiktok-name"
-        label="TikTok name"
-        maxLength={MAX_TIKTOK_NAME_LENGTH}
-        name="tiktokName"
-        onChange={(event) => {
-          const nextTikTokName = event.target.value;
-          setTiktokName(nextTikTokName);
-          setPwaUpdateDeferred(
-            "customer-entry-edit",
-            nextTikTokName !== initialTikTokName,
-          );
-          if (tiktokNameError) {
-            setTiktokNameError("");
-          }
-        }}
-        placeholder="Enter your TikTok name"
-        required
-        spellCheck={false}
-        value={tiktokName}
-      />
+      <p
+        className="customer-welcome-entry-form__instruction"
+        id="customer-entry-instruction"
+      >
+        Enter your exact TikTok name
+      </p>
+
+      <div className="customer-welcome-entry-form__name-field">
+        <img
+          alt=""
+          aria-hidden="true"
+          className="customer-welcome-entry-form__tiktok-logo"
+          decoding="async"
+          height={24}
+          src={tiktokLogo}
+          width={24}
+        />
+        <Input
+          aria-describedby="customer-entry-instruction"
+          autoCapitalize="none"
+          autoComplete="off"
+          className="customer-welcome-entry-form__input"
+          disabled={isSaving}
+          error={tiktokNameError || undefined}
+          id="customer-tiktok-name"
+          label="TikTok name"
+          labelClassName="sr-only"
+          maxLength={MAX_TIKTOK_NAME_LENGTH}
+          name="tiktokName"
+          onChange={(event) => {
+            const nextTikTokName = event.target.value;
+            setTiktokName(nextTikTokName);
+            setPwaUpdateDeferred(
+              "customer-entry-edit",
+              nextTikTokName !== initialTikTokName,
+            );
+            if (tiktokNameError) {
+              setTiktokNameError("");
+            }
+          }}
+          placeholder="Enter your TikTok name"
+          required
+          spellCheck={false}
+          value={tiktokName}
+        />
+      </div>
 
       {saveError && (
         <p

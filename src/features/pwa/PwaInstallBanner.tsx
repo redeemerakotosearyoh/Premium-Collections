@@ -170,10 +170,7 @@ export function PwaInstallBanner({ pwa }: PwaInstallBannerProps) {
                 size={16}
               />
             )}
-            <span className="pwa-install-banner__label-short">Install</span>
-            <span className="pwa-install-banner__label-full">
-              Install Premium Collections
-            </span>
+            Install
           </button>
           <button
             aria-label="Dismiss install banner"

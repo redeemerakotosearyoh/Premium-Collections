@@ -39,6 +39,7 @@ import { PwaInstallBanner } from "./features/pwa/PwaInstallBanner";
 import {
   hasContinuedFromInstallLanding as readInstallLandingPreference,
   rememberInstallLandingContinuation,
+  resetInstallLandingContinuation,
 } from "./features/pwa/installLandingStorage";
 import { usePwaInstall } from "./features/pwa/usePwaInstall";
 import { useSharedYouTubeConnection } from "./features/live/useSharedYouTubeConnection";
@@ -71,7 +72,6 @@ export default function App() {
     useState(true);
   const [customerIdentityNotice, setCustomerIdentityNotice] =
     useState<string | null>(null);
-  const [isReturningCustomer, setIsReturningCustomer] = useState(false);
   const [isEditingCustomerName, setIsEditingCustomerName] = useState(false);
   const [isSearchingForLive, setIsSearchingForLive] = useState(false);
   const [joinedLiveSessionId, setJoinedLiveSessionId] = useState<string | null>(
@@ -416,7 +416,6 @@ export default function App() {
       const localEntry = readCustomerEntry();
       let nextIdentity: CustomerIdentityState | null = null;
       let nextNotice = localEntry.ok ? null : localEntry.message;
-      let returning = false;
 
       try {
         const recognized = await fetchRecognizedCustomer();
@@ -427,7 +426,6 @@ export default function App() {
             details,
             customerId: recognized.id,
           };
-          returning = true;
           const cacheResult = saveCustomerEntry(details);
           nextNotice = cacheResult.ok
             ? null
@@ -444,7 +442,6 @@ export default function App() {
       }
       setCustomerIdentity(nextIdentity);
       setCustomerIdentityNotice(nextNotice);
-      setIsReturningCustomer(returning);
       setIsCustomerBootstrapLoading(false);
     };
 
@@ -681,9 +678,6 @@ export default function App() {
         lastAutoJoinedLiveSessionId.current = null;
         setCustomerIdentity(nextIdentity);
         setCustomerIdentityNotice(nextNotice);
-        setIsReturningCustomer(
-          Boolean(customerIdentity || isEditingCustomerName),
-        );
         setIsEditingCustomerName(false);
         setJoinedLiveSessionId(null);
       } finally {
@@ -698,8 +692,6 @@ export default function App() {
       }
     },
     [
-      customerIdentity,
-      isEditingCustomerName,
       refreshLiveSession,
       refreshSharedYouTube,
     ],
@@ -891,19 +883,20 @@ export default function App() {
   ) : customerIdentity?.customerId && !isEditingCustomerName ? (
     <CustomerSessionHome
       customer={customerIdentity.details}
-      isReturning={isReturningCustomer}
       onEditName={() => setIsEditingCustomerName(true)}
       onBack={() => setIsEditingCustomerName(true)}
-      showBackButton={!pwa.isStandalone}
     />
   ) : (
     <CustomerWelcomeScreen
       initialName={customerIdentity?.details.tiktokName}
       notice={customerIdentityNotice}
       onContinue={handleCustomerContinue}
-      onBack={() => handleBack("/")}
+      onBack={() => {
+        resetInstallLandingContinuation();
+        setHasContinuedFromInstallLanding(false);
+      }}
       onNavigate={navigate}
-      showBackButton={!pwa.isStandalone}
+      showBackButton={!pwa.isStandalone && !pwa.isInstalled}
     />
   );
 

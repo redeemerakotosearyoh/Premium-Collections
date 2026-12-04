@@ -28,3 +28,16 @@ export function rememberInstallLandingContinuation() {
     throw error;
   }
 }
+
+export function resetInstallLandingContinuation() {
+  try {
+    window.localStorage.removeItem(installLandingPreferenceKey);
+  } catch (error) {
+    if (error instanceof DOMException) {
+      console.warn("Could not reset the install-page preference.", error);
+      return;
+    }
+
+    throw error;
+  }
+}
