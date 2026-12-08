@@ -8,15 +8,36 @@ const source = await readFile(
   new URL("../../src/features/live/youtubeLiveUrl.ts", import.meta.url),
   "utf8",
 );
-const compiled = ts.transpileModule(source, {
-  compilerOptions: {
-    module: ts.ModuleKind.ESNext,
-    target: ts.ScriptTarget.ES2022,
+const policySource = await readFile(
+  new URL(
+    "../../src/features/live/youtubeLivePlaybackPolicy.js",
+    import.meta.url,
+  ),
+  "utf8",
+);
+const policyModuleUrl = `data:text/javascript;base64,${Buffer.from(
+  policySource,
+).toString("base64")}`;
+const compiled = ts.transpileModule(
+  source.replace(
+    '"./youtubeLivePlaybackPolicy.js"',
+    `"${policyModuleUrl}"`,
+  ),
+  {
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+    },
   },
-}).outputText;
-const { buildYouTubeEmbedUrl, parseYouTubeLiveUrl } = await import(
+).outputText;
+const {
+  buildYouTubeEmbedUrl,
+  getYouTubeVideoIdFromPlayerUrl,
+  parseYouTubeLiveUrl,
+} = await import(
   `data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`
 );
+const { getLiveEdgeEstimate } = await import(policyModuleUrl);
 
 test("backend URL validation extracts supported YouTube video identifiers", () => {
   const videoId = "dQw4w9WgXcQ";
@@ -92,9 +113,58 @@ test("YouTube embed URL uses the privacy-enhanced player and app origin", () => 
   assert.equal(embedUrl.searchParams.get("enablejsapi"), "1");
   assert.equal(embedUrl.searchParams.get("origin"), "https://shop.example");
   assert.equal(embedUrl.searchParams.get("playsinline"), "1");
-  assert.equal(embedUrl.searchParams.get("controls"), "1");
+  assert.equal(embedUrl.searchParams.get("controls"), "0");
+  assert.equal(embedUrl.searchParams.get("disablekb"), "1");
+  assert.equal(embedUrl.searchParams.get("fs"), "0");
+  assert.equal(embedUrl.searchParams.get("autoplay"), "1");
+  assert.equal(embedUrl.searchParams.get("mute"), "1");
   assert.equal(embedUrl.searchParams.get("rel"), "0");
   assert.throws(() => buildYouTubeEmbedUrl("invalid", "https://shop.example"), {
     name: "TypeError",
+  });
+});
+
+test("YouTube player URL validation only accepts supported video URL forms", () => {
+  const videoId = "dQw4w9WgXcQ";
+  assert.equal(
+    getYouTubeVideoIdFromPlayerUrl(
+      `https://www.youtube.com/watch?v=${videoId}`,
+    ),
+    videoId,
+  );
+  assert.equal(
+    getYouTubeVideoIdFromPlayerUrl(
+      `https://www.youtube-nocookie.com/embed/${videoId}`,
+    ),
+    null,
+  );
+  assert.equal(
+    getYouTubeVideoIdFromPlayerUrl(
+      `https://www.youtube.com/shorts/${videoId}`,
+    ),
+    null,
+  );
+  assert.equal(
+    getYouTubeVideoIdFromPlayerUrl(
+      `https://youtube.com.evil/watch?v=${videoId}`,
+    ),
+    null,
+  );
+  assert.equal(
+    getYouTubeVideoIdFromPlayerUrl(
+      `https://www.youtube.com:4443/watch?v=${videoId}`,
+    ),
+    null,
+  );
+});
+
+test("live-edge estimate only recommends bounded recovery when materially behind", () => {
+  assert.equal(getLiveEdgeEstimate(Number.NaN, 120), null);
+  assert.equal(getLiveEdgeEstimate(120, 0), null);
+  assert.equal(getLiveEdgeEstimate(100, 120)?.isBehind, false);
+  assert.deepEqual(getLiveEdgeEstimate(50, 100), {
+    driftSeconds: 50,
+    isBehind: true,
+    targetSeconds: 88,
   });
 });

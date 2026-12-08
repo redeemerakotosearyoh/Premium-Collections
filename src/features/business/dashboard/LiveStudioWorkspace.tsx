@@ -22,7 +22,6 @@ import { getDemoSessionToken } from "../devAuth";
 import { useSharedYouTubeConnection } from "../../live/useSharedYouTubeConnection";
 import { useSharedLiveSession } from "../../live/useSharedLiveSession";
 import {
-  canConfirmLiveStartFromPreview,
   getSessionStartBlockedReason,
   isVerifiedLiveConnection,
 } from "../../live/sharedYouTubeConnectionContext";
@@ -44,7 +43,9 @@ import {
   LivePowerControl,
   LiveYouTubeConnectControl,
 } from "../../live/LiveRoomToolbarActions";
+import { reportYouTubePlayerReadiness } from "../../live/youtubePlayerReadiness";
 import { LiveViewerModerationWorkspace } from "../../live/LiveViewerModerationWorkspace";
+import { useDashboardLivePresence } from "../../live/useDashboardLivePresence";
 import { OwnerBusinessContentPanel } from "./OwnerBusinessContentPanel";
 import type { YouTubePlayer } from "../../live/youtubeIframeApi";
 import { LiveControlDrawer } from "../../live/LiveControlDrawer";
@@ -52,6 +53,7 @@ import {
   announceLiveControlPanel,
   useCloseWhenAnotherLiveControlPanelOpens,
 } from "../../live/LiveControlPanelCoordination";
+import { normalizeUserFacingError } from "../../../shared/userFacingError.js";
 
 type LiveStudioWorkspaceProps = {
   onLogout: () => void;
@@ -86,12 +88,7 @@ export function LiveStudioWorkspace({
   }, [videoId]);
 
   const handleSessionAction = async (
-    action: "start" | "pause" | "resume" | "end",
-    confirmation?: {
-      operatorConfirmed: true;
-      playerReady: true;
-      playerStatus: "playing";
-    },
+    action: "start" | "end",
   ) => {
     setSessionActionError(null);
     if (
@@ -104,26 +101,23 @@ export function LiveStudioWorkspace({
       );
       return;
     }
-    if (action === "start" && sessionStartBlockedReason && !confirmation) {
+    if (action === "start" && sessionStartBlockedReason) {
       setSessionActionError(sessionStartBlockedReason);
       return;
     }
     setIsUpdatingSession(true);
     try {
       if (action === "start") {
-        await liveSession.startSession(getDemoSessionToken(), confirmation);
-      } else if (action === "pause") {
-        await liveSession.pauseSession(getDemoSessionToken());
-      } else if (action === "resume") {
-        await liveSession.resumeSession(getDemoSessionToken());
+        await liveSession.startSession(getDemoSessionToken());
       } else {
         await liveSession.endSession(getDemoSessionToken());
       }
     } catch (error) {
       setSessionActionError(
-        error instanceof Error
-          ? error.message
-          : "The Premium Collections session could not be updated.",
+        normalizeUserFacingError(
+          error,
+          "The Premium Collections session could not be updated.",
+        ),
       );
     } finally {
       setIsUpdatingSession(false);
@@ -158,19 +152,47 @@ export function LiveStudioWorkspace({
         error instanceof Error
           ? error
           : new Error("The shared YouTube connection could not be disconnected.");
-      setConnectionActionError(disconnectError.message);
+      setConnectionActionError(
+        normalizeUserFacingError(
+          disconnectError,
+          "The shared YouTube connection could not be disconnected.",
+        ),
+      );
       throw disconnectError;
     }
   };
 
-  const handlePlaybackStatusChange = (state: YouTubePlaybackState) => {
+  const handlePlaybackStatusChange = (
+    state: YouTubePlaybackState,
+    playerInstanceId: string,
+    sequence: number,
+    connectionGeneration?: number,
+    readinessEpoch?: number,
+  ) => {
+    void reportYouTubePlayerReadiness(
+      getDemoSessionToken(),
+      videoId,
+      connectionGeneration ?? 1,
+      readinessEpoch ?? 1,
+      state,
+      playerInstanceId,
+      sequence,
+    ).catch((error: unknown) =>
+      setConnectionActionError(
+        normalizeUserFacingError(
+          error,
+          "The YouTube playback status could not be shared.",
+        ),
+      ),
+    );
     if (state.status === "ended" && videoId && endedVideoId.current !== videoId) {
       endedVideoId.current = videoId;
       void markEnded(getDemoSessionToken()).catch((error: unknown) => {
         setConnectionActionError(
-          error instanceof Error
-            ? error.message
-            : "The ended broadcast status could not be shared.",
+          normalizeUserFacingError(
+            error,
+            "The ended broadcast status could not be shared.",
+          ),
         );
       });
     }
@@ -181,7 +203,6 @@ export function LiveStudioWorkspace({
       key={videoId}
       isUpdatingSession={isUpdatingSession}
       canStartSession={isVerifiedLiveConnection(connection)}
-      canOperatorConfirmStart={canConfirmLiveStartFromPreview(connection)}
       canDisconnectStream={Boolean(
         videoId &&
           liveSession.session &&
@@ -194,6 +215,8 @@ export function LiveStudioWorkspace({
       onDisconnectStream={() => handleDisconnect()}
       connectionActionError={connectionActionError ?? backendError}
       onPlaybackStatusChange={handlePlaybackStatusChange}
+      connectionGeneration={connection?.connectionGeneration ?? 1}
+      isLiveBroadcast={isVerifiedLiveConnection(connection)}
       session={liveSession.session}
       sessionActionError={sessionActionError}
       sessionError={liveSession.error}
@@ -207,13 +230,14 @@ export function LiveStudioWorkspace({
 function ConnectedLiveStudio({
   isUpdatingSession,
   canStartSession,
-  canOperatorConfirmStart,
   canDisconnectStream,
   onSessionAction,
   onDisconnectStream,
   onNavigate,
   connectionActionError,
   onPlaybackStatusChange,
+  connectionGeneration,
+  isLiveBroadcast,
   session,
   sessionActionError,
   sessionError,
@@ -222,20 +246,20 @@ function ConnectedLiveStudio({
 }: {
   isUpdatingSession: boolean;
   canStartSession: boolean;
-  canOperatorConfirmStart: boolean;
   canDisconnectStream: boolean;
-  onSessionAction: (
-    action: "start" | "pause" | "resume" | "end",
-    confirmation?: {
-      operatorConfirmed: true;
-      playerReady: true;
-      playerStatus: "playing";
-    },
-  ) => void;
+  onSessionAction: (action: "start" | "end") => void;
   onDisconnectStream: () => Promise<void>;
   onNavigate: (path: string) => void;
   connectionActionError: string | null;
-  onPlaybackStatusChange: (state: YouTubePlaybackState) => void;
+  onPlaybackStatusChange: (
+    state: YouTubePlaybackState,
+    playerInstanceId: string,
+    sequence: number,
+    connectionGeneration?: number,
+    readinessEpoch?: number,
+  ) => void;
+  connectionGeneration: number;
+  isLiveBroadcast: boolean;
   session: ReturnType<typeof useSharedLiveSession>["session"];
   sessionActionError: string | null;
   sessionError: string | null;
@@ -243,6 +267,11 @@ function ConnectedLiveStudio({
   videoId: string | null;
 }) {
   useVisualViewport();
+  const dashboardPresenceError = useDashboardLivePresence({
+    sessionId: session?.sessionId ?? null,
+    token: getDemoSessionToken(),
+    enabled: session?.status === "live",
+  });
 
   const [playback, setPlayback] = useState(INITIAL_YOUTUBE_PLAYBACK);
   const [tapLikeError, setTapLikeError] = useState<string | null>(null);
@@ -312,9 +341,9 @@ function ConnectedLiveStudio({
           }))
       : [];
   const engagementStatusMessage = sessionLoading
-    ? "Checking the shared Premium Collections app session. Customer comments are paused."
+    ? "Checking the shared Premium Collections app session."
     : sessionError || !session
-      ? "The shared Premium Collections app-session status is unavailable. Customer comments are paused."
+      ? "The shared Premium Collections app-session status is unavailable."
       : session.status !== "live"
         ? "Comments will open when the live room starts."
         : `The Premium Collections live room is active. ${playback.message}`;
@@ -352,7 +381,7 @@ function ConnectedLiveStudio({
       await operations.sendLike();
     } catch (error) {
       setTapLikeError(
-        error instanceof Error ? error.message : "Your like could not be sent.",
+        normalizeUserFacingError(error, "Your like could not be sent."),
       );
     }
   };
@@ -410,11 +439,21 @@ function ConnectedLiveStudio({
       </header>
 
       {(connectionActionError || sessionActionError) && (
-        <p
-          className="absolute inset-x-3 top-16 z-30 mx-auto max-w-xl rounded-control bg-red-950/90 px-3 py-2 text-center text-xs text-red-100"
+        <div
+          className="absolute inset-x-3 top-16 z-30 mx-auto flex max-w-md items-start gap-2 rounded-control border border-red-200/15 bg-red-950/75 px-3 py-2 text-xs leading-4 text-red-50 shadow-soft backdrop-blur-md"
           role="alert"
         >
-          {connectionActionError ?? sessionActionError}
+          <p className="min-w-0 flex-1">
+            {connectionActionError ?? sessionActionError}
+          </p>
+        </div>
+      )}
+      {dashboardPresenceError && (
+        <p
+          className="absolute inset-x-3 top-28 z-30 mx-auto max-w-xl rounded-control bg-amber-950/90 px-3 py-2 text-center text-xs text-amber-100"
+          role="alert"
+        >
+          {dashboardPresenceError}
         </p>
       )}
 
@@ -450,15 +489,28 @@ function ConnectedLiveStudio({
         >
           <LiveBroadcastFrame
             className="studio-video-frame"
-            remotePauseState={
-              session?.status === "live" ? session.isPaused : undefined
-            }
+            connectionGeneration={connectionGeneration}
+            isLiveBroadcast={isLiveBroadcast}
+            maintainReadinessLease
             onPlayerReady={handlePlayerReady}
-            onPlaybackStatusChange={(state) => {
+            onPlaybackStatusChange={(
+              state,
+              playerInstanceId,
+              sequence,
+              reportedConnectionGeneration,
+              readinessEpoch,
+            ) => {
               setPlayback(state);
-              onPlaybackStatusChange(state);
+              onPlaybackStatusChange(
+                state,
+                playerInstanceId,
+                sequence,
+                reportedConnectionGeneration,
+                readinessEpoch,
+              );
             }}
             placeholderMessage="Connect a YouTube Live stream to bring your broadcast into this room."
+            readinessEpoch={session?.readinessEpoch ?? 1}
             title="YouTube Live video preview"
             videoId={videoId}
           />
@@ -483,11 +535,7 @@ function ConnectedLiveStudio({
             viewerCount={operations.snapshot?.viewerCount ?? null}
             viewers={operations.snapshot?.viewers ?? []}
             activitySnapshot={operations.snapshot}
-            statusMessage={
-              session?.status === "live" && session.isPaused
-                ? "Live is paused."
-                : null
-            }
+            statusMessage={null}
             roseCount={operations.snapshot?.roseCount ?? null}
             overlays={[
               ...pinnedOverlays,
@@ -600,7 +648,6 @@ function ConnectedLiveStudio({
               )}
           </button>
           <LivePowerControl
-            canOperatorConfirmStart={canOperatorConfirmStart}
             canStartSession={canStartSession}
             isBusy={isUpdatingSession}
             onTogglePlayerMute={handleTogglePlayerMute}
@@ -608,10 +655,11 @@ function ConnectedLiveStudio({
             previewPlaying={playback.status === "playing"}
             playerMuted={playerMuted}
             playerReady={playerReady}
+            sessionPlaybackReady={session?.playbackReady === true}
+            sessionPlaybackStatus={session?.playbackStatus ?? "unknown"}
             sessionError={sessionError}
             sessionLoading={sessionLoading}
             sessionStatus={session?.status ?? null}
-            sessionPaused={session?.isPaused ?? false}
           />
         </nav>
       </main>
@@ -750,11 +798,7 @@ function OwnerClaimsPanel({
         return next;
       });
     } catch (requestError) {
-      setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "The claim could not be saved.",
-      );
+      setError(normalizeUserFacingError(requestError, "The claim could not be saved."));
     } finally {
       setSavingClaimId(null);
     }

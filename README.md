@@ -46,6 +46,8 @@ npm run dev
 
 `npm run backend` loads `backend/.env`; if Supabase URL and service-role credentials are configured, it uses that remote project. Review the target before starting it. `npm run dev:all` starts both processes together and has the same backend-target warning.
 
+For an explicitly approved staging target, copy the staging values into `backend/.env.staging` and start the backend with `npm run backend:staging`. The staging file must set `NODE_ENV=staging` and the matching `SUPABASE_EXPECTED_PROJECT_REF`. This command will not start if the staging file is missing.
+
 Available validation scripts:
 
 | Command | Purpose |

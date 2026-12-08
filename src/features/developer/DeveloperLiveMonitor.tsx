@@ -38,11 +38,12 @@ import {
 } from "../live/useSharedLiveOperations";
 import { SessionOverlaysWorkspace } from "../live/SessionOverlaysWorkspace";
 import { LiveViewerModerationWorkspace } from "../live/LiveViewerModerationWorkspace";
+import { useDashboardLivePresence } from "../live/useDashboardLivePresence";
 import { LiveRoomInfoPanel } from "../live/LiveRoomInfoPanel";
 import { useSharedLiveSession } from "../live/useSharedLiveSession";
 import { useSharedYouTubeConnection } from "../live/useSharedYouTubeConnection";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
 import {
-  canConfirmLiveStartFromPreview,
   getSessionStartBlockedReason,
   isVerifiedLiveConnection,
   type LiveRoomConnection,
@@ -60,6 +61,7 @@ import {
   LiveYouTubeConnectControl,
   type LiveSessionAction,
 } from "../live/LiveRoomToolbarActions";
+import { reportYouTubePlayerReadiness } from "../live/youtubePlayerReadiness";
 import { LiveControlDrawer } from "../live/LiveControlDrawer";
 import {
   announceLiveControlPanel,
@@ -157,6 +159,11 @@ export function DeveloperLiveMonitor({
   const token = getDeveloperSessionToken();
   const operations = useSharedLiveOperations({ token });
   const session = useSharedLiveSession();
+  const dashboardPresenceError = useDashboardLivePresence({
+    sessionId: session.session?.sessionId ?? null,
+    token,
+    enabled: session.session?.status === "live",
+  });
   const connection = useSharedYouTubeConnection();
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
@@ -203,7 +210,7 @@ export function DeveloperLiveMonitor({
       setActionMessage("The shared live-room data has been updated.");
     } catch (error) {
       setActionError(
-        error instanceof Error ? error.message : "The action could not be completed.",
+        normalizeUserFacingError(error, "The action could not be completed."),
       );
       throw error;
     } finally {
@@ -229,35 +236,47 @@ export function DeveloperLiveMonitor({
     });
   }
 
-  function handlePlaybackStatusChange(state: YouTubePlaybackState) {
+  function handlePlaybackStatusChange(
+    state: YouTubePlaybackState,
+    playerInstanceId: string,
+    sequence: number,
+    connectionGeneration?: number,
+    readinessEpoch?: number,
+  ) {
     setPlaybackEntry({ videoId, state });
+    void reportYouTubePlayerReadiness(
+      token,
+      videoId,
+      connectionGeneration ?? 1,
+      readinessEpoch ?? 1,
+      state,
+      playerInstanceId,
+      sequence,
+    ).catch((error: unknown) =>
+      setActionError(
+        normalizeUserFacingError(
+          error,
+          "The YouTube playback status could not be shared.",
+        ),
+      ),
+    );
     if (state.status === "ended" && videoId && endedVideoId.current !== videoId) {
       endedVideoId.current = videoId;
       void connection.markEnded(token).catch((error: unknown) =>
         setActionError(
-          error instanceof Error
-            ? error.message
-            : "The ended broadcast status could not be shared.",
+          normalizeUserFacingError(
+            error,
+            "The ended broadcast status could not be shared.",
+          ),
         ),
       );
     }
   }
 
-  function handleSessionAction(
-    action: LiveSessionAction,
-    confirmation?: {
-      operatorConfirmed: true;
-      playerReady: true;
-      playerStatus: "playing";
-    },
-  ) {
+  function handleSessionAction(action: LiveSessionAction) {
     return runAction("session", async () => {
       if (action === "start") {
-        await session.startSession(token, confirmation);
-      } else if (action === "pause") {
-        await session.pauseSession(token);
-      } else if (action === "resume") {
-        await session.resumeSession(token);
+        await session.startSession(token);
       } else {
         await session.endSession(token);
       }
@@ -278,6 +297,14 @@ export function DeveloperLiveMonitor({
         {actionError && (
           <p className="rounded-control bg-error-surface px-3 py-2 text-sm text-error" role="alert">
             {actionError}
+          </p>
+        )}
+        {dashboardPresenceError && (
+          <p
+            className="rounded-control bg-amber-950/90 px-3 py-2 text-sm text-amber-100"
+            role="alert"
+          >
+            {dashboardPresenceError}
           </p>
         )}
         {actionMessage && (
@@ -318,8 +345,8 @@ export function DeveloperLiveMonitor({
             session={session.session}
             sessionError={session.error}
             sessionLoading={session.isLoading}
-            onSessionAction={(action, confirmation) =>
-              handleSessionAction(action, confirmation).catch(() => undefined)
+            onSessionAction={(action) =>
+              handleSessionAction(action).catch(() => undefined)
             }
             onPlaybackStatusChange={handlePlaybackStatusChange}
             activeToolPanel={activeToolPanel}
@@ -351,9 +378,10 @@ export function DeveloperLiveMonitor({
             isConnectionLoading={connection.isLoading}
             onDisconnect={disconnectSharedStream}
             onNavigate={onNavigate}
-            onSessionAction={(action, confirmation) =>
-              handleSessionAction(action, confirmation).catch(() => undefined)
+            onSessionAction={(action) =>
+              handleSessionAction(action).catch(() => undefined)
             }
+            onPlaybackStatusChange={handlePlaybackStatusChange}
             isBusy={busyAction !== null}
             session={session.session}
             sessionError={session.error}
@@ -601,20 +629,19 @@ function DeveloperLiveStudioWorkspace({
   ) => Promise<void>;
   onSendComment: (message: string) => Promise<void>;
   onSendLike: () => Promise<void>;
-  onSessionAction: (
-    action: LiveSessionAction,
-    confirmation?: {
-      operatorConfirmed: true;
-      playerReady: true;
-      playerStatus: "playing";
-    },
-  ) => Promise<void>;
+  onSessionAction: (action: LiveSessionAction) => Promise<void>;
   operations: ReturnType<typeof useSharedLiveOperations>;
   playback: YouTubePlaybackState;
   session: ReturnType<typeof useSharedLiveSession>["session"];
   sessionError: string | null;
   sessionLoading: boolean;
-  onPlaybackStatusChange: (state: YouTubePlaybackState) => void;
+  onPlaybackStatusChange: (
+    state: YouTubePlaybackState,
+    playerInstanceId: string,
+    sequence: number,
+    connectionGeneration?: number,
+    readinessEpoch?: number,
+  ) => void;
 }) {
   const toolsPanelId = useId();
   const [tapLikeError, setTapLikeError] = useState<string | null>(null);
@@ -664,15 +691,13 @@ function DeveloperLiveStudioWorkspace({
       ? "The shared Premium Collections app-session status is unavailable."
       : session.status !== "live"
         ? "Comments will open when the live room starts."
-        : `${playback.message} Customer comments are paused until the video is available.`;
+          : `${playback.message} Customer comments remain available while the live room is active.`;
   const studioStatusMessage = isConnectionLoading
     ? "Checking the shared YouTube connection."
     : connectionError
       ? "The shared YouTube status could not be verified."
       : videoId
-        ? session?.status === "live" && session.isPaused
-          ? "Premium Collections session is paused. The YouTube broadcast continues."
-          : `${getConnectionStatusMessage(connection?.status)} ${getYouTubePlaybackLabel(playback.status)} · ${playback.message}`
+        ? `${getConnectionStatusMessage(connection?.status)} ${getYouTubePlaybackLabel(playback.status)} · ${playback.message}`
       : "Use the YouTube button on the live toolbar to connect a video.";
   const pinnedOverlays = [
     ...(isSessionLive
@@ -719,7 +744,7 @@ function DeveloperLiveStudioWorkspace({
       await onSendLike();
     } catch (error) {
       setTapLikeError(
-        error instanceof Error ? error.message : "Your like could not be sent.",
+        normalizeUserFacingError(error, "Your like could not be sent."),
       );
     }
   };
@@ -838,7 +863,6 @@ function DeveloperLiveStudioWorkspace({
           )}
         </Button>
         <LivePowerControl
-          canOperatorConfirmStart={canConfirmLiveStartFromPreview(connection)}
           canStartSession={isVerifiedLiveConnection(connection)}
           isBusy={isBusy}
           onSessionAction={onSessionAction}
@@ -846,17 +870,18 @@ function DeveloperLiveStudioWorkspace({
           previewPlaying={playback.status === "playing"}
           playerMuted={playerMuted}
           playerReady={playerReady}
+          sessionPlaybackReady={session?.playbackReady === true}
+          sessionPlaybackStatus={session?.playbackStatus ?? "unknown"}
           sessionError={sessionError}
           sessionLoading={sessionLoading}
           sessionStatus={session?.status ?? null}
-          sessionPaused={session?.isPaused ?? false}
         />
       </header>
       <LiveBroadcastFrame
         className="developer-live-studio__video"
-        remotePauseState={
-          session?.status === "live" ? session.isPaused : undefined
-        }
+        connectionGeneration={connection?.connectionGeneration ?? 1}
+        isLiveBroadcast={isVerifiedLiveConnection(connection)}
+        maintainReadinessLease
         onPlayerReady={handlePlayerReady}
         onPlaybackStatusChange={onPlaybackStatusChange}
         placeholderMessage={
@@ -868,6 +893,7 @@ function DeveloperLiveStudioWorkspace({
         }
         title="Developer YouTube Live preview"
         videoId={!isConnectionLoading && !connectionError ? videoId : null}
+        readinessEpoch={session?.readinessEpoch ?? 1}
       />
       <LiveRoomInfoPanel
         announcements={operations.snapshot?.announcements ?? null}
@@ -987,6 +1013,7 @@ function LiveControlsWorkspace({
   onDisconnect,
   onNavigate,
   onSessionAction,
+  onPlaybackStatusChange,
   isBusy,
   session,
   sessionError,
@@ -997,14 +1024,14 @@ function LiveControlsWorkspace({
   isConnectionLoading: boolean;
   onDisconnect: () => Promise<void>;
   onNavigate: (path: string) => void;
-  onSessionAction: (
-    action: LiveSessionAction,
-    confirmation?: {
-      operatorConfirmed: true;
-      playerReady: true;
-      playerStatus: "playing";
-    },
-  ) => Promise<void>;
+  onSessionAction: (action: LiveSessionAction) => Promise<void>;
+  onPlaybackStatusChange: (
+    state: YouTubePlaybackState,
+    playerInstanceId: string,
+    sequence: number,
+    connectionGeneration?: number,
+    readinessEpoch?: number,
+  ) => void;
   isBusy: boolean;
   session: ReturnType<typeof useSharedLiveSession>["session"];
   sessionError: string | null;
@@ -1114,16 +1141,30 @@ function LiveControlsWorkspace({
             {hasSavedConnection && connection ? (
               <YouTubeLivePlayer
                 className="absolute inset-0 size-full"
-                remotePauseState={
-                  session?.status === "live" ? session.isPaused : undefined
-                }
+                connectionGeneration={connection.connectionGeneration ?? 1}
+                isLiveBroadcast={isVerifiedLiveConnection(connection)}
+                maintainReadinessLease
                 onPlayerReady={handlePlayerReady}
-                onStatusChange={(state) =>
+                onStatusChange={(
+                  state,
+                  playerInstanceId,
+                  sequence,
+                  reportedConnectionGeneration,
+                  readinessEpoch,
+                ) => {
                   setPlaybackEntry({
                     videoId: connection?.videoId ?? null,
                     state,
-                  })
-                }
+                  });
+                  onPlaybackStatusChange(
+                    state,
+                    playerInstanceId,
+                    sequence,
+                    reportedConnectionGeneration,
+                    readinessEpoch,
+                  );
+                }}
+                readinessEpoch={session?.readinessEpoch ?? 1}
                 title="Shared YouTube Live preview"
                 videoId={connection.videoId}
               />
@@ -1143,9 +1184,7 @@ function LiveControlsWorkspace({
               : connectionError
                 ? `Connection status unavailable: ${connectionError}`
                 : connection
-                  ? session?.status === "live" && session.isPaused
-                    ? "Premium Collections session is paused. The YouTube broadcast continues."
-                    : `${getYouTubePlaybackLabel(playback.status)} · ${playback.message}`
+                  ? `${getYouTubePlaybackLabel(playback.status)} · ${playback.message}`
                   : "No shared YouTube video is connected. Broadcast status is unverified."}
           </p>
         </Card>
@@ -1170,7 +1209,6 @@ function LiveControlsWorkspace({
           )}
           <div className="mt-4">
             <LivePowerControl
-              canOperatorConfirmStart={canConfirmLiveStartFromPreview(connection)}
               canStartSession={canStartSession}
               isBusy={isBusy}
               onSessionAction={onSessionAction}
@@ -1178,7 +1216,8 @@ function LiveControlsWorkspace({
               previewPlaying={playback.status === "playing"}
               playerMuted={playerMuted}
               playerReady={playerReady}
-              sessionPaused={session?.isPaused ?? false}
+              sessionPlaybackReady={session?.playbackReady === true}
+              sessionPlaybackStatus={session?.playbackStatus ?? "unknown"}
               sessionError={sessionError}
               sessionLoading={sessionLoading}
               sessionStatus={session?.status ?? null}
@@ -1193,7 +1232,7 @@ function LiveControlsWorkspace({
       <Card>
         <h2 className="font-heading text-sm font-semibold">Shared live-room controls</h2>
         <p className="mt-2 text-sm leading-6 text-secondary">
-          Pausing or resuming the Premium Collections session is synchronized
+          Starting or ending the Premium Collections session is synchronized
           across the live room. Audio mute remains under each viewer&apos;s YouTube
           controls.
         </p>
@@ -1279,7 +1318,7 @@ function CommentsWorkspace({
       setMessage("");
     } catch (requestError) {
       setFormError(
-        requestError instanceof Error ? requestError.message : "The comment could not be sent.",
+        normalizeUserFacingError(requestError, "The comment could not be sent."),
       );
     } finally {
       setIsSubmitting(false);
@@ -1436,7 +1475,7 @@ function ClaimsWorkspace({
       });
     } catch (requestError) {
       setActionError(
-        requestError instanceof Error ? requestError.message : "The claim could not be saved.",
+        normalizeUserFacingError(requestError, "The claim could not be saved."),
       );
     }
   }
@@ -1643,7 +1682,7 @@ function AnnouncementsWorkspace({
       setSavedNotice("Announcement saved.");
     } catch (requestError) {
       setFormError(
-        requestError instanceof Error ? requestError.message : "The announcement could not be saved.",
+        normalizeUserFacingError(requestError, "The announcement could not be saved."),
       );
     }
   }
@@ -1657,7 +1696,7 @@ function AnnouncementsWorkspace({
       setSavedNotice("Business information saved.");
     } catch (requestError) {
       setFormError(
-        requestError instanceof Error ? requestError.message : "Business information could not be saved.",
+        normalizeUserFacingError(requestError, "Business information could not be saved."),
       );
     }
   }

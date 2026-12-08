@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowRight, LoaderCircle } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { Input } from "../../components/ui/Input";
@@ -12,13 +12,16 @@ import {
   beginPwaUpdateDeferral,
   setPwaUpdateDeferred,
 } from "../pwa/pwaUpdateDeferral.js";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
 
 type CustomerEntryFormProps = {
+  autoFocusName?: boolean;
   initialName?: string;
   onContinue: (details: CustomerEntryDetails) => void | Promise<void>;
 };
 
 export function CustomerEntryForm({
+  autoFocusName = false,
   initialName,
   onContinue,
 }: CustomerEntryFormProps) {
@@ -29,10 +32,19 @@ export function CustomerEntryForm({
   const [tiktokNameError, setTiktokNameError] = useState("");
   const [saveError, setSaveError] = useState("");
   const [isSaving, setIsSaving] = useState(false);
+  const nameFieldRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     return () => setPwaUpdateDeferred("customer-entry-edit", false);
   }, []);
+
+  useEffect(() => {
+    if (!autoFocusName) return;
+    const input = nameFieldRef.current?.querySelector("input");
+    if (!input) return;
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }, [autoFocusName]);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -63,9 +75,7 @@ export function CustomerEntryForm({
       setPwaUpdateDeferred("customer-entry-edit", false);
     } catch (error) {
       setSaveError(
-        error instanceof Error
-          ? error.message
-          : "Your TikTok name could not be saved.",
+        normalizeUserFacingError(error, "Your TikTok name could not be saved."),
       );
     } finally {
       releaseUpdateDeferral();
@@ -95,7 +105,10 @@ export function CustomerEntryForm({
         Enter your exact TikTok name
       </p>
 
-      <div className="customer-welcome-entry-form__name-field">
+      <div
+        className="customer-welcome-entry-form__name-field"
+        ref={nameFieldRef}
+      >
         <img
           alt=""
           aria-hidden="true"

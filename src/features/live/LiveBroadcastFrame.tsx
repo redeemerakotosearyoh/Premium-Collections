@@ -12,6 +12,7 @@ type LiveBroadcastFrameProps = {
   title: string;
   placeholderMessage?: string;
   maintainReadinessLease?: boolean;
+  isLiveBroadcast?: boolean;
   onPlaybackStatusChange?: (
     state: YouTubePlaybackState,
     playerInstanceId: string,
@@ -21,9 +22,6 @@ type LiveBroadcastFrameProps = {
   ) => void;
   onPlayerReady?: (player: YouTubePlayer | null) => void;
   allowPlayerReconnect?: boolean;
-  hideControls?: boolean;
-  playbackPaused?: boolean;
-  resumeGeneration?: number;
 };
 
 export function LiveBroadcastFrame({
@@ -34,12 +32,10 @@ export function LiveBroadcastFrame({
   title,
   placeholderMessage = "No YouTube broadcast is connected.",
   maintainReadinessLease = false,
+  isLiveBroadcast = false,
   onPlaybackStatusChange,
   onPlayerReady,
   allowPlayerReconnect = false,
-  hideControls = true,
-  playbackPaused = false,
-  resumeGeneration = 0,
 }: LiveBroadcastFrameProps) {
   const [reconnectNonce, setReconnectNonce] = useState(0);
   const [reconnectAttempts, setReconnectAttempts] = useState(0);
@@ -100,13 +96,11 @@ export function LiveBroadcastFrame({
       {videoId ? (
         <>
           <YouTubeLivePlayer
-            key={`${reconnectNonce}:${resumeGeneration}`}
             className="absolute inset-0 size-full"
             connectionGeneration={connectionGeneration}
-            hideControls={hideControls}
+            isLiveBroadcast={isLiveBroadcast}
             maintainReadinessLease={maintainReadinessLease}
             onStatusChange={handleStatus}
-            playbackPaused={playbackPaused}
             readinessEpoch={readinessEpoch}
             reconnectNonce={reconnectNonce}
             onPlayerReady={onPlayerReady}

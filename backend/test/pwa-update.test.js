@@ -232,6 +232,65 @@ test("notification clicks open the destination if an existing client cannot navi
   assert.equal(focused, false);
 });
 
+test("push events show the supplied same-origin live invitation details", async () => {
+  const harness = createServiceWorkerHarness();
+  const pushEvent = createExtendableEvent({
+    data: {
+      json: () => ({
+        title: "We're live on Premium Collections!",
+        body: "Tap to join the live shopping session.",
+        tag: "daavis-live-session-42",
+        data: {
+          sessionId: "session-42",
+          url: "https://example.test/live/abcDEF_1234?sessionId=session-42",
+        },
+      }),
+    },
+  });
+
+  harness.listeners.get("push")(pushEvent);
+  await pushEvent.promise;
+
+  assert.deepEqual(JSON.parse(JSON.stringify(harness.shownNotifications())), [
+    {
+      title: "We're live on Premium Collections!",
+      options: {
+        body: "Tap to join the live shopping session.",
+        icon: "/icons/daavis-live-192.png",
+        badge: "/icons/daavis-live-192.png",
+        tag: "daavis-live-session-42",
+        renotify: false,
+        data: {
+          sessionId: "session-42",
+          url: "https://example.test/live/abcDEF_1234?sessionId=session-42",
+        },
+      },
+    },
+  ]);
+});
+
+test("push events replace cross-origin destinations with the app origin", async () => {
+  const harness = createServiceWorkerHarness();
+  const pushEvent = createExtendableEvent({
+    data: {
+      json: () => ({
+        data: {
+          sessionId: "session-42",
+          url: "https://attacker.example/live/abcDEF_1234",
+        },
+      }),
+    },
+  });
+
+  harness.listeners.get("push")(pushEvent);
+  await pushEvent.promise;
+
+  assert.equal(
+    harness.shownNotifications()[0].options.data.url,
+    "https://example.test/",
+  );
+});
+
 test("keeps overlapping in-flight actions deferred until all have finished", () => {
   const releaseFirst = beginPwaUpdateDeferral("test-action");
   const releaseSecond = beginPwaUpdateDeferral("test-action");
@@ -249,6 +308,7 @@ function createServiceWorkerHarness({ failInstall = false, windows = [] } = {}) 
   const listeners = new Map();
   const cacheEntries = new Map();
   const openedWindows = [];
+  const shownNotifications = [];
   let skipWaitingCount = 0;
   const origin = "https://example.test";
 
@@ -345,7 +405,11 @@ function createServiceWorkerHarness({ failInstall = false, windows = [] } = {}) 
       },
     },
     location: { origin },
-    registration: { showNotification: async () => undefined },
+    registration: {
+      async showNotification(title, options) {
+        shownNotifications.push({ title, options });
+      },
+    },
     async skipWaiting() {
       skipWaitingCount += 1;
     },
@@ -374,6 +438,7 @@ function createServiceWorkerHarness({ failInstall = false, windows = [] } = {}) 
     caches,
     listeners,
     openedWindows: () => openedWindows,
+    shownNotifications: () => shownNotifications,
     skipWaitingCount: () => skipWaitingCount,
   };
 }

@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { beginPwaUpdateDeferral } from "../pwa/pwaUpdateDeferral.js";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
+import {
+  createBackoffPoller,
+  getBackoffDelayMs,
+  isRetryableHttpStatus,
+  parseRetryAfterMs,
+} from "../../shared/retryPolicy.js";
+import { refreshOnForeground } from "../../shared/refreshOnForeground.js";
+import { createCoalescedTaskScheduler } from "../../shared/coalescedTaskScheduler.js";
 
 export type SharedLiveMessage = {
   id: string;
@@ -177,8 +186,9 @@ export type SharedLiveOperationsSnapshot = {
 
 export type SharedLiveViewer = {
   rank: number;
+  actorRole: "customer" | "business-owner" | "developer";
   displayName: string;
-  reactionCount: number;
+  likeCount: number;
   joinedAt: string;
   lastSeenAt: string;
   customerId?: string;
@@ -199,7 +209,16 @@ export function useSharedLiveOperations({
   const pendingReactionCounts = useRef<
     Record<string, Partial<Record<"❤️" | "🌹", number>>>
   >({});
-  const pendingLikeRequests = useRef(new Map<string, string>());
+  const pendingLikeBatches = useRef<Array<{
+    requestId: string;
+    sessionId: string;
+    count: number;
+  }>>([]);
+  const likeRetryAttempts = useRef<Record<string, number>>({});
+  const likeFlushInFlight = useRef(false);
+  const likeInFlightRequestId = useRef<string | null>(null);
+  const likeFlushTimer = useRef<number | null>(null);
+  const flushLikeBatchRef = useRef<(() => Promise<void>) | null>(null);
   const [pendingLikeCount, setPendingLikeCount] = useState(0);
   const [isLoading, setIsLoading] = useState(enabled);
   const [error, setError] = useState<string | null>(null);
@@ -210,36 +229,50 @@ export function useSharedLiveOperations({
   const [olderMessagesError, setOlderMessagesError] = useState<string | null>(null);
   const [hasOlderMessages, setHasOlderMessages] = useState(false);
 
-  const refresh = useCallback(async () => {
+  const refreshWithOutcome = useCallback(async () => {
     if (!enabled) {
-      return;
+      return { success: true, retryable: true } as const;
     }
     const readId = ++latestRead.current;
+    let status: number | null = null;
+    let retryAfterMs: number | null = null;
     try {
       const response = await request("/api/live-room/operations", {
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       });
+      status = response.status;
+      retryAfterMs = parseRetryAfterMs(
+        response.headers.get("Retry-After"),
+      );
       if (!response.ok) {
         throw new Error(await readApiError(response));
       }
       const nextSnapshot = parseSnapshot(await readJson(response));
       if (latestRead.current !== readId) {
-        return;
+        return { success: true, retryable: true } as const;
       }
-      for (const [requestId, sessionId] of pendingLikeRequests.current) {
-        if (
-          sessionId !== nextSnapshot.session.sessionId ||
-          nextSnapshot.activityEvents.some(
-            (event) => event.requestId === requestId,
-          )
-        ) {
-          pendingLikeRequests.current.delete(requestId);
+      pendingLikeBatches.current = pendingLikeBatches.current.filter(
+        (batch) =>
+          batch.sessionId === nextSnapshot.session.sessionId &&
+          !nextSnapshot.activityEvents.some(
+            (event) => event.requestId === batch.requestId,
+          ),
+      );
+      const activeLikeRequestIds = new Set(
+        pendingLikeBatches.current.map((batch) => batch.requestId),
+      );
+      for (const requestId of Object.keys(likeRetryAttempts.current)) {
+        if (!activeLikeRequestIds.has(requestId)) {
+          delete likeRetryAttempts.current[requestId];
         }
       }
       setPendingLikeCount(
-        countPendingLikes(
-          pendingLikeRequests.current,
-          nextSnapshot.session.sessionId,
+        pendingLikeBatches.current.reduce(
+          (total, batch) =>
+            batch.sessionId === nextSnapshot.session.sessionId
+              ? total + batch.count
+              : total,
+          0,
         ),
       );
       const current = snapshotRef.current;
@@ -266,21 +299,31 @@ export function useSharedLiveOperations({
         setHasOlderMessages(nextSnapshot.hasOlderMessages);
       }
       setError(null);
+      return { success: true, retryable: true } as const;
     } catch (requestError) {
       if (latestRead.current !== readId) {
-        return;
+        return { success: true, retryable: true } as const;
       }
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Shared live-room data could not be loaded.",
+        normalizeUserFacingError(
+          requestError,
+          "Shared live-room data could not be loaded.",
+        ),
       );
+      return {
+        success: false,
+        retryable: isRetryableHttpStatus(status),
+        retryAfterMs,
+      } as const;
     } finally {
       if (latestRead.current === readId) {
         setIsLoading(false);
       }
     }
   }, [enabled, token]);
+  const refresh = useCallback(async () => {
+    await refreshWithOutcome();
+  }, [refreshWithOutcome]);
 
   const loadOlderMessages = useCallback(async () => {
     const current = snapshotRef.current;
@@ -309,7 +352,7 @@ export function useSharedLiveOperations({
       });
       const payload = await readJson(response);
       if (!response.ok) {
-        throw new Error(readError(payload));
+        throw new Error(readError(payload, response.status));
       }
       const page = parseMessagePage(payload);
       const latest = snapshotRef.current;
@@ -325,9 +368,10 @@ export function useSharedLiveOperations({
       }
     } catch (requestError) {
       setOlderMessagesError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Older comments could not be loaded.",
+        normalizeUserFacingError(
+          requestError,
+          "Older comments could not be loaded.",
+        ),
       );
     } finally {
       olderRequest.current = false;
@@ -357,74 +401,86 @@ export function useSharedLiveOperations({
         });
         const payload = await readJson(response);
         if (!response.ok) {
-          throw new Error(readError(payload));
+          throw new Error(readError(payload, response.status));
         }
-        await refresh();
         return payload as T;
       } finally {
         releaseUpdateDeferral();
       }
     },
-    [refresh, token],
+    [token],
   );
 
   useEffect(() => {
     if (!enabled) {
       return;
     }
+    const scheduler = createCoalescedTaskScheduler(() => refresh());
     let receivedInitialUpdate = false;
-    let fallbackPoll: number | null = null;
-    const startFallbackPoll = () => {
-      if (fallbackPoll === null) {
-        fallbackPoll = window.setInterval(() => void refresh(), 8_000);
-      }
-    };
-    const stopFallbackPoll = () => {
-      if (fallbackPoll !== null) {
-        window.clearInterval(fallbackPoll);
-        fallbackPoll = null;
-      }
-    };
+    let fallbackPollTerminal = false;
+    const fallbackPoll = createBackoffPoller(refreshWithOutcome, {
+      baseDelayMs: 2_000,
+      maxDelayMs: 15_000,
+      onTerminal: () => {
+        fallbackPollTerminal = true;
+      },
+      onError: (pollError) => {
+        setError(
+          normalizeUserFacingError(
+            pollError,
+            "Shared live-room data could not be loaded.",
+          ),
+        );
+      },
+    });
     const updates = new EventSource("/api/live-room/operations/events");
     updates.addEventListener("operations", () => {
       receivedInitialUpdate = true;
-      stopFallbackPoll();
-      void refresh();
+      fallbackPollTerminal = false;
+      fallbackPoll.stop();
+      scheduler.schedule();
     });
     updates.onerror = () => {
       if (!receivedInitialUpdate) {
         receivedInitialUpdate = true;
-        void refresh();
       }
-      startFallbackPoll();
+      if (!fallbackPollTerminal) {
+        fallbackPoll.start();
+      }
     };
+    const stopForegroundRefresh = refreshOnForeground(refreshWithOutcome);
+
     return () => {
+      scheduler.dispose();
       updates.close();
-      stopFallbackPoll();
+      fallbackPoll.stop();
+      stopForegroundRefresh();
     };
-  }, [enabled, refresh]);
+  }, [enabled, refresh, refreshWithOutcome]);
 
   const sendMessage = useCallback(
-    (message: string, authorName?: string) =>
-      mutate("/api/live-room/messages", "POST", { message, authorName }),
+    (
+      message: string,
+      authorName?: string,
+      requestId: string = crypto.randomUUID(),
+    ) =>
+      mutate("/api/live-room/messages", "POST", {
+        message,
+        authorName,
+        requestId,
+      }),
     [mutate],
   );
-  const sendLike = useCallback(async () => {
-    const current = snapshotRef.current;
-    const sessionId =
-      current?.session.status === "live"
-        ? current.session.sessionId
-        : null;
-    if (!sessionId) {
-      throw new Error("Premium Collections is currently offline.");
+  const flushLikeBatch = useCallback(async () => {
+    const batch = pendingLikeBatches.current[0];
+    if (!batch || likeFlushInFlight.current) {
+      return;
     }
-
-    const requestId = crypto.randomUUID();
-    pendingLikeRequests.current.set(requestId, sessionId);
-    setPendingLikeCount(
-      countPendingLikes(pendingLikeRequests.current, sessionId),
-    );
+    likeFlushInFlight.current = true;
+    likeInFlightRequestId.current = batch.requestId;
     const releaseUpdateDeferral = beginPwaUpdateDeferral("live-like");
+    let retryAfterMs: number | null = null;
+    let retryable = true;
     try {
       const response = await request("/api/live-room/likes", {
         method: "POST",
@@ -432,15 +488,27 @@ export function useSharedLiveOperations({
           "Content-Type": "application/json",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ requestId }),
+        body: JSON.stringify({
+          sessionId: batch.sessionId,
+          requestId: batch.requestId,
+          count: batch.count,
+        }),
       });
+      retryAfterMs = parseRetryAfterMs(
+        response.headers.get("Retry-After"),
+      );
+      retryable = isRetryableHttpStatus(response.status);
       const payload = await readJson(response);
       if (!response.ok) {
-        throw new Error(readError(payload));
+        throw new Error(readError(payload, response.status));
       }
-      const result = parseLiveLikeResult(payload, sessionId, requestId);
+      const result = parseLiveLikeResult(
+        payload,
+        batch.sessionId,
+        batch.requestId,
+      );
       const latest = snapshotRef.current;
-      if (latest?.session.sessionId === sessionId) {
+      if (latest?.session.sessionId === batch.sessionId) {
         const updated = {
           ...latest,
           likeCount: Math.max(latest.likeCount ?? 0, result.likeCount),
@@ -452,23 +520,128 @@ export function useSharedLiveOperations({
         snapshotRef.current = updated;
         setSnapshot(updated);
       }
-      pendingLikeRequests.current.delete(requestId);
-      setPendingLikeCount(
-        countPendingLikes(pendingLikeRequests.current, sessionId),
+      pendingLikeBatches.current = pendingLikeBatches.current.filter(
+        (pending) => pending.requestId !== batch.requestId,
       );
-      await refresh();
-      return result;
-    } catch (error) {
-      pendingLikeRequests.current.delete(requestId);
+      delete likeRetryAttempts.current[batch.requestId];
       setPendingLikeCount(
-        countPendingLikes(pendingLikeRequests.current, sessionId),
+        pendingLikeBatches.current.reduce(
+          (total, pending) =>
+            pending.sessionId === snapshotRef.current?.session.sessionId
+              ? total + pending.count
+              : total,
+          0,
+        ),
       );
-      await refresh();
-      throw error;
+    } catch (requestError) {
+      const latest = snapshotRef.current;
+      if (latest?.session.sessionId === batch.sessionId) {
+        setError(
+          normalizeUserFacingError(
+            requestError,
+            "Your likes could not be sent yet. Please wait while we retry.",
+          ),
+        );
+        if (!retryable) {
+          pendingLikeBatches.current = pendingLikeBatches.current.filter(
+            (pending) => pending.requestId !== batch.requestId,
+          );
+          delete likeRetryAttempts.current[batch.requestId];
+        }
+        setPendingLikeCount(
+          pendingLikeBatches.current
+            .filter((pending) => pending.sessionId === batch.sessionId)
+            .reduce((total, pending) => total + pending.count, 0),
+        );
+        if (
+          retryable &&
+          pendingLikeBatches.current.some(
+            (pending) => pending.requestId === batch.requestId,
+          ) &&
+          likeFlushTimer.current === null
+        ) {
+          const attempt =
+            (likeRetryAttempts.current[batch.requestId] ?? 0) + 1;
+          likeRetryAttempts.current[batch.requestId] = attempt;
+          likeFlushTimer.current = window.setTimeout(() => {
+            likeFlushTimer.current = null;
+            void flushLikeBatchRef.current?.();
+          }, getBackoffDelayMs(attempt, { retryAfterMs }));
+        }
+      } else {
+        pendingLikeBatches.current = pendingLikeBatches.current.filter(
+          (pending) => pending.sessionId === latest?.session.sessionId,
+        );
+        delete likeRetryAttempts.current[batch.requestId];
+        setPendingLikeCount(
+          pendingLikeBatches.current.reduce(
+            (total, pending) =>
+              pending.sessionId === latest?.session.sessionId
+                ? total + pending.count
+                : total,
+            0,
+          ),
+        );
+      }
     } finally {
+      likeFlushInFlight.current = false;
+      likeInFlightRequestId.current = null;
       releaseUpdateDeferral();
+      if (
+        pendingLikeBatches.current.length > 0 &&
+        likeFlushTimer.current === null
+      ) {
+        likeFlushTimer.current = window.setTimeout(() => {
+          likeFlushTimer.current = null;
+          void flushLikeBatchRef.current?.();
+        }, 500);
+      }
     }
-  }, [refresh, token]);
+  }, [token]);
+  useEffect(() => {
+    flushLikeBatchRef.current = flushLikeBatch;
+  }, [flushLikeBatch]);
+  const sendLike = useCallback(async () => {
+    const current = snapshotRef.current;
+    const sessionId =
+      current?.session.status === "live"
+        ? current.session.sessionId
+        : null;
+    if (!sessionId) {
+      throw new Error("Premium Collections is currently offline.");
+    }
+
+    const lastPendingBatch =
+      pendingLikeBatches.current[pendingLikeBatches.current.length - 1];
+    if (
+      lastPendingBatch &&
+      lastPendingBatch.sessionId === sessionId &&
+      lastPendingBatch.requestId !== likeInFlightRequestId.current &&
+      lastPendingBatch.count < 50
+    ) {
+      lastPendingBatch.count += 1;
+    } else {
+      pendingLikeBatches.current.push({
+        requestId: crypto.randomUUID(),
+        sessionId,
+        count: 1,
+      });
+    }
+
+    setPendingLikeCount(
+      pendingLikeBatches.current
+        .filter((batch) => batch.sessionId === sessionId)
+        .reduce((total, batch) => total + batch.count, 0),
+    );
+
+    if (likeFlushTimer.current !== null) {
+      window.clearTimeout(likeFlushTimer.current);
+    }
+    likeFlushTimer.current = window.setTimeout(() => {
+      likeFlushTimer.current = null;
+      void flushLikeBatchRef.current?.();
+    }, 500);
+  }, []);
   const sendReaction = useCallback(
     async (emoji: string, authorName?: string) => {
       const releaseUpdateDeferral = beginPwaUpdateDeferral("live-reaction");
@@ -529,10 +702,9 @@ export function useSharedLiveOperations({
         });
         const payload = await readJson(response);
         if (!response.ok) {
-          throw new Error(readError(payload));
+          throw new Error(readError(payload, response.status));
         }
         finishPending();
-        await refresh();
         return payload;
       } catch (error) {
         finishPending();
@@ -782,15 +954,6 @@ function parseLiveLikeResult(
   return { likeCount: value.likeCount, activityEvent };
 }
 
-function countPendingLikes(
-  pending: ReadonlyMap<string, string>,
-  sessionId: string | null,
-) {
-  if (!sessionId) return 0;
-  return [...pending.values()].filter((pendingSessionId) => pendingSessionId === sessionId)
-    .length;
-}
-
 function mergeActivityEvents(
   current: SharedLiveActivityEvent[],
   activityEvent: SharedLiveActivityEvent,
@@ -806,12 +969,17 @@ function parseLiveViewer(value: unknown): SharedLiveViewer {
     typeof value.rank !== "number" ||
     !Number.isSafeInteger(value.rank) ||
     value.rank < 1 ||
+    (value.actorRole !== undefined &&
+      value.actorRole !== "customer" &&
+      value.actorRole !== "business-owner" &&
+      value.actorRole !== "developer") ||
     typeof value.displayName !== "string" ||
     value.displayName.trim().length < 1 ||
     value.displayName.length > 80 ||
-    typeof value.reactionCount !== "number" ||
-    !Number.isSafeInteger(value.reactionCount) ||
-    value.reactionCount < 0 ||
+    (value.likeCount !== undefined &&
+      (typeof value.likeCount !== "number" ||
+        !Number.isSafeInteger(value.likeCount) ||
+        value.likeCount < 0)) ||
     typeof value.joinedAt !== "string" ||
     typeof value.lastSeenAt !== "string" ||
     Number.isNaN(Date.parse(value.joinedAt)) ||
@@ -826,8 +994,13 @@ function parseLiveViewer(value: unknown): SharedLiveViewer {
   }
   return {
     rank: value.rank,
+    actorRole:
+      value.actorRole === "business-owner" || value.actorRole === "developer"
+        ? value.actorRole
+        : "customer",
     displayName: value.displayName.trim(),
-    reactionCount: value.reactionCount,
+    likeCount:
+      typeof value.likeCount === "number" ? value.likeCount : 0,
     joinedAt: value.joinedAt,
     lastSeenAt: value.lastSeenAt,
     ...(typeof value.customerId === "string"
@@ -917,16 +1090,20 @@ async function readJson(response: Response): Promise<unknown> {
 
 async function readApiError(response: Response): Promise<string> {
   try {
-    return readError(await readJson(response));
+    return readError(await readJson(response), response.status);
   } catch (error) {
-    return error instanceof Error ? error.message : "The request failed.";
+    return normalizeUserFacingError(error, "The request could not be completed.");
   }
 }
 
-function readError(value: unknown): string {
-  return isRecord(value) && typeof value.error === "string"
+function readError(value: unknown, status: number): string {
+  const message = isRecord(value) && typeof value.error === "string"
     ? value.error
     : "The shared live-room action could not be completed.";
+  return normalizeUserFacingError(
+    { message, status },
+    "The shared live-room action could not be completed.",
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

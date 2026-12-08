@@ -1,16 +1,36 @@
 import { SupabaseRestClient } from "./supabaseRestClient.js";
 
+const liveRoomStateReadinessColumns =
+  "room_key,youtube_connection_generation,youtube_readiness_epoch,youtube_readiness_player_instance,session_id,session_video_id,session_status";
+const youtubePlaybackReadinessColumns =
+  "room_key,video_id,connection_generation,readiness_epoch,session_id,reporter_identity,player_instance_id,report_sequence,playback_status,server_reported_at,expires_at,updated_at";
+const readinessProbeVideoId = "abcdefghijk";
+
 const requiredTables = [
   ["customer_identities", "id"],
-  ["live_room_state", "room_key"],
+  ["live_room_state", liveRoomStateReadinessColumns],
+  ["youtube_playback_readiness", youtubePlaybackReadinessColumns],
   ["live_session_history", "id"],
-  ["live_messages", "id"],
+  ["live_messages", "id,session_id,customer_id,client_request_id"],
   ["live_reactions", "id"],
   ["live_claims", "id"],
   ["business_announcements", "id,overlay_enabled,overlay_position"],
   ["business_settings", "room_key,payment_instructions"],
   ["live_session_overlays", "id"],
   ["live_room_viewer_presence", "session_id,customer_id,client_id,first_seen_at,last_seen_at"],
+  ["live_room_viewer_customers", "session_id,customer_id,joined_at,last_seen_at"],
+  [
+    "live_room_dashboard_viewer_presence",
+    "session_id,actor_role,actor_identity,client_id,display_name,joined_at,last_seen_at",
+  ],
+  [
+    "live_room_viewer_likes",
+    "session_id,actor_role,actor_identity,customer_id,display_name,like_count,last_liked_at",
+  ],
+  [
+    "live_room_viewer_like_batches",
+    "session_id,request_id,actor_role,actor_identity,count,accepted_at",
+  ],
   ["business_follows", "customer_id,business_key,created_at"],
   [
     "live_customer_moderation",
@@ -32,7 +52,9 @@ const requiredRpcs = [
   "set_live_room_youtube_status",
   "clear_live_room_youtube",
   "set_live_room_session",
-  "set_live_room_session_paused",
+  "report_live_room_youtube_readiness",
+  "get_live_room_youtube_readiness",
+  "invalidate_live_room_youtube_readiness",
   "create_live_message",
   "create_live_reaction",
   "remove_live_message",
@@ -47,8 +69,12 @@ const requiredRpcs = [
   "set_live_customer_moderation",
   "heartbeat_live_room_viewer",
   "leave_live_room_viewer",
+  "heartbeat_live_room_dashboard_viewer",
+  "leave_live_room_dashboard_viewer",
   "get_live_room_viewer_count",
   "get_live_room_viewers",
+  "get_live_room_summary",
+  "record_live_room_viewer_likes",
   "get_daavi_follow_state",
   "set_daavi_customer_follow",
   "record_live_room_audit",
@@ -68,6 +94,8 @@ const requiredRpcs = [
 
 const executableHealthRpcs = [
   "page_live_messages",
+  "get_live_room_summary",
+  "get_live_room_youtube_readiness",
   "preview_live_data_cleanup",
   "get_daavi_database_overview",
   "get_daavi_database_diagnostics",
@@ -93,11 +121,33 @@ export class DatabaseControlCentre {
     }
 
     try {
-      const rows = await this.#client.request("GET", "live_room_state", {
-        query: { select: "room_key", limit: "0" },
-        requestTimeoutMs: 2_000,
-      });
-      return Array.isArray(rows);
+      const [stateRows, readinessRows, readinessResult] = await Promise.all([
+        this.#client.request("GET", "live_room_state", {
+          query: { select: liveRoomStateReadinessColumns, limit: "0" },
+          requestTimeoutMs: 2_000,
+        }),
+        this.#client.request("GET", "youtube_playback_readiness", {
+          query: { select: youtubePlaybackReadinessColumns, limit: "0" },
+          requestTimeoutMs: 2_000,
+        }),
+        this.#client.request(
+          "POST",
+          "rpc/get_live_room_youtube_readiness",
+          {
+            body: {
+              p_video_id: readinessProbeVideoId,
+              p_connection_generation: 1,
+              p_session_id: null,
+            },
+            requestTimeoutMs: 2_000,
+          },
+        ),
+      ]);
+      return (
+        Array.isArray(stateRows) &&
+        Array.isArray(readinessRows) &&
+        isReadinessLookupResult(readinessResult)
+      );
     } catch {
       return false;
     }
@@ -178,6 +228,8 @@ export class DatabaseControlCentre {
       retentionResult,
       cleanupHistoryResult,
       paginationResult,
+      youtubeReadinessResult,
+      liveRoomSummaryResult,
       pushDeliverySummaryResult,
     ] = await Promise.allSettled([
       this.#client.request("POST", "rpc/get_daavi_database_overview", {
@@ -199,6 +251,20 @@ export class DatabaseControlCentre {
           p_limit: 1,
           p_include_removed: false,
         },
+      }),
+      this.#client.request(
+        "POST",
+        "rpc/get_live_room_youtube_readiness",
+        {
+          body: {
+            p_video_id: readinessProbeVideoId,
+            p_connection_generation: 1,
+            p_session_id: null,
+          },
+        },
+      ),
+      this.#client.request("POST", "rpc/get_live_room_summary", {
+        body: { p_session_id: zeroSessionId },
       }),
       this.#client.request(
         "POST",
@@ -273,6 +339,32 @@ export class DatabaseControlCentre {
     } else {
       result.rpcs.page_live_messages.executable = true;
       result.paginationRpcOperational = true;
+    }
+    if (
+      youtubeReadinessResult.status === "fulfilled" &&
+      isReadinessLookupResult(youtubeReadinessResult.value)
+    ) {
+      result.rpcs.get_live_room_youtube_readiness.executable = true;
+    } else {
+      result.rpcs.get_live_room_youtube_readiness.executable = false;
+      result.errors.push(
+        youtubeReadinessResult.status === "rejected"
+          ? `YouTube readiness RPC: ${formatSafeError(youtubeReadinessResult.reason)}`
+          : "YouTube readiness RPC returned an invalid response.",
+      );
+    }
+    if (
+      liveRoomSummaryResult.status === "fulfilled" &&
+      isLiveRoomSummary(liveRoomSummaryResult.value)
+    ) {
+      result.rpcs.get_live_room_summary.executable = true;
+    } else {
+      result.rpcs.get_live_room_summary.executable = false;
+      result.errors.push(
+        liveRoomSummaryResult.status === "rejected"
+          ? `Live-room summary RPC: ${formatSafeError(liveRoomSummaryResult.reason)}`
+          : "Live-room summary RPC returned an invalid response.",
+      );
     }
     if (
       pushDeliverySummaryResult.status === "fulfilled" &&
@@ -419,6 +511,29 @@ export class DatabaseControlCentre {
 
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isReadinessLookupResult(value) {
+  if (value === null || (Array.isArray(value) && value.length === 0)) {
+    return true;
+  }
+  const hasReadinessStatus = (entry) =>
+    isRecord(entry) &&
+    (entry.status === null || typeof entry.status === "string");
+  if (Array.isArray(value)) {
+    return value.length === 1 && hasReadinessStatus(value[0]);
+  }
+  return hasReadinessStatus(value);
+}
+
+function isLiveRoomSummary(value) {
+  return Boolean(
+    isRecord(value) &&
+      Number.isSafeInteger(value.viewerCount) &&
+      value.viewerCount >= 0 &&
+      Number.isSafeInteger(value.likeCount) &&
+      value.likeCount >= 0,
+  );
 }
 
 function isPushDeliverySummary(value) {

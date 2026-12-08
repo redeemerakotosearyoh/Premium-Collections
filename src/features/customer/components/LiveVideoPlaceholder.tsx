@@ -18,10 +18,10 @@ type LiveVideoPlaceholderProps = {
   children?: ReactNode;
   announcements: SharedAnnouncement[] | null;
   liveStatus: "live" | "offline" | "checking" | "unavailable";
-  isPaused?: boolean;
   statusMessage?: string | null;
   overlays?: readonly LiveVideoOverlayMessage[];
   videoId?: string | null;
+  isLiveBroadcast?: boolean;
   likeCount?: number | null;
   viewerCount?: number | null;
   viewers?: readonly SharedLiveViewer[];
@@ -30,16 +30,18 @@ type LiveVideoPlaceholderProps = {
   onPlaybackStatusChange?: (state: YouTubePlaybackState) => void;
   activitySnapshot?: LiveActivitySnapshot | null;
   onLike?: () => void | Promise<void>;
+  showLikeGuidance?: boolean;
+  onDismissLikeGuidance?: () => void;
 };
 
 export function LiveVideoPlaceholder({
   children,
   announcements,
   liveStatus,
-  isPaused = false,
   statusMessage = null,
   overlays = [],
   videoId = null,
+  isLiveBroadcast = false,
   likeCount = null,
   viewerCount = null,
   viewers = [],
@@ -48,6 +50,8 @@ export function LiveVideoPlaceholder({
   onPlaybackStatusChange,
   activitySnapshot = null,
   onLike,
+  showLikeGuidance = false,
+  onDismissLikeGuidance,
 }: LiveVideoPlaceholderProps) {
   const [playback, setPlayback] = useState(INITIAL_YOUTUBE_PLAYBACK);
 
@@ -57,8 +61,9 @@ export function LiveVideoPlaceholder({
       className="customer-live-stage"
     >
       <LiveBroadcastFrame
+        allowPlayerReconnect={false}
         className="customer-live-video-frame"
-        remotePauseState={liveStatus === "live" ? isPaused : undefined}
+        isLiveBroadcast={isLiveBroadcast}
         onPlaybackStatusChange={(state) => {
           setPlayback(state);
           onPlaybackStatusChange?.(state);
@@ -85,6 +90,8 @@ export function LiveVideoPlaceholder({
         profileAction={profileAction}
         activitySnapshot={activitySnapshot}
         onLike={onLike}
+        showLikeGuidance={showLikeGuidance}
+        onDismissLikeGuidance={onDismissLikeGuidance}
       >
         {children}
       </LiveRoomInfoPanel>

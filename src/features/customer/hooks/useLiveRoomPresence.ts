@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { normalizeUserFacingError } from "../../../shared/userFacingError.js";
 
 const presenceIntervalMs = 15_000;
 
@@ -29,20 +30,7 @@ export function useLiveRoomPresence({
     const current = activePresence.current;
     if (!current) return;
     activePresence.current = null;
-    const response = await fetch("/api/live-room/viewer/leave", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        sessionId: current.sessionId,
-        clientId: current.clientId,
-      }),
-      keepalive: true,
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (!response.ok) {
-      throw new Error(await readPresenceError(response));
-    }
+    await sendPresenceLeave(current);
   }, []);
 
   useEffect(() => {
@@ -54,8 +42,16 @@ export function useLiveRoomPresence({
     const clientId = crypto.randomUUID();
     activePresence.current = { key, sessionId, clientId };
     let active = true;
+    let heartbeatInFlight = false;
     const heartbeat = async () => {
-      if (activePresence.current?.key !== key) return;
+      if (
+        !active ||
+        activePresence.current?.key !== key ||
+        heartbeatInFlight
+      ) {
+        return;
+      }
+      heartbeatInFlight = true;
       try {
         const response = await fetch("/api/live-room/viewer/heartbeat", {
           method: "POST",
@@ -68,29 +64,46 @@ export function useLiveRoomPresence({
           throw new Error(await readPresenceError(response));
         }
         if (active) {
-          setPresenceStatus({ key, error: null });
+          setPresenceStatus((current) =>
+            current?.key === key && current.error === null
+              ? current
+              : { key, error: null },
+          );
         }
       } catch (requestError) {
         if (active) {
-          setPresenceStatus({
-            key,
-            error:
-              requestError instanceof Error
-                ? requestError.message
-                : "Viewer presence could not be updated.",
-          });
+          const error = normalizeUserFacingError(
+            requestError,
+            "Viewer count could not be updated. Please try again.",
+          );
+          setPresenceStatus((current) =>
+            current?.key === key && current.error === error
+              ? current
+              : { key, error },
+          );
         }
+      } finally {
+        heartbeatInFlight = false;
       }
     };
 
     void heartbeat();
     const timer = window.setInterval(() => void heartbeat(), presenceIntervalMs);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void heartbeat();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
       active = false;
       window.clearInterval(timer);
-      if (activePresence.current?.key === key) {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      const current = activePresence.current;
+      if (current?.key === key) {
         activePresence.current = null;
+        void sendPresenceLeave(current).catch(() => undefined);
       }
     };
   }, [customerId, enabled, sessionId]);
@@ -104,6 +117,26 @@ export function useLiveRoomPresence({
   };
 }
 
+async function sendPresenceLeave(current: {
+  sessionId: string;
+  clientId: string;
+}) {
+  const response = await fetch("/api/live-room/viewer/leave", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sessionId: current.sessionId,
+      clientId: current.clientId,
+    }),
+    keepalive: true,
+    signal: AbortSignal.timeout(5_000),
+  });
+  if (!response.ok) {
+    throw new Error(await readPresenceError(response));
+  }
+}
+
 async function readPresenceError(response: Response) {
   try {
     const payload: unknown = await response.json();
@@ -113,10 +146,22 @@ async function readPresenceError(response: Response) {
       "error" in payload &&
       typeof payload.error === "string"
     ) {
-      return payload.error;
+      return mapPresenceError(payload.error);
     }
   } catch {
-    return `Viewer presence could not be updated (HTTP ${response.status}).`;
+    return "Viewer count could not be updated. Please try again.";
   }
-  return `Viewer presence could not be updated (HTTP ${response.status}).`;
+  return "Viewer count could not be updated. Please try again.";
+}
+
+function mapPresenceError(error: string): string {
+  const normalized = error.toLowerCase();
+  if (
+    normalized.includes("network") ||
+    normalized.includes("timeout") ||
+    normalized.includes("connection")
+  ) {
+    return "Check your internet connection and try again.";
+  }
+  return "Viewer count could not be updated. Please try again.";
 }

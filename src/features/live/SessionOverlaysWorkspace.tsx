@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
 import type {
   SharedBusinessSettings,
   SharedLiveSessionOverlay,
@@ -102,9 +103,7 @@ export function SessionOverlaysWorkspace({
       setNotice("Pinned text updated.");
     } catch (saveError) {
       setFormError(
-        saveError instanceof Error
-          ? saveError.message
-          : "Pinned text could not be updated.",
+        normalizeUserFacingError(saveError, "Pinned text could not be updated."),
       );
     }
   }
@@ -118,9 +117,7 @@ export function SessionOverlaysWorkspace({
       setNotice("Pinned text removed from the customer video.");
     } catch (saveError) {
       setFormError(
-        saveError instanceof Error
-          ? saveError.message
-          : "Pinned text could not be removed.",
+        normalizeUserFacingError(saveError, "Pinned text could not be removed."),
       );
     }
   }

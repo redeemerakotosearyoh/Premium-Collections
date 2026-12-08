@@ -40,8 +40,12 @@ import {
 } from "./pushEndpointValidation.js";
 
 const currentDirectory = dirname(fileURLToPath(import.meta.url));
+const envFilePath = resolve(
+  currentDirectory,
+  process.env.NODE_ENV === "staging" ? "../.env.staging" : "../.env",
+);
 dotenv.config({
-  path: resolve(currentDirectory, "../.env"),
+  path: envFilePath,
   override: false,
 });
 
@@ -213,7 +217,7 @@ export function createApp({
       },
     );
   const recentErrors = [];
-  const messageRateLimits = new Map();
+  const customerInteractionRateLimits = new Map();
   const dashboardAuthRateLimits = new Map();
   const cleanupPreviews = new Map();
   const pushBroadcastCooldowns = new Map();
@@ -393,7 +397,7 @@ export function createApp({
       response.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
       response.set(
         "Content-Security-Policy",
-        "default-src 'self'; base-uri 'self'; object-src 'none'; frame-src 'self' https://www.youtube-nocookie.com https://www.youtube.com; frame-ancestors 'none'; img-src 'self' data: https://i.ytimg.com; media-src 'self' https://*.googlevideo.com; script-src 'self' https://www.youtube.com; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' https://*.supabase.co; worker-src 'self'; manifest-src 'self'",
+        "default-src 'self'; base-uri 'self'; object-src 'none'; frame-src 'self' https://www.youtube-nocookie.com https://www.youtube.com; frame-ancestors 'none'; img-src 'self' data: https://i.ytimg.com; media-src 'self' https://*.googlevideo.com; script-src 'self' https://www.youtube.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://*.supabase.co; worker-src 'self'; manifest-src 'self'",
       );
     }
     next();
@@ -992,16 +996,28 @@ export function createApp({
 
     const mutation = await runLiveStateMutation(async () => {
       const connection = await getLiveRoomStore().getYouTubeConnection();
-      if (
-        !connection ||
-        connection.videoId !== videoId ||
-        (connectionGeneration !== undefined &&
-          (connection.connectionGeneration ?? 1) !== connectionGeneration)
-      ) {
+      const verifiedAt =
+        typeof connection?.verifiedAt === "string"
+          ? Date.parse(connection.verifiedAt)
+          : Number.NaN;
+      const connectionIsVerified =
+        connection?.status === "live" &&
+        Number.isFinite(verifiedAt) &&
+        verifiedAt >= Date.now() - 5 * 60_000;
+      const connectionMatches =
+        connection &&
+        connection.videoId === videoId &&
+        (connection.connectionGeneration ?? 1) === connectionGeneration;
+      if (!connectionMatches || !connectionIsVerified) {
         return {
           statusCode: 202,
           accepted: false,
           stale: true,
+          reason: !connection
+            ? "connection-unavailable"
+            : !connectionIsVerified
+              ? "connection-unverified"
+              : "connection-changed",
           session: await getCustomerFacingLiveSession(undefined, connection),
         };
       }
@@ -1047,12 +1063,14 @@ export function createApp({
       } catch (error) {
         if (
           error instanceof Error &&
-          error.message === "The YouTube connection changed."
+          (error.message === "The YouTube connection changed." ||
+            error.supabaseCode === "P0001")
         ) {
           return {
             statusCode: 202,
             accepted: false,
             stale: true,
+            reason: "connection-changed",
             session: await getCustomerFacingLiveSession(),
           };
         }
@@ -1068,53 +1086,20 @@ export function createApp({
     publishLiveSession(mutation.session);
     response.status(mutation.statusCode ?? 200).json({
       accepted: mutation.accepted,
+      ...(mutation.stale === true
+        ? { stale: true, reason: mutation.reason }
+        : {}),
       session: mutation.session,
     });
   });
 
   app.post(
     ["/api/live-room/session/pause", "/api/live-room/session/resume"],
-    async (request, response) => {
-      const claims = getDashboardClaims(request, signingSecret);
-      if (!claims) {
-        response.status(401).json({ error: "Dashboard authentication is required." });
-        return;
-      }
-
-      const updatedBy = getDashboardRole(claims.sub, businessSubject);
-      const updatedByIdentity = getDashboardIdentity(
-        claims.sub,
-        businessSubject,
-        expectedBusinessUsername,
-        developerUsername,
-      );
-      const isPaused = request.path.endsWith("/pause");
-      const mutation = await runLiveStateMutation(async () => {
-        const store = getLiveRoomStore();
-        const currentSession = await store.getLiveSession();
-        if (currentSession.status !== "live") {
-          return {
-            error: "Start the Premium Collections live before changing its pause state.",
-          };
-        }
-        return store.setLiveSessionPaused(isPaused, updatedBy, updatedByIdentity);
-      });
-      if ("error" in mutation) {
-        response.status(409).json({
-          error: mutation.error,
-        });
-        return;
-      }
-      const customerSession = await getCustomerFacingLiveSession(
-        mutation.session,
-      );
-      if (mutation.changed) {
-        publishLiveSession(customerSession);
-        publishLiveOperations();
-      }
-      response.json({
-        session: customerSession,
-        changed: mutation.changed,
+    (_request, response) => {
+      response.status(410).json({
+        code: "LIVE_PLAYBACK_PAUSE_REMOVED",
+        error:
+          "Application playback pause has been removed. The YouTube livestream remains continuously active.",
       });
     },
   );
@@ -1780,15 +1765,7 @@ export function createApp({
           customer.id,
           clientId,
         );
-      if (session.isPaused && !hasActivePresence) {
-        response.status(409).json({
-          code: "LIVE_SESSION_PAUSED",
-          error:
-            "The Premium Collections session is paused. New viewers can join when it resumes.",
-        });
-        return;
-      }
-      if (!session.isPaused && !hasActivePresence) {
+      if (!hasActivePresence) {
         const customerFacingSession =
           await getCustomerFacingLiveSession(session);
         if (customerFacingSession.entryVerification !== "youtube-confirmed") {
@@ -2144,12 +2121,16 @@ export function createApp({
     if (
       actorRole === "customer" &&
       !isMessageRetry &&
-      !allowCustomerMessage(request, customer?.id)
+      !allowCustomerInteraction(request, customer?.id, "comment")
     ) {
       respondRateLimited(
         response,
         "Please wait a moment before sending another comment.",
-        getCustomerMessageRetryAfterSeconds(request, customer?.id),
+        getCustomerInteractionRetryAfterSeconds(
+          request,
+          customer?.id,
+          "comment",
+        ),
       );
       return;
     }
@@ -2212,11 +2193,18 @@ export function createApp({
       });
       return;
     }
-    if (actorRole === "customer" && !allowCustomerMessage(request, customer?.id)) {
+    if (
+      actorRole === "customer" &&
+      !allowCustomerInteraction(request, customer?.id, "reaction")
+    ) {
       respondRateLimited(
         response,
         "Please wait a moment before sending another reaction.",
-        getCustomerMessageRetryAfterSeconds(request, customer?.id),
+        getCustomerInteractionRetryAfterSeconds(
+          request,
+          customer?.id,
+          "reaction",
+        ),
       );
       return;
     }
@@ -3272,12 +3260,19 @@ export function createApp({
   }
 
   app.use((error, request, response, next) => {
+    const supabaseDiagnostic =
+      error instanceof SupabaseRestError
+        ? error.getDiagnosticMetadata()
+        : null;
     console.error(
       "Backend request failed.",
       request.method,
       request.path,
       error instanceof Error ? error.name : "UnknownError",
     );
+    if (supabaseDiagnostic) {
+      console.error("Supabase REST diagnostic.", supabaseDiagnostic);
+    }
     if (error instanceof Error && error.stack) {
       console.error(error.stack);
     }
@@ -3286,6 +3281,7 @@ export function createApp({
       path: request.path,
       errorName: error instanceof Error ? error.name : "UnknownError",
       occurredAt: new Date().toISOString(),
+      ...(supabaseDiagnostic ? { supabaseError: supabaseDiagnostic } : {}),
     });
     recentErrors.length = Math.min(recentErrors.length, 20);
     if (response.headersSent) {
@@ -3418,10 +3414,14 @@ export function createApp({
       sessionOverride ?? (await store.getLiveSession());
     const connection = connectionOverride ?? (await store.getYouTubeConnection());
     let playbackStatus = "unknown";
-    if (session.videoId) {
+    const readinessVideoId =
+      session.status === "live"
+        ? session.videoId
+        : connection?.videoId ?? null;
+    if (readinessVideoId) {
       playbackStatus =
         await getYouTubeReadinessStatus(
-          session.videoId,
+          readinessVideoId,
           connection?.connectionGeneration ?? 1,
           session.status === "live" ? session.sessionId : null,
         );
@@ -3620,33 +3620,29 @@ export function createApp({
     if (claims || session.status !== "live") {
       return false;
     }
-    if (session.isPaused) {
-      response.status(409).json({
-        code: "LIVE_SESSION_PAUSED",
-        error:
-          "The Premium Collections session is paused. Customer comments, reactions, and likes are temporarily unavailable.",
-      });
-      return true;
-    }
     return false;
   }
 
-  function allowCustomerMessage(request, customerId) {
+  function allowCustomerInteraction(request, customerId, interaction) {
     const key = customerId ?? request.ip ?? "unknown-customer";
     const now = Date.now();
-    const recent = messageRateLimits.get(key) ?? { lastAt: 0, times: [] };
+    const recent = customerInteractionRateLimits.get(key) ?? {
+      lastAtByInteraction: {},
+      times: [],
+    };
     recent.times = recent.times.filter((timestamp) => now - timestamp < 60_000);
-    if (now - recent.lastAt < 800 || recent.times.length >= 30) {
-      messageRateLimits.set(key, recent);
+    const lastAt = recent.lastAtByInteraction[interaction] ?? 0;
+    if (now - lastAt < 800 || recent.times.length >= 30) {
+      customerInteractionRateLimits.set(key, recent);
       return false;
     }
-    recent.lastAt = now;
+    recent.lastAtByInteraction[interaction] = now;
     recent.times.push(now);
-    messageRateLimits.set(key, recent);
-    if (messageRateLimits.size > 2000) {
-      for (const [storedKey, entry] of messageRateLimits) {
+    customerInteractionRateLimits.set(key, recent);
+    if (customerInteractionRateLimits.size > 2000) {
+      for (const [storedKey, entry] of customerInteractionRateLimits) {
         if (entry.times.every((timestamp) => now - timestamp > 60_000)) {
-          messageRateLimits.delete(storedKey);
+          customerInteractionRateLimits.delete(storedKey);
         }
       }
     }
@@ -3737,18 +3733,23 @@ export function createApp({
     );
   }
 
-  function getCustomerMessageRetryAfterSeconds(request, customerId) {
+  function getCustomerInteractionRetryAfterSeconds(
+    request,
+    customerId,
+    interaction,
+  ) {
     const key = customerId ?? request.ip ?? "unknown-customer";
-    const recent = messageRateLimits.get(key);
+    const recent = customerInteractionRateLimits.get(key);
     if (!recent) {
       return 1;
     }
 
     const now = Date.now();
-    if (now - recent.lastAt < 800) {
+    const lastAt = recent.lastAtByInteraction[interaction] ?? 0;
+    if (now - lastAt < 800) {
       return Math.max(
         1,
-        Math.ceil((recent.lastAt + 800 - now) / 1000),
+        Math.ceil((lastAt + 800 - now) / 1000),
       );
     }
     const earliest = recent.times[0] ?? now;

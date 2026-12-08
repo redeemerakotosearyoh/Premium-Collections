@@ -3,14 +3,20 @@ import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
 import bcrypt from "bcryptjs";
-import { PushSubscriptionStore } from "../src/pushSubscriptionStore.js";
+import { LocalCustomerIdentityStore } from "../src/localCustomerIdentityStore.js";
+import {
+  PushSubscriptionOwnershipError,
+  PushSubscriptionStore,
+} from "../src/pushSubscriptionStore.js";
+import { SharedLiveOperationsStore } from "../src/sharedLiveOperationsStore.js";
 import {
   createPushNotificationWorker,
   processPendingPushNotificationDeliveries,
   sendLiveSessionNotifications,
+  sendPushBroadcast,
 } from "../src/pushNotifications.js";
 import { createApp } from "../src/server.js";
 
@@ -62,12 +68,179 @@ test("one session delivers to each intended customer device only once", async (t
   assert.equal(repeated.duplicate, true);
   assert.equal(repeated.sent, 0);
   assert.equal(delivered.length, 2);
-  assert.equal(delivered[0].title, "Premium Collections is live now!");
-  assert.equal(delivered[0].body, "Join now and enjoy live shopping.");
+  assert.equal(delivered[0].title, "We're live on Premium Collections!");
+  assert.equal(delivered[0].body, "Tap to join the live shopping session.");
   assert.equal(new Set(delivered.map((entry) => entry.endpoint)).size, 2);
   assert.equal(new Set(delivered.map((entry) => entry.tag)).size, 1);
   assert.equal(new Set(delivered.map((entry) => entry.topic)).size, 1);
   assert.equal((await store.getDeliverySummary()).deliveredNotifications, 2);
+});
+
+test("customer subscriptions are owner-scoped and can be paged without duplicates", async (t) => {
+  const store = await createStore(t);
+  const ownerId = randomUUID();
+  const otherCustomerId = randomUUID();
+  const firstSubscription = createSubscription("owned-device");
+  const secondSubscription = createSubscription("second-owned-device");
+
+  await store.upsert(firstSubscription, ownerId);
+  await store.upsert(firstSubscription, ownerId);
+  await store.upsert(secondSubscription, ownerId);
+  assert.equal(await store.hasSubscription(firstSubscription.endpoint, ownerId), true);
+  assert.equal(
+    await store.hasSubscription(firstSubscription.endpoint, otherCustomerId),
+    false,
+  );
+  await assert.rejects(
+    store.upsert(firstSubscription, otherCustomerId),
+    PushSubscriptionOwnershipError,
+  );
+  assert.equal(
+    await store.remove(firstSubscription.endpoint, otherCustomerId),
+    false,
+  );
+  assert.equal(await store.hasSubscription(firstSubscription.endpoint, ownerId), true);
+
+  const firstPage = await store.listPage({ limit: 1 });
+  const secondPage = await store.listPage({
+    afterCursor: firstPage[0].cursor,
+    limit: 1,
+  });
+  assert.equal(firstPage.length, 1);
+  assert.equal(secondPage.length, 1);
+  assert.notEqual(firstPage[0].cursor, secondPage[0].cursor);
+  assert.equal(await store.remove(firstSubscription.endpoint, ownerId), true);
+  assert.equal(await store.hasSubscription(firstSubscription.endpoint, ownerId), false);
+});
+
+test("Developer broadcasts page recipients, retry transient provider failures, and bound concurrency", async () => {
+  const subscriptions = Array.from({ length: 53 }, (_, index) =>
+    createSubscription(`batch-device-${index}`),
+  )
+    .map((subscription) => ({
+      cursor: createHash("sha256")
+        .update(subscription.endpoint)
+        .digest("hex"),
+      subscription,
+    }))
+    .sort((left, right) => left.cursor.localeCompare(right.cursor));
+  const attempts = new Map();
+  const sentTopics = new Set();
+  let maxConcurrentSends = 0;
+  let activeSends = 0;
+  let pageCount = 0;
+  const store = {
+    async listPage({ afterCursor, limit }) {
+      pageCount += 1;
+      assert.equal(limit, 25);
+      return subscriptions
+        .filter((entry) => afterCursor === null || entry.cursor > afterCursor)
+        .slice(0, limit);
+    },
+    async markExpired() {
+      assert.fail("No subscription should expire in this test.");
+    },
+  };
+  const transientEndpoint = subscriptions[12].subscription.endpoint;
+  const result = await sendPushBroadcast({
+    ...vapidOptions,
+    body: "A new collection is here.",
+    requestId: randomUUID(),
+    store,
+    title: "New collection",
+    pushClient: {
+      setVapidDetails() {},
+      async sendNotification(subscription, payload, options) {
+        activeSends += 1;
+        maxConcurrentSends = Math.max(maxConcurrentSends, activeSends);
+        sentTopics.add(options.topic);
+        assert.match(JSON.parse(payload).tag, /^daavis-live-message-/);
+        const count = (attempts.get(subscription.endpoint) ?? 0) + 1;
+        attempts.set(subscription.endpoint, count);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        activeSends -= 1;
+        if (subscription.endpoint === transientEndpoint && count === 1) {
+          throw Object.assign(new Error("provider temporarily unavailable"), {
+            statusCode: 503,
+          });
+        }
+      },
+    },
+  });
+
+  assert.deepEqual(result, {
+    sent: 53,
+    failed: 0,
+    removedExpired: 0,
+    subscribed: 53,
+    duplicate: false,
+  });
+  assert.equal(pageCount, 3);
+  assert.equal(maxConcurrentSends <= 25, true);
+  assert.equal(attempts.get(transientEndpoint), 2);
+  assert.equal(sentTopics.size, 1);
+});
+
+test("Developer broadcast results distinguish accepted, failed, and expired subscriptions", async () => {
+  const subscriptions = [
+    createSubscription("accepted"),
+    createSubscription("permanently-rejected"),
+    createSubscription("expired"),
+  ].map((subscription) => ({
+    cursor: createHash("sha256")
+      .update(subscription.endpoint)
+      .digest("hex"),
+    subscription,
+  })).sort((left, right) => left.cursor.localeCompare(right.cursor));
+  const expiredEndpoints = [];
+  const providerAttempts = new Map();
+  const store = {
+    async listPage() {
+      return subscriptions;
+    },
+    async markExpired(endpoint) {
+      expiredEndpoints.push(endpoint);
+    },
+  };
+  const result = await sendPushBroadcast({
+    ...vapidOptions,
+    body: "Join the live shopping session.",
+    requestId: randomUUID(),
+    store,
+    title: "We are live",
+    pushClient: {
+      setVapidDetails() {},
+      async sendNotification(subscription) {
+        providerAttempts.set(
+          subscription.endpoint,
+          (providerAttempts.get(subscription.endpoint) ?? 0) + 1,
+        );
+        if (subscription.endpoint.includes("permanently-rejected")) {
+          throw Object.assign(new Error("invalid payload"), { statusCode: 400 });
+        }
+        if (subscription.endpoint.endsWith("/expired-token")) {
+          throw Object.assign(new Error("subscription expired"), { statusCode: 410 });
+        }
+      },
+    },
+  });
+
+  assert.deepEqual(result, {
+    sent: 1,
+    failed: 1,
+    removedExpired: 1,
+    subscribed: 3,
+    duplicate: false,
+  });
+  assert.equal(expiredEndpoints.length, 1);
+  assert.equal(
+    providerAttempts.get("https://fcm.googleapis.com/fcm/send/permanently-rejected-token"),
+    1,
+  );
+  assert.equal(
+    providerAttempts.get("https://fcm.googleapis.com/fcm/send/expired-token"),
+    1,
+  );
 });
 
 test("partial delivery keeps successes and retries only the transient failure", async (t) => {
@@ -421,8 +594,276 @@ test("delivery claiming and push diagnostics are not exposed without authorizati
   assert.equal(diagnostics.status, 401);
 });
 
+test("subscription endpoints enforce customer ownership and Developer broadcasts are idempotent", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "daavis-push-routes-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const encryptionKey = randomBytes(32).toString("base64");
+  const pushStore = new PushSubscriptionStore({
+    encryptionKey,
+    filePath: join(directory, "subscriptions.enc"),
+  });
+  const identities = new LocalCustomerIdentityStore(
+    join(directory, "customers.json"),
+  );
+  const operationsStore = new SharedLiveOperationsStore({
+    filePath: join(directory, "operations.json"),
+  });
+  const delivered = [];
+  const ownerPassword = "owner-test-password";
+  const developerPassword = "developer-test-password";
+  const env = {
+    NODE_ENV: "test",
+    DEV_AUTH_USERNAME: "owner",
+    DEV_AUTH_PASSWORD_HASH: await bcrypt.hash(ownerPassword, 12),
+    DEV_ADMIN_USERNAME: "developer",
+    DEV_ADMIN_PASSWORD_HASH: await bcrypt.hash(developerPassword, 12),
+    DEV_SESSION_SECRET: "test-session-secret-with-at-least-32-characters",
+    APP_PUBLIC_ORIGIN: "https://daavis.example",
+    VAPID_PUBLIC_KEY: "test-public-key",
+    VAPID_PRIVATE_KEY: "test-private-key",
+    VAPID_SUBJECT: "mailto:test@example.invalid",
+  };
+  const app = createApp({
+    env,
+    customerIdentityStore: identities,
+    sharedLiveOperationsStore: operationsStore,
+    pushSubscriptionStore: pushStore,
+    pushClient: {
+      setVapidDetails() {},
+      async sendNotification(subscription, payload, options) {
+        delivered.push({
+          endpoint: subscription.endpoint,
+          payload: JSON.parse(payload),
+          topic: options.topic,
+        });
+      },
+    },
+  });
+  const server = app.listen(0, "127.0.0.1");
+  t.after(async () => {
+    await app.locals.shutdown?.();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const firstCustomer = await registerCustomer(origin, "@Aster");
+  const secondCustomer = await registerCustomer(origin, "@Kofi");
+  const subscription = createSubscription("route-owned-device");
+  const saved = await fetch(`${origin}/api/push/subscriptions`, {
+    method: "POST",
+    headers: {
+      Cookie: firstCustomer.cookie,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ subscription }),
+  });
+  assert.equal(saved.status, 201);
+
+  const ownershipCheck = await fetch(
+    `${origin}/api/push/subscriptions/check`,
+    {
+      method: "POST",
+      headers: {
+        Cookie: firstCustomer.cookie,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ endpoint: subscription.endpoint }),
+    },
+  );
+  assert.deepEqual(await ownershipCheck.json(), { registered: true });
+  const otherCustomerCheck = await fetch(
+    `${origin}/api/push/subscriptions/check`,
+    {
+      method: "POST",
+      headers: {
+        Cookie: secondCustomer.cookie,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ endpoint: subscription.endpoint }),
+    },
+  );
+  assert.deepEqual(await otherCustomerCheck.json(), { registered: false });
+
+  const stolenSubscription = await fetch(`${origin}/api/push/subscriptions`, {
+    method: "POST",
+    headers: {
+      Cookie: secondCustomer.cookie,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ subscription }),
+  });
+  assert.equal(stolenSubscription.status, 409);
+  const wrongCustomerDelete = await fetch(`${origin}/api/push/subscriptions`, {
+    method: "DELETE",
+    headers: {
+      Cookie: secondCustomer.cookie,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ endpoint: subscription.endpoint }),
+  });
+  assert.equal(wrongCustomerDelete.status, 200);
+  assert.equal(
+    await pushStore.hasSubscription(
+      subscription.endpoint,
+      firstCustomer.customer.id,
+    ),
+    true,
+  );
+
+  const noIdentityWrite = await fetch(`${origin}/api/push/subscriptions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ subscription: createSubscription("anonymous-device") }),
+  });
+  assert.equal(noIdentityWrite.status, 401);
+  const publicKeyResponse = await fetch(`${origin}/api/push/public-key`);
+  assert.deepEqual(await publicKeyResponse.json(), {
+    publicKey: "test-public-key",
+  });
+
+  const ownerToken = await login(
+    origin,
+    "/api/dev-auth/login",
+    env.DEV_AUTH_USERNAME,
+    ownerPassword,
+  );
+  const developerToken = await login(
+    origin,
+    "/api/dev-admin/login",
+    env.DEV_ADMIN_USERNAME,
+    developerPassword,
+  );
+  const requestId = randomUUID();
+  const broadcastBody = {
+    confirm: true,
+    requestId,
+    title: "Daavi is live",
+    body: "Join the new collection.",
+  };
+  const customerBroadcast = await fetch(
+    `${origin}/api/dev-admin/push/broadcast`,
+    {
+      method: "POST",
+      headers: {
+        Cookie: firstCustomer.cookie,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(broadcastBody),
+    },
+  );
+  assert.equal(customerBroadcast.status, 401);
+  const ownerBroadcast = await fetch(
+    `${origin}/api/dev-admin/push/broadcast`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(broadcastBody),
+    },
+  );
+  assert.equal(ownerBroadcast.status, 401);
+  const emptyBroadcast = await fetch(
+    `${origin}/api/dev-admin/push/broadcast`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${developerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ ...broadcastBody, requestId: randomUUID(), body: " " }),
+    },
+  );
+  assert.equal(emptyBroadcast.status, 400);
+  const oversizedBroadcast = await fetch(
+    `${origin}/api/dev-admin/push/broadcast`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${developerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        ...broadcastBody,
+        requestId: randomUUID(),
+        body: "a".repeat(181),
+      }),
+    },
+  );
+  assert.equal(oversizedBroadcast.status, 400);
+
+  const firstBroadcast = await fetch(
+    `${origin}/api/dev-admin/push/broadcast`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${developerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(broadcastBody),
+    },
+  );
+  assert.equal(firstBroadcast.status, 200);
+  assert.equal((await firstBroadcast.json()).sent, 1);
+  const duplicateBroadcast = await fetch(
+    `${origin}/api/dev-admin/push/broadcast`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${developerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(broadcastBody),
+    },
+  );
+  assert.equal(duplicateBroadcast.status, 200);
+  assert.equal((await duplicateBroadcast.json()).duplicate, true);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].payload.tag, `daavis-live-message-${requestId}`);
+  assert.equal(delivered[0].payload.title, broadcastBody.title);
+  assert.equal(delivered[0].topic.length, 32);
+
+  const conflictingRequestId = await fetch(
+    `${origin}/api/dev-admin/push/broadcast`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${developerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ ...broadcastBody, body: "Different message." }),
+    },
+  );
+  assert.equal(conflictingRequestId.status, 409);
+});
+
 async function createStore(t) {
   return (await createStoreContext(t)).store;
+}
+
+async function registerCustomer(origin, tiktokName) {
+  const response = await fetch(`${origin}/api/customer/identity`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tiktokName }),
+  });
+  assert.equal(response.status, 201);
+  const payload = await response.json();
+  return {
+    customer: payload.customer,
+    cookie: response.headers.get("set-cookie").split(";")[0],
+  };
+}
+
+async function login(origin, path, username, password) {
+  const response = await fetch(`${origin}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+  assert.equal(response.status, 200);
+  return (await response.json()).token;
 }
 
 async function createStoreContext(t) {

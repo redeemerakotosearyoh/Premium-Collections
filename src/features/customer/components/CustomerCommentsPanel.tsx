@@ -11,6 +11,7 @@ import {
   useState,
   type FormEvent,
 } from "react";
+import { normalizeUserFacingError } from "../../../shared/userFacingError.js";
 import { Badge } from "../../../components/ui/Badge";
 import { Button } from "../../../components/ui/Button";
 import giftIcon from "../../../assets/reference-gift-icon.png";
@@ -29,7 +30,10 @@ type CustomerCommentsPanelBaseProps = {
   shareControl?: ReactNode;
   identityLabel?: string;
   previewLabel?: string;
-  onSendComment: (message: string) => boolean | Promise<boolean>;
+  onSendComment: (
+    message: string,
+    requestId: string,
+  ) => boolean | Promise<boolean>;
   reactions: LiveReaction[];
   hasOlderComments?: boolean;
   isLoadingOlderComments?: boolean;
@@ -78,6 +82,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const pendingCommentRequestIdsRef = useRef(new Map<string, string>());
   const [removingCommentId, setRemovingCommentId] = useState<string | null>(
     null,
   );
@@ -146,12 +151,17 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
     setActionNotice(null);
     setIsSending(true);
     try {
-      if (await onSendComment(message)) {
+      const requestId =
+        pendingCommentRequestIdsRef.current.get(message) ??
+        crypto.randomUUID();
+      pendingCommentRequestIdsRef.current.set(message, requestId);
+      if (await onSendComment(message, requestId)) {
         setMessage("");
+        pendingCommentRequestIdsRef.current.delete(message);
       }
     } catch (error) {
       setActionError(
-        error instanceof Error ? error.message : "Your comment could not be sent.",
+        normalizeUserFacingError(error, "Your comment could not be sent."),
       );
     } finally {
       setIsSending(false);
@@ -180,7 +190,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
       await onRemoveComment(commentId);
     } catch (error) {
       setActionError(
-        error instanceof Error ? error.message : "The comment could not be removed.",
+        normalizeUserFacingError(error, "The comment could not be removed."),
       );
     } finally {
       setRemovingCommentId(null);

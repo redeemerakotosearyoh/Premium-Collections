@@ -84,7 +84,7 @@ export function LiveAudiencePanel({
                 Viewers
               </h2>
               <p className="mt-0.5 text-[0.68rem] text-white/65">
-                Ranked by reactions this session
+                Ranked by likes this session
               </p>
             </div>
             <button
@@ -110,7 +110,7 @@ export function LiveAudiencePanel({
                   className={`flex items-center gap-2 rounded-xl px-2.5 py-2 ${
                     viewer.rank === 1 ? "bg-amber-300/10" : "bg-white/[0.04]"
                   }`}
-                  key={`${viewer.rank}:${viewer.displayName}`}
+                  key={`${viewer.rank}:${viewer.actorRole}:${viewer.displayName}`}
                 >
                   <span
                     aria-label={viewer.rank === 1 ? "Number one viewer" : `Rank ${viewer.rank}`}
@@ -125,9 +125,17 @@ export function LiveAudiencePanel({
                   <span className="min-w-0 flex-1 truncate text-sm font-medium text-white">
                     {viewer.displayName}
                   </span>
-                  <span className="shrink-0 text-[0.68rem] text-white/65">
-                    {viewer.reactionCount.toLocaleString()} reactions
-                  </span>
+                  {viewer.actorRole !== "customer" ? (
+                    <span className="shrink-0 rounded-full bg-white/10 px-2 py-1 text-[0.62rem] text-white/75">
+                      {viewer.actorRole === "business-owner"
+                        ? "Owner"
+                        : "Developer"}
+                    </span>
+                  ) : (
+                    <span className="shrink-0 text-[0.68rem] text-white/65">
+                      {viewer.likeCount.toLocaleString()} likes
+                    </span>
+                  )}
                 </li>
               ))}
             </ol>

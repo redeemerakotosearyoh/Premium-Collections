@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
 import type {
   SharedCustomerModeration,
   SharedLiveViewer,
@@ -81,7 +82,9 @@ export function LiveViewerModerationWorkspace({
     const moderationById = new Map(
       moderation.map((record) => [record.customerId, record]),
     );
-    return activeViewers.map((viewer): IdentifiedViewer => {
+    return activeViewers
+      .filter((viewer) => viewer.actorRole === "customer")
+      .map((viewer): IdentifiedViewer => {
       const record = viewer.customerId
         ? moderationById.get(viewer.customerId)
         : undefined;
@@ -94,7 +97,7 @@ export function LiveViewerModerationWorkspace({
         mutedUntil: record?.mutedUntil ?? null,
         isBlocked: record?.isBlocked ?? false,
       };
-    });
+      });
   }, [activeViewers, moderation, now]);
 
   async function toggleModeration(
@@ -120,9 +123,10 @@ export function LiveViewerModerationWorkspace({
       setNotice(enabled ? `${action === "mute" ? "Muted" : "Blocked"} ${viewer.displayName}.` : `${action === "mute" ? "Unmuted" : "Unblocked"} ${viewer.displayName}.`);
     } catch (requestError) {
       setActionError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Viewer moderation could not be updated.",
+        normalizeUserFacingError(
+          requestError,
+          "Viewer moderation could not be updated.",
+        ),
       );
     }
   }

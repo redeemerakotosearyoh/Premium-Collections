@@ -23,21 +23,21 @@ export function getYouTubePlaybackMessage(
 ): string {
   switch (status) {
     case "checking":
-      return "Loading the YouTube player.";
+      return "Connecting to the live stream…";
     case "ready":
-      return "YouTube video is ready. Start it in the player.";
+      return "Preparing the live video…";
     case "playing":
-      return "The YouTube video is playing.";
+      return "The live stream is playing.";
     case "paused":
-      return "The YouTube video is paused.";
+      return "Resuming the live stream.";
     case "buffering":
-      return "YouTube is buffering or reconnecting.";
+      return "Loading the live stream…";
     case "ended":
-      return "The YouTube broadcast ended.";
+      return "This live stream has ended.";
     case "unavailable":
-      return "This YouTube video is private, unavailable, or does not allow embedding.";
+      return "The video is temporarily unavailable. Please try again.";
     case "error":
-      return "The YouTube video could not be verified. Reload the player or check the broadcast link.";
+      return "We couldn't reconnect to the video. Please try again shortly.";
   }
 }
 
@@ -52,7 +52,7 @@ export function getYouTubePlaybackLabel(
     case "playing":
       return "PLAYING";
     case "paused":
-      return "PAUSED";
+      return "RESUMING LIVE";
     case "buffering":
       return "BUFFERING";
     case "ended":

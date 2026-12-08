@@ -59,6 +59,7 @@
 
 html {
   min-height: 100%;
+  min-height: 100svh;
   background: var(--dl-canvas);
   overflow-x: clip;
 }
@@ -68,6 +69,7 @@ body {
   min-width: 0;
   max-width: 100%;
   min-height: 100vh;
+  min-height: 100svh;
   margin: 0;
   color: var(--dl-primary-text);
   background: var(--dl-canvas);
@@ -79,6 +81,9 @@ body {
   width: 100%;
   min-width: 0;
   max-width: 100%;
+  min-height: 100%;
+  min-height: 100svh;
+  background: var(--dl-canvas);
   overflow-x: clip;
 }
 
@@ -188,7 +193,13 @@ body {
 }
 
 .customer-welcome-entry-form {
+  position: relative;
+  border-radius: 1rem;
   gap: 1rem;
+  box-shadow:
+    0 0 0 1px rgb(184 230 92 / 18%),
+    0 0 12px rgb(233 184 30 / 11%),
+    0 0 18px rgb(232 169 193 / 10%);
 }
 
 .customer-welcome-entry-form__instruction {
@@ -235,6 +246,18 @@ body {
   border-color: #8ebc3f;
   outline: none;
   box-shadow: 0 0 0 3px rgb(142 188 63 / 22%);
+}
+
+.customer-welcome-entry-form input,
+.customer-welcome-entry-form button {
+  scroll-margin-block: max(1rem, env(safe-area-inset-bottom, 0px));
+}
+
+.customer-session-home__identity-strip {
+  box-shadow:
+    0 0 0 1px rgb(184 230 92 / 18%),
+    0 0 12px rgb(233 184 30 / 11%),
+    0 0 16px rgb(232 169 193 / 10%);
 }
 
 .customer-welcome-entry-form button {
@@ -356,6 +379,46 @@ body {
   .customer-welcome-entry-form input,
   .customer-welcome-entry-form button {
     transition: none;
+  }
+}
+
+@media (max-height: 53.125rem) {
+  .customer-welcome-layout {
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    padding-block: 0.5rem;
+  }
+
+  .customer-welcome-portrait {
+    width: min(48vw, 13rem);
+  }
+
+  .customer-welcome-fashion {
+    width: min(70vw, 20rem);
+    height: min(22svh, 14rem);
+  }
+}
+
+@media (max-height: 37.5rem) {
+  .customer-welcome-portrait {
+    width: min(42vw, 8rem);
+  }
+
+  .customer-welcome-fashion {
+    width: min(68vw, 15rem);
+    height: min(18svh, 7rem);
+  }
+
+  .customer-welcome-footer {
+    padding-block: 0.5rem;
+  }
+
+  .customer-welcome-footer nav {
+    gap: 0.25rem;
+  }
+
+  .customer-welcome-footer nav a {
+    min-height: 2rem;
+    padding-inline: 0.25rem;
   }
 }
 
@@ -5559,7 +5622,11 @@ button.live-room-profile__likes:disabled {
     calc(var(--live-viewport-height, 100svh) * 0.5625),
     32.625rem
   );
-  --live-room-block-size: var(--live-viewport-height, 100svh);
+  --live-room-block-size: min(
+    var(--live-viewport-height, 100svh),
+    58rem,
+    calc(177.77778vw)
+  );
 }
 
 .customer-live-main {
@@ -7359,4 +7426,59 @@ button.live-room-profile__likes:disabled {
 .live-interaction-bar {
   column-gap: 0.625rem;
   row-gap: 0.5rem;
+}
+
+.live-like-guidance-anchor {
+  position: relative;
+}
+
+.live-like-guidance {
+  position: absolute;
+  z-index: 110;
+  top: calc(100% + 0.65rem);
+  left: 0;
+  display: flex;
+  width: max-content;
+  max-width: min(15rem, calc(100vw - 1.5rem));
+  align-items: center;
+  gap: 0.55rem;
+  border: 1px solid rgb(23 23 23 / 10%);
+  border-radius: 0.8rem;
+  padding: 0.6rem 0.7rem;
+  color: #171717;
+  background: #f8f6f0;
+  box-shadow: 0 0.7rem 1.8rem rgb(0 0 0 / 28%);
+  font-size: 0.72rem;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.live-like-guidance__arrow {
+  position: absolute;
+  top: -0.36rem;
+  left: 1.25rem;
+  width: 0.62rem;
+  height: 0.62rem;
+  transform: rotate(45deg);
+  border-top: 1px solid rgb(23 23 23 / 10%);
+  border-left: 1px solid rgb(23 23 23 / 10%);
+  background: #f8f6f0;
+}
+
+.live-like-guidance__dismiss {
+  flex: none;
+  border: 0;
+  padding: 0.15rem 0;
+  color: #555;
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.66rem;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.live-like-guidance__dismiss:focus-visible {
+  outline: 2px solid #171717;
+  outline-offset: 2px;
 }

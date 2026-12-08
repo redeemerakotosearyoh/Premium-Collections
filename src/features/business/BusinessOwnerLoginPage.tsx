@@ -1,9 +1,10 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Eye, EyeOff, LoaderCircle } from "lucide-react";
 import { NavigationBackButton } from "../../components/RoleAwareNavigation";
 import { Button } from "../../components/ui/Button";
 import { Input } from "../../components/ui/Input";
-import daavisOriginalPhoto from "../../assets/daavis-live-original-circular-photo.png";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
+import daavisOriginalPhoto from "../../assets/daavis-live-original-circular-photo.webp";
 import { BusinessAccessLock } from "./components/BusinessAccessLock";
 
 type LoginErrors = {
@@ -14,6 +15,7 @@ type LoginErrors = {
 type AuthenticationState =
   | "idle"
   | "loading"
+  | "preparing"
   | "invalid-credentials"
   | "error"
   | "authenticated";
@@ -26,7 +28,7 @@ export type BusinessOwnerAuthenticator = (credentials: {
 type BusinessOwnerLoginPageProps = {
   authenticate?: BusinessOwnerAuthenticator;
   notice?: string;
-  onAuthenticated?: () => void;
+  onAuthenticated?: (loadingDeadline: number) => void | Promise<void>;
   onBack: () => void;
   onNavigate: (path: string) => void;
 };
@@ -44,8 +46,10 @@ export function BusinessOwnerLoginPage({
   const [message, setMessage] = useState<string | null>(notice ?? null);
   const [authenticationState, setAuthenticationState] =
     useState<AuthenticationState>("idle");
+  const submissionInFlight = useRef(false);
   const isBusy =
     authenticationState === "loading" ||
+    authenticationState === "preparing" ||
     authenticationState === "authenticated";
 
   useEffect(() => {
@@ -57,22 +61,9 @@ export function BusinessOwnerLoginPage({
     };
   }, []);
 
-  useEffect(() => {
-    if (authenticationState !== "authenticated" || !onAuthenticated) {
-      return;
-    }
-
-    const reducedMotion = window.matchMedia(
-      "(prefers-reduced-motion: reduce)",
-    ).matches;
-    const timer = window.setTimeout(onAuthenticated, reducedMotion ? 0 : 500);
-
-    return () => window.clearTimeout(timer);
-  }, [authenticationState, onAuthenticated]);
-
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (isBusy) {
+    if (isBusy || submissionInFlight.current) {
       return;
     }
 
@@ -104,20 +95,38 @@ export function BusinessOwnerLoginPage({
       return;
     }
 
+    const loadingDeadline = Date.now() + 5_000;
     setAuthenticationState("loading");
+    submissionInFlight.current = true;
     try {
       const verified = await authenticate({
         username: username.trim(),
         password,
       });
-
       setPassword("");
-      setAuthenticationState(
-        verified ? "authenticated" : "invalid-credentials",
-      );
+      if (!verified) {
+        setAuthenticationState("invalid-credentials");
+        return;
+      }
+
+      setAuthenticationState("preparing");
+      await onAuthenticated?.(loadingDeadline);
+      setAuthenticationState("authenticated");
     } catch (error) {
-      console.error("Business owner sign-in request failed.", error);
+      console.error(
+        "Business owner sign-in or studio initialization failed.",
+        error instanceof Error ? error.name : "UnknownError",
+      );
+      setPassword("");
+      setMessage(
+        normalizeUserFacingError(
+          error,
+          "We couldn’t complete sign-in. Please try again.",
+        ),
+      );
       setAuthenticationState("error");
+    } finally {
+      submissionInFlight.current = false;
     }
   };
 
@@ -189,7 +198,10 @@ export function BusinessOwnerLoginPage({
             </div>
 
             <form
-              aria-busy={authenticationState === "loading"}
+              aria-busy={
+                authenticationState === "loading" ||
+                authenticationState === "preparing"
+              }
               className="grid gap-5"
               noValidate
               onSubmit={handleSubmit}
@@ -286,7 +298,7 @@ export function BusinessOwnerLoginPage({
                   className="rounded-control border border-error/20 bg-error-surface px-4 py-3 text-sm leading-6 text-error"
                   role="alert"
                 >
-                  We couldn&apos;t complete sign-in. Please try again.
+                    {message ?? "We couldn’t complete sign-in. Please try again."}
                 </p>
               )}
 
@@ -306,7 +318,8 @@ export function BusinessOwnerLoginPage({
                 disabled={isBusy}
                 type="submit"
               >
-                {authenticationState === "loading" && (
+                {(authenticationState === "loading" ||
+                  authenticationState === "preparing") && (
                   <LoaderCircle
                     aria-hidden="true"
                     className="animate-spin"
@@ -315,10 +328,17 @@ export function BusinessOwnerLoginPage({
                 )}
                 {authenticationState === "loading"
                   ? "Signing in…"
+                  : authenticationState === "preparing"
+                    ? "Preparing your live studio…"
                   : authenticationState === "authenticated"
                     ? "Access verified"
                     : "Sign In"}
               </Button>
+              {authenticationState === "preparing" && (
+                <p className="text-center text-sm text-secondary" role="status">
+                  Preparing your live studio…
+                </p>
+              )}
             </form>
 
             <p className="mt-6 flex items-start gap-2 border-t border-border pt-5 text-xs leading-5 text-muted">

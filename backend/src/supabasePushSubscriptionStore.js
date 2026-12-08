@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { PushSubscriptionCipher } from "./pushSubscriptionCipher.js";
+import { PushSubscriptionOwnershipError } from "./pushSubscriptionStore.js";
 import {
   isSupportedPushEndpoint,
   isValidPushSubscription,
@@ -53,10 +54,55 @@ export class SupabasePushSubscriptionStore {
     }
   }
 
+  async listPage({ afterCursor = null, limit = 25 } = {}) {
+    assertPageOptions(afterCursor, limit);
+    const query = {
+      select: "endpoint_sha256,encrypted_subscription",
+      expired_at: "is.null",
+      order: "endpoint_sha256.asc",
+      limit: String(limit),
+    };
+    if (afterCursor !== null) {
+      query.endpoint_sha256 = `gt.${afterCursor}`;
+    }
+    const rows = await this.#client.request("GET", "push_subscriptions", {
+      query,
+    });
+    if (!Array.isArray(rows)) {
+      throw new Error("Supabase returned invalid push-subscription records.");
+    }
+    return rows.map((row) => ({
+      cursor: row.endpoint_sha256,
+      subscription: this.#readSubscription(row),
+    }));
+  }
+
+  async hasSubscription(endpoint, customerId) {
+    assertValidEndpoint(endpoint);
+    if (!uuidPattern.test(customerId)) {
+      return false;
+    }
+    const rows = await this.#client.request("GET", "push_subscriptions", {
+      query: {
+        select: "customer_id",
+        endpoint_sha256: `eq.${hashEndpoint(endpoint)}`,
+        limit: "1",
+      },
+    });
+    if (!Array.isArray(rows) || rows.length > 1) {
+      throw new Error("Supabase returned invalid push-subscription ownership.");
+    }
+    return rows[0]?.customer_id === customerId;
+  }
+
   async upsert(subscription, customerId = null) {
     assertValidSubscription(subscription);
     if (customerId !== null && !uuidPattern.test(customerId)) {
       throw new Error("The push-subscription customer ID is invalid.");
+    }
+    if (customerId !== null) {
+      await this.#upsertOwnedSubscription(subscription, customerId);
+      return;
     }
     await this.#client.request("POST", "push_subscriptions", {
       query: { on_conflict: "endpoint_sha256" },
@@ -68,14 +114,23 @@ export class SupabasePushSubscriptionStore {
         last_failure_code: null,
         updated_at: new Date().toISOString(),
       },
-      prefer: "resolution=merge-duplicates,return=minimal",
+      prefer: "resolution=ignore-duplicates,return=minimal",
     });
   }
 
-  async remove(endpoint) {
+  async remove(endpoint, customerId = null) {
     assertValidEndpoint(endpoint);
+    if (customerId !== null && !uuidPattern.test(customerId)) {
+      throw new Error("The push-subscription customer ID is invalid.");
+    }
+    const query = {
+      endpoint_sha256: `eq.${hashEndpoint(endpoint)}`,
+    };
+    if (customerId !== null) {
+      query.customer_id = `eq.${customerId}`;
+    }
     await this.#client.request("DELETE", "push_subscriptions", {
-      query: { endpoint_sha256: `eq.${hashEndpoint(endpoint)}` },
+      query,
       prefer: "return=minimal",
     });
   }
@@ -304,6 +359,79 @@ export class SupabasePushSubscriptionStore {
     }
     return subscription;
   }
+
+  async #upsertOwnedSubscription(subscription, customerId) {
+    const endpointHash = hashEndpoint(subscription.endpoint);
+    let rows = await this.#readSubscriptionOwnership(endpointHash);
+    if (rows.length === 0) {
+      rows = await this.#client.request("POST", "push_subscriptions", {
+        query: {
+          on_conflict: "endpoint_sha256",
+          select: "customer_id",
+        },
+        body: {
+          customer_id: customerId,
+          endpoint_sha256: endpointHash,
+          encrypted_subscription: this.#cipher.encrypt(subscription),
+          expired_at: null,
+          last_failure_code: null,
+          updated_at: new Date().toISOString(),
+        },
+        prefer: "resolution=ignore-duplicates,return=representation",
+      });
+      if (!Array.isArray(rows)) {
+        throw new Error("Supabase returned invalid push-subscription ownership.");
+      }
+      if (rows.length === 1 && rows[0]?.customer_id === customerId) {
+        return;
+      }
+      if (rows.length > 1) {
+        throw new Error("Supabase returned invalid push-subscription ownership.");
+      }
+      rows = await this.#readSubscriptionOwnership(endpointHash);
+    }
+
+    if (rows.length !== 1) {
+      throw new Error("Supabase did not retain the push subscription.");
+    }
+    const existingOwner = rows[0]?.customer_id ?? null;
+    if (existingOwner !== null && existingOwner !== customerId) {
+      throw new PushSubscriptionOwnershipError();
+    }
+    const ownershipFilter =
+      existingOwner === null ? "is.null" : `eq.${customerId}`;
+    await this.#client.request("PATCH", "push_subscriptions", {
+      query: {
+        endpoint_sha256: `eq.${endpointHash}`,
+        customer_id: ownershipFilter,
+      },
+      body: {
+        customer_id: customerId,
+        encrypted_subscription: this.#cipher.encrypt(subscription),
+        expired_at: null,
+        last_failure_code: null,
+        updated_at: new Date().toISOString(),
+      },
+      prefer: "return=minimal",
+    });
+    if (!(await this.hasSubscription(subscription.endpoint, customerId))) {
+      throw new PushSubscriptionOwnershipError();
+    }
+  }
+
+  async #readSubscriptionOwnership(endpointHash) {
+    const rows = await this.#client.request("GET", "push_subscriptions", {
+      query: {
+        select: "customer_id",
+        endpoint_sha256: `eq.${endpointHash}`,
+        limit: "1",
+      },
+    });
+    if (!Array.isArray(rows) || rows.length > 1) {
+      throw new Error("Supabase returned invalid push-subscription ownership.");
+    }
+    return rows;
+  }
 }
 
 function assertSessionId(sessionId) {
@@ -318,6 +446,19 @@ function assertClaimOptions(limit, leaseSeconds) {
   }
   if (!Number.isInteger(leaseSeconds) || leaseSeconds < 15 || leaseSeconds > 300) {
     throw new Error("The push delivery lease duration is invalid.");
+  }
+}
+
+function assertPageOptions(afterCursor, limit) {
+  if (
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > 100 ||
+    (afterCursor !== null &&
+      (typeof afterCursor !== "string" ||
+        !/^[0-9a-f]{64}$/.test(afterCursor)))
+  ) {
+    throw new Error("The push subscription page is invalid.");
   }
 }
 

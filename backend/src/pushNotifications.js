@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   createTrustedPushAgent,
   isSupportedPushEndpoint,
+  isValidPushSubscription,
 } from "./pushEndpointValidation.js";
 
 const require = createRequire(import.meta.url);
@@ -11,8 +12,8 @@ const webPush = require("web-push");
 const sessionIdPattern = /^[A-Za-z0-9_-]{11}$/;
 const durableSessionIdPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const notificationTitle = "Premium Collections is live now!";
-const notificationBody = "Join now and enjoy live shopping.";
+const notificationTitle = "We're live on Premium Collections!";
+const notificationBody = "Tap to join the live shopping session.";
 const diagnosticNotificationTitle = "Premium Collections — notification test";
 const diagnosticNotificationBody =
   "This is a diagnostic notification from the Developer Control Centre.";
@@ -285,6 +286,7 @@ export async function sendDiagnosticPushNotifications({
 }
 
 export async function sendPushBroadcast({
+  requestId,
   title,
   body,
   ...options
@@ -293,6 +295,7 @@ export async function sendPushBroadcast({
     ...options,
     title,
     body,
+    requestId,
     tagPrefix: "daavis-live-message",
   });
 }
@@ -305,6 +308,7 @@ async function sendPushToAllSubscriptions({
   store,
   tagPrefix,
   title,
+  requestId = randomUUID(),
   vapidPrivateKey,
   vapidPublicKey,
   vapidSubject,
@@ -327,9 +331,13 @@ async function sendPushToAllSubscriptions({
   if (!notificationUrl) {
     throw new Error("The notification destination must be a same-origin app URL.");
   }
-  const subscriptions = await store.list();
-  if (subscriptions.length === 0) {
-    return { sent: 0, failed: 0, removedExpired: 0, subscribed: 0 };
+  if (
+    typeof requestId !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      requestId,
+    )
+  ) {
+    throw new Error("The push broadcast request ID is invalid.");
   }
 
   pushClient.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey);
@@ -338,15 +346,30 @@ async function sendPushToAllSubscriptions({
     body: safeBody,
     icon: "/icons/daavis-live-192.png",
     badge: "/icons/daavis-live-192.png",
-    tag: `${tagPrefix}-${randomUUID()}`,
+    tag: `${tagPrefix}-${requestId}`,
     data: { url: notificationUrl },
   });
-  return deliverPushNotifications({
-    subscriptions,
-    payload,
-    pushClient,
-    store,
-  });
+  const result = {
+    sent: 0,
+    failed: 0,
+    removedExpired: 0,
+    subscribed: 0,
+  };
+  const topic = createDeliveryTopic(requestId);
+  for await (const subscriptions of readSubscriptionBatches(store)) {
+    const batchResult = await deliverPushNotifications({
+      subscriptions,
+      payload,
+      pushClient,
+      store,
+      topic,
+    });
+    result.sent += batchResult.sent;
+    result.failed += batchResult.failed;
+    result.removedExpired += batchResult.removedExpired;
+    result.subscribed += batchResult.subscribed;
+  }
+  return { ...result, duplicate: false };
 }
 
 function validateNotificationText(value, maxLength) {
@@ -366,6 +389,7 @@ async function deliverPushNotifications({
   payload,
   pushClient,
   store,
+  topic,
 }) {
   const deliveries = await Promise.all(
     subscriptions.map(async (subscription) => {
@@ -373,28 +397,33 @@ async function deliverPushNotifications({
         await store.remove(subscription.endpoint);
         return { delivered: false, expired: true };
       }
-      try {
-        await pushClient.sendNotification(
-          subscription,
-          payload,
-          pushRequestOptions,
-        );
-        return { delivered: true, expired: false };
-      } catch (error) {
-        const statusCode =
-          error && typeof error === "object" && "statusCode" in error
-            ? error.statusCode
-            : undefined;
-        if (statusCode === 404 || statusCode === 410) {
-          if (typeof store.markExpired === "function") {
-            await store.markExpired(subscription.endpoint);
-          } else {
-            await store.remove(subscription.endpoint);
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          await pushClient.sendNotification(subscription, payload, {
+            ...pushRequestOptions,
+            topic,
+          });
+          return { delivered: true, expired: false };
+        } catch (error) {
+          const statusCode =
+            error && typeof error === "object" && "statusCode" in error
+              ? Number(error.statusCode)
+              : null;
+          if (statusCode === 404 || statusCode === 410) {
+            if (typeof store.markExpired === "function") {
+              await store.markExpired(subscription.endpoint);
+            } else {
+              await store.remove(subscription.endpoint);
+            }
+            return { delivered: false, expired: true };
           }
-          return { delivered: false, expired: true };
+          if (!isRetryablePushFailure(statusCode) || attempt === 2) {
+            return { delivered: false, expired: false };
+          }
+          await delay(100 * 2 ** attempt);
         }
-        return { delivered: false, expired: false };
       }
+      return { delivered: false, expired: false };
     }),
   );
 
@@ -407,6 +436,62 @@ async function deliverPushNotifications({
     subscribed: subscriptions.length,
     duplicate: false,
   };
+}
+
+async function* readSubscriptionBatches(store) {
+  const batchSize = 25;
+  if (typeof store.listPage === "function") {
+    let afterCursor = null;
+    while (true) {
+      const page = await store.listPage({ afterCursor, limit: batchSize });
+      if (!Array.isArray(page) || page.length > batchSize) {
+        throw new Error("Push storage returned an invalid subscription page.");
+      }
+      if (page.length === 0) {
+        return;
+      }
+      const subscriptions = page.map((entry) => {
+        if (
+          !entry ||
+          typeof entry.cursor !== "string" ||
+          !/^[0-9a-f]{64}$/.test(entry.cursor) ||
+          (afterCursor !== null && entry.cursor <= afterCursor) ||
+          !isValidPushSubscription(entry.subscription)
+        ) {
+          throw new Error("Push storage returned an invalid subscription page.");
+        }
+        return entry.subscription;
+      });
+      afterCursor = page[page.length - 1].cursor;
+      yield subscriptions;
+      if (page.length < batchSize) {
+        return;
+      }
+    }
+  }
+
+  const subscriptions = await store.list();
+  if (!Array.isArray(subscriptions)) {
+    throw new Error("Push storage returned invalid subscriptions.");
+  }
+  for (let offset = 0; offset < subscriptions.length; offset += batchSize) {
+    yield subscriptions.slice(offset, offset + batchSize);
+  }
+}
+
+function isRetryablePushFailure(statusCode) {
+  return (
+    statusCode === null ||
+    !Number.isInteger(statusCode) ||
+    statusCode === 408 ||
+    statusCode === 425 ||
+    statusCode === 429 ||
+    statusCode >= 500
+  );
+}
+
+function delay(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
 function classifyPushFailure(error) {

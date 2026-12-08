@@ -192,10 +192,11 @@ test("Supabase rechecks the existing video without replacing the connection", as
   assert.equal(requestBody.p_status, "ended");
 });
 
-test("Supabase reads and updates the shared Premium Collections pause state", async () => {
+test("Supabase session reads do not depend on the legacy playback-pause column", async () => {
   const row = {
     room_key: "daavi",
     youtube_video_id: "dQw4w9WgXcQ",
+    youtube_readiness_epoch: 4,
     youtube_status: "live",
     youtube_verified_at: "2026-12-01T10:00:00.000Z",
     youtube_updated_at: "2026-12-01T10:00:00.000Z",
@@ -204,7 +205,6 @@ test("Supabase reads and updates the shared Premium Collections pause state", as
     session_id: "00000000-0000-4000-8000-000000000001",
     session_video_id: "dQw4w9WgXcQ",
     session_status: "live",
-    session_paused: true,
     session_started_at: "2026-12-01T10:00:00.000Z",
     session_ended_at: null,
     session_updated_at: "2026-12-01T10:01:00.000Z",
@@ -217,54 +217,24 @@ test("Supabase reads and updates the shared Premium Collections pause state", as
     serviceRoleKey: "test-server-only-key",
     fetchImpl: async (input, init) => {
       const url = new URL(input);
-      requests.push({ path: url.pathname, init });
-      if (init.method === "GET") {
-        return {
-          ok: true,
-          status: 200,
-          text: async () => JSON.stringify([row]),
-        };
-      }
-
-      const body = JSON.parse(init.body);
+      requests.push({
+        path: url.pathname,
+        select: url.searchParams.get("select"),
+        init,
+      });
       return {
         ok: true,
         status: 200,
-        text: async () =>
-          JSON.stringify({
-            changed: true,
-            session: {
-              sessionId: row.session_id,
-              videoId: row.session_video_id,
-              status: "live",
-              isPaused: body.p_is_paused,
-              startedAt: row.session_started_at,
-              endedAt: null,
-              updatedAt: "2026-12-01T10:02:00.000Z",
-              updatedBy: body.p_actor_role,
-              updatedByIdentity: body.p_actor_identity,
-            },
-          }),
+        text: async () => JSON.stringify([row]),
       };
     },
   });
 
   const current = await store.getLiveSession();
-  assert.equal(current.isPaused, true);
-
-  const resumed = await store.setLiveSessionPaused(
-    false,
-    "developer",
-    "websterdeveloper",
-  );
-  assert.equal(resumed.changed, true);
-  assert.equal(resumed.session.isPaused, false);
-  assert.equal(resumed.session.sessionId, row.session_id);
+  assert.equal(current.status, "live");
+  assert.equal("isPaused" in current, false);
+  assert.equal(current.readinessEpoch, row.youtube_readiness_epoch);
+  assert.equal(requests.length, 1);
   assert.match(requests[0].path, /live_room_state$/);
-  assert.match(requests[1].path, /rpc\/set_live_room_session_paused$/);
-  assert.deepEqual(JSON.parse(requests[1].init.body), {
-    p_is_paused: false,
-    p_actor_role: "developer",
-    p_actor_identity: "websterdeveloper",
-  });
+  assert.equal(requests[0].select.includes("session_paused"), false);
 });

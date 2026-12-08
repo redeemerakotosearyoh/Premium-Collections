@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -9,6 +9,7 @@ import test from "node:test";
 import bcrypt from "bcryptjs";
 import { CustomerIdentityStore } from "../src/customerIdentityStore.js";
 import { LiveRoomStore } from "../src/liveRoomStore.js";
+import { PushSubscriptionStore } from "../src/pushSubscriptionStore.js";
 import { SharedLiveOperationsStore } from "../src/sharedLiveOperationsStore.js";
 
 const require = createRequire(import.meta.url);
@@ -46,6 +47,22 @@ const liveRoomStore = new LiveRoomStore(environment.LIVE_ROOM_CONFIG_FILE);
 const sharedLiveOperationsStore = new SharedLiveOperationsStore({
   filePath: environment.LIVE_OPERATIONS_FILE,
 });
+const pushSubscriptionStore = new PushSubscriptionStore({
+  encryptionKey: environment.PUSH_STORAGE_ENCRYPTION_KEY,
+  filePath: environment.PUSH_SUBSCRIPTIONS_FILE,
+});
+const liveStartTestEndpoint =
+  "https://fcm.googleapis.com/fcm/send/live-start-test-token";
+const acceptedPushMessages = [];
+const pushClient = {
+  setVapidDetails() {},
+  async sendNotification(subscription, payload) {
+    acceptedPushMessages.push({
+      endpoint: subscription.endpoint,
+      payload: JSON.parse(payload),
+    });
+  },
+};
 let scheduledVerificationStatus = "upcoming";
 const { createApp } = await import("../src/server.js");
 const server = createApp({
@@ -53,6 +70,8 @@ const server = createApp({
   liveRoomStore,
   customerIdentityStore: identityStore,
   sharedLiveOperationsStore,
+  pushSubscriptionStore,
+  pushClient,
   youtubeLiveVerifier: async (videoId) =>
     videoId === "abcdefghijk"
       ? { status: "not_live" }
@@ -310,6 +329,7 @@ test("scheduled broadcasts wait for YouTube recheck before opening the customer 
       .status,
     "live",
   );
+  await reportPlayingPreview(ownerToken, "scheduled11");
 
   scheduledVerificationStatus = "ended";
   const staleLiveStart = await updateSession(ownerToken, "start");
@@ -322,6 +342,12 @@ test("scheduled broadcasts wait for YouTube recheck before opening the customer 
   );
 
   scheduledVerificationStatus = "live";
+  const reliveVerification = await fetch(`${origin}/api/live/youtube/verify`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(reliveVerification.status, 200);
+  await reportPlayingPreview(ownerToken, "scheduled11");
   const started = await updateSession(ownerToken, "start");
   assert.equal(started.status, 200);
   assert.equal((await started.json()).session.status, "live");
@@ -427,17 +453,52 @@ test("YouTube URL submissions are validated server-side before persistence", asy
 });
 
 test("shared session start requires a verified YouTube broadcast and remains independent of broadcast controls", async () => {
+  const notificationsBefore = acceptedPushMessages.length;
+  await pushSubscriptionStore.upsert({
+    endpoint: liveStartTestEndpoint,
+    expirationTime: null,
+    keys: {
+      p256dh: Buffer.alloc(65, 1).toString("base64url"),
+      auth: Buffer.alloc(16, 2).toString("base64url"),
+    },
+  });
   const ownerToken = await loginOwner();
   const developerToken = await loginDeveloper();
+  assert.equal(acceptedPushMessages.length, notificationsBefore);
 
   const initialSession = await fetch(`${origin}/api/live-room/session`);
-  assert.equal((await initialSession.json()).session.status, "offline");
+  const initialSessionPayload = await initialSession.json();
+  assert.equal(initialSessionPayload.session.status, "offline");
+  assert.equal(initialSessionPayload.session.entryVerification, null);
 
   const unauthorizedStart = await fetch(
     `${origin}/api/live-room/session/start`,
-    { method: "POST" },
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        operatorConfirmed: true,
+        playerReady: true,
+        playerStatus: "playing",
+      }),
+    },
   );
   assert.equal(unauthorizedStart.status, 401);
+
+  const unauthenticatedPlayerReadiness = await fetch(
+    `${origin}/api/live/youtube/player-readiness`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        videoId: "dQw4w9WgXcQ",
+        playerInstanceId: randomUUID(),
+        sequence: 1,
+        status: "playing",
+      }),
+    },
+  );
+  assert.equal(unauthenticatedPlayerReadiness.status, 401);
 
   const missingVideoStart = await updateSession(ownerToken, "start");
   assert.equal(missingVideoStart.status, 409);
@@ -449,18 +510,28 @@ test("shared session start requires a verified YouTube broadcast and remains ind
   const unverified = await unverifiedResponse.json();
   assert.equal(unverified.connection.status, "unverified");
   assert.equal(unverified.connection.verifiedAt, null);
+  assert.equal(acceptedPushMessages.length, notificationsBefore);
+
+  const readinessWhileUnverified = await reportPlayerReadiness(
+    ownerToken,
+    "unverified1",
+    "checking",
+    randomUUID(),
+    1,
+  );
+  assert.equal(readinessWhileUnverified.status, 202);
+  const unverifiedReadiness = await readinessWhileUnverified.json();
+  assert.equal(unverifiedReadiness.accepted, false);
+  assert.equal(unverifiedReadiness.stale, true);
+  assert.equal(unverifiedReadiness.reason, "connection-unverified");
 
   const unverifiedStart = await updateSession(ownerToken, "start");
   assert.equal(unverifiedStart.status, 409);
   assert.match(
     (await unverifiedStart.json()).error,
-    /verification is unavailable.*confirm it is the correct active broadcast/i,
+    /verification is not configured/i,
   );
-  assert.equal(
-    (await (await fetch(`${origin}/api/live-room/session`)).json()).session.status,
-    "offline",
-  );
-  const operatorConfirmedStart = await fetch(
+  const manualStartBypass = await fetch(
     `${origin}/api/live-room/session/start`,
     {
       method: "POST",
@@ -475,28 +546,365 @@ test("shared session start requires a verified YouTube broadcast and remains ind
       }),
     },
   );
-  assert.equal(operatorConfirmedStart.status, 200);
-  const operatorConfirmedPayload = await operatorConfirmedStart.json();
-  assert.equal(operatorConfirmedPayload.verification, "operator-confirmed");
-  assert.equal(operatorConfirmedPayload.session.status, "live");
-  assert.equal(
-    (await (await fetch(`${origin}/api/live/youtube`)).json()).connection.status,
-    "unverified",
-  );
-  assert.equal(
-    (await updateSession(ownerToken, "end")).status,
-    200,
-  );
+  assert.equal(manualStartBypass.status, 409);
+  const refusedSession = (
+    await (await fetch(`${origin}/api/live-room/session`)).json()
+  ).session;
+  assert.equal(refusedSession.status, "offline");
+  assert.equal(refusedSession.entryVerification, null);
 
   const connectionResponse = await saveYouTubeConnection(ownerToken, {
     videoId: "dQw4w9WgXcQ",
   });
-
   assert.equal(connectionResponse.status, 200);
   const connected = await connectionResponse.json();
-  assert.equal(connected.connection.videoId, "dQw4w9WgXcQ");
   assert.equal(connected.connection.status, "live");
   assert.ok(connected.connection.verifiedAt);
+  assert.equal(acceptedPushMessages.length, notificationsBefore);
+
+  liveRoomStore.reportYouTubeReadiness = async () => {
+    const error = new Error("Supabase request failed (HTTP 400).");
+    error.supabaseCode = "P0001";
+    throw error;
+  };
+  try {
+    const staleConnectionRace = await reportPlayerReadiness(
+      ownerToken,
+      "dQw4w9WgXcQ",
+      "checking",
+      randomUUID(),
+      1,
+    );
+    assert.equal(staleConnectionRace.status, 202);
+    const staleReadiness = await staleConnectionRace.json();
+    assert.equal(staleReadiness.accepted, false);
+    assert.equal(staleReadiness.stale, true);
+    assert.equal(staleReadiness.reason, "connection-changed");
+  } finally {
+    delete liveRoomStore.reportYouTubeReadiness;
+  }
+
+  const fakeReadyStart = await fetch(
+    `${origin}/api/live-room/session/start`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        operatorConfirmed: true,
+        playerReady: true,
+        playerStatus: "playing",
+      }),
+    },
+  );
+  assert.equal(fakeReadyStart.status, 409);
+  assert.match((await fakeReadyStart.json()).error, /not currently playing/i);
+  const mismatchedPlayerReport = await reportPlayerReadiness(
+    ownerToken,
+    "othervideo1",
+    "playing",
+    randomUUID(),
+    1,
+  );
+  assert.equal(mismatchedPlayerReport.status, 202);
+  const checkingOnly = await reportPlayerReadiness(
+    ownerToken,
+    "dQw4w9WgXcQ",
+    "ready",
+    randomUUID(),
+    1,
+  );
+  assert.equal(checkingOnly.status, 200);
+  const readyButNotPlaying = await updateSession(ownerToken, "start");
+  assert.equal(readyButNotPlaying.status, 409);
+  assert.match((await readyButNotPlaying.json()).error, /not currently playing/i);
+
+  let readinessPlayerId = await reportPlayingPreview(
+    ownerToken,
+    "dQw4w9WgXcQ",
+  );
+  const actualDateNow = Date.now;
+  let staleLeaseStart;
+  try {
+    Date.now = () => actualDateNow() + 46_000;
+    staleLeaseStart = await updateSession(ownerToken, "start");
+  } finally {
+    Date.now = actualDateNow;
+  }
+  assert.equal(staleLeaseStart.status, 409);
+  assert.match((await staleLeaseStart.json()).error, /not currently playing/i);
+  try {
+    Date.now = () => actualDateNow() + 46_000;
+    readinessPlayerId = await reportPlayingPreview(ownerToken, "dQw4w9WgXcQ");
+  } finally {
+    Date.now = actualDateNow;
+  }
+  const startedSessionResponse = await updateSession(ownerToken, "start");
+  assert.equal(startedSessionResponse.status, 200);
+  const startedSession = (await startedSessionResponse.json()).session;
+  assert.equal(startedSession.status, "live");
+  assert.equal(startedSession.entryVerification, "youtube-confirmed");
+  assert.equal(startedSession.videoId, "dQw4w9WgXcQ");
+  const startedSessionId = startedSession.sessionId;
+  assert.equal(acceptedPushMessages.length, notificationsBefore + 1);
+  assert.equal(
+    acceptedPushMessages.at(-1).payload.title,
+    "We're live on Premium Collections!",
+  );
+  assert.equal(
+    acceptedPushMessages.at(-1).payload.data.sessionId,
+    startedSessionId,
+  );
+  const repeatedStart = await updateSession(ownerToken, "start");
+  assert.equal(repeatedStart.status, 200);
+  assert.equal(
+    (await repeatedStart.json()).session.sessionId,
+    startedSessionId,
+  );
+  assert.equal(acceptedPushMessages.length, notificationsBefore + 1);
+
+  const streamCustomer = await registerCustomer("@StreamTester");
+  assert.equal(streamCustomer.status, 201);
+  const streamCustomerCookie = streamCustomer.headers
+    .get("set-cookie")
+    .split(";")[0];
+  const streamClientId = randomUUID();
+  const entryHeartbeat = await fetch(
+    `${origin}/api/live-room/viewer/heartbeat`,
+    {
+      method: "POST",
+      headers: {
+        Cookie: streamCustomerCookie,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: startedSessionId,
+        clientId: streamClientId,
+      }),
+    },
+  );
+  assert.equal(entryHeartbeat.status, 200);
+
+  const playbackFailure = await reportPlayerReadiness(
+    ownerToken,
+    "dQw4w9WgXcQ",
+    "error",
+    readinessPlayerId,
+    4,
+  );
+  assert.equal(playbackFailure.status, 200);
+  const unavailableSession = (
+    await (await fetch(`${origin}/api/live-room/session`)).json()
+  ).session;
+  assert.equal(unavailableSession.status, "live");
+  assert.equal(unavailableSession.playbackReady, false);
+  assert.equal(unavailableSession.entryVerification, null);
+  const blockedNewViewer = await fetch(
+    `${origin}/api/live-room/viewer/heartbeat`,
+    {
+      method: "POST",
+      headers: {
+        Cookie: streamCustomerCookie,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: startedSessionId,
+        clientId: randomUUID(),
+      }),
+    },
+  );
+  assert.equal(blockedNewViewer.status, 409);
+  assert.equal((await blockedNewViewer.json()).code, "YOUTUBE_STREAM_NOT_READY");
+  const commentDuringPlaybackRecovery = await fetch(
+    `${origin}/api/live-room/messages`,
+    {
+      method: "POST",
+      headers: {
+        Cookie: streamCustomerCookie,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        message: "I can still comment while the video reconnects",
+        requestId: randomUUID(),
+      }),
+    },
+  );
+  assert.equal(commentDuringPlaybackRecovery.status, 201);
+
+  const playbackRecovery = await reportPlayerReadiness(
+    ownerToken,
+    "dQw4w9WgXcQ",
+    "playing",
+    readinessPlayerId,
+    5,
+  );
+  assert.equal(playbackRecovery.status, 200);
+  const recoveredSession = (
+    await (await fetch(`${origin}/api/live-room/session`)).json()
+  ).session;
+  assert.equal(recoveredSession.playbackReady, true);
+  assert.equal(recoveredSession.entryVerification, "youtube-confirmed");
+  const stalePlaybackFailure = await reportPlayerReadiness(
+    ownerToken,
+    "dQw4w9WgXcQ",
+    "error",
+    readinessPlayerId,
+    4,
+  );
+  assert.equal(stalePlaybackFailure.status, 200);
+  assert.equal((await stalePlaybackFailure.json()).accepted, false);
+  const stillReadySession = (
+    await (await fetch(`${origin}/api/live-room/session`)).json()
+  ).session;
+  assert.equal(stillReadySession.playbackReady, true);
+  const recoveredViewer = await fetch(
+    `${origin}/api/live-room/viewer/heartbeat`,
+    {
+      method: "POST",
+      headers: {
+        Cookie: streamCustomerCookie,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: startedSessionId,
+        clientId: randomUUID(),
+      }),
+    },
+  );
+  assert.equal(recoveredViewer.status, 200);
+  const recoveredViewerPayload = await recoveredViewer.json();
+  const repeatedViewer = await fetch(
+    `${origin}/api/live-room/viewer/heartbeat`,
+    {
+      method: "POST",
+      headers: {
+        Cookie: streamCustomerCookie,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: startedSessionId,
+        clientId: streamClientId,
+      }),
+    },
+  );
+  assert.equal(repeatedViewer.status, 200);
+  assert.equal(
+    (await repeatedViewer.json()).viewerCount,
+    recoveredViewerPayload.viewerCount,
+  );
+
+  const ownerPaused = await updateSession(ownerToken, "pause");
+  assert.equal(ownerPaused.status, 410);
+  assert.equal(acceptedPushMessages.length, notificationsBefore + 1);
+  assert.equal(
+    (await ownerPaused.json()).code,
+    "LIVE_PLAYBACK_PAUSE_REMOVED",
+  );
+  const ownerPausedSharedState = (
+    await (await fetch(`${origin}/api/live-room/session`)).json()
+  ).session;
+  assert.equal("isPaused" in ownerPausedSharedState, false);
+  const developerResumed = await updateSession(developerToken, "resume");
+  assert.equal(developerResumed.status, 410);
+  assert.equal(acceptedPushMessages.length, notificationsBefore + 1);
+  const developerResumedSharedState = (
+    await (await fetch(`${origin}/api/live-room/session`)).json()
+  ).session;
+  assert.equal("isPaused" in developerResumedSharedState, false);
+
+  const changedVideoWhileLive = await saveYouTubeConnection(ownerToken, {
+    videoId: "othervideo1",
+  });
+  assert.equal(changedVideoWhileLive.status, 409);
+
+  await liveRoomStore.setYouTubeConnection(
+    "othervideo1",
+    "business-owner",
+    "demo-owner",
+  );
+  const mismatchedSession = (
+    await (await fetch(`${origin}/api/live-room/session`)).json()
+  ).session;
+  assert.equal(mismatchedSession.status, "live");
+  assert.equal(mismatchedSession.videoId, "dQw4w9WgXcQ");
+  assert.equal(mismatchedSession.entryVerification, null);
+
+  assert.equal(
+    (await updateSession(ownerToken, "end")).status,
+    200,
+  );
+  assert.equal(acceptedPushMessages.length, notificationsBefore + 1);
+  const endedSession = (
+    await (await fetch(`${origin}/api/live-room/session`)).json()
+  ).session;
+  assert.equal(endedSession.status, "offline");
+  assert.equal(endedSession.entryVerification, null);
+  await pushSubscriptionStore.remove(liveStartTestEndpoint);
+
+  const updatedOfflinePreview = await saveYouTubeConnection(ownerToken, {
+    videoId: "livevideo12",
+  });
+  assert.equal(updatedOfflinePreview.status, 200);
+  const currentVideoReadiness = await reportPlayerReadiness(
+    ownerToken,
+    "livevideo12",
+    "playing",
+    randomUUID(),
+    1,
+  );
+  assert.equal(currentVideoReadiness.status, 200);
+  const offlinePreviewSession = (await currentVideoReadiness.json()).session;
+  assert.equal(offlinePreviewSession.status, "offline");
+  assert.equal(offlinePreviewSession.videoId, "dQw4w9WgXcQ");
+  assert.equal(offlinePreviewSession.playbackStatus, "playing");
+
+  const restoredUnverifiedConnection = await saveYouTubeConnection(ownerToken, {
+    videoId: "unverified1",
+  });
+  assert.equal(restoredUnverifiedConnection.status, 200);
+  const staleReadinessStart = await fetch(
+    `${origin}/api/live-room/session/start`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        operatorConfirmed: true,
+        playerReady: true,
+        playerStatus: "playing",
+      }),
+    },
+  );
+  assert.equal(staleReadinessStart.status, 409);
+
+  const liveConnectionResponse = await saveYouTubeConnection(ownerToken, {
+    videoId: "dQw4w9WgXcQ",
+  });
+
+  assert.equal(liveConnectionResponse.status, 200);
+  const liveConnected = await liveConnectionResponse.json();
+  assert.equal(liveConnected.connection.videoId, "dQw4w9WgXcQ");
+  assert.equal(liveConnected.connection.status, "live");
+  assert.ok(liveConnected.connection.verifiedAt);
+  await reportPlayingPreview(ownerToken, "dQw4w9WgXcQ");
+  const storedLiveRoom = JSON.parse(
+    await readFile(environment.LIVE_ROOM_CONFIG_FILE, "utf8"),
+  );
+  storedLiveRoom.connection.verifiedAt = new Date(
+    Date.now() - 6 * 60_000,
+  ).toISOString();
+  await writeFile(
+    environment.LIVE_ROOM_CONFIG_FILE,
+    JSON.stringify(storedLiveRoom),
+  );
+  const staleConnection = await (
+    await fetch(`${origin}/api/live/youtube`)
+  ).json();
+  assert.equal(staleConnection.connection.status, "unverified");
 
   const eventsResponse = await fetch(
     `${origin}/api/live-room/session/events`,
@@ -506,6 +914,7 @@ test("shared session start requires a verified YouTube broadcast and remains ind
   try {
     const initialEvent = await readSseEvent(reader);
     assert.equal(initialEvent.session.status, "offline");
+    assert.equal(initialEvent.session.entryVerification, null);
 
     const startResponse = await updateSession(ownerToken, "start");
     assert.equal(startResponse.status, 200);
@@ -514,7 +923,8 @@ test("shared session start requires a verified YouTube broadcast and remains ind
     assert.equal(started.session.status, "live");
     assert.equal(started.session.updatedBy, "business-owner");
     assert.equal(started.session.videoId, "dQw4w9WgXcQ");
-    assert.equal(started.session.isPaused, false);
+    assert.equal(started.session.entryVerification, "youtube-confirmed");
+    assert.equal("isPaused" in started.session, false);
     assert.match(
       started.session.sessionId,
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
@@ -522,6 +932,43 @@ test("shared session start requires a verified YouTube broadcast and remains ind
     assert.equal(started.notifications.status, "attempted");
     assert.equal(started.notifications.subscribed, 0);
     assert.equal((await readSseEvent(reader)).session.sessionId, started.session.sessionId);
+
+    const reconnectedResponse = await fetch(
+      `${origin}/api/live-room/session/events`,
+    );
+    assert.equal(reconnectedResponse.status, 200);
+    const reconnectedReader = reconnectedResponse.body.getReader();
+    try {
+      const reconnectedSnapshot = await readSseEvent(reconnectedReader);
+      assert.equal(reconnectedSnapshot.session.sessionId, started.session.sessionId);
+      assert.equal(reconnectedSnapshot.session.playbackReady, true);
+    } finally {
+      await reconnectedReader.cancel();
+    }
+
+    const pauseInteractionCustomer = await registerCustomer("@PauseTester");
+    assert.ok(pauseInteractionCustomer.ok);
+    const pauseInteractionCustomerCookie = pauseInteractionCustomer.headers
+      .get("set-cookie")
+      .split(";")[0];
+    const pauseInteractionHeaders = {
+      Cookie: pauseInteractionCustomerCookie,
+      "Content-Type": "application/json",
+    };
+    const existingViewerClientId = randomUUID();
+    const newViewerClientId = randomUUID();
+    const initialViewerHeartbeat = await fetch(
+      `${origin}/api/live-room/viewer/heartbeat`,
+      {
+        method: "POST",
+        headers: pauseInteractionHeaders,
+        body: JSON.stringify({
+          sessionId: started.session.sessionId,
+          clientId: existingViewerClientId,
+        }),
+      },
+    );
+    assert.equal(initialViewerHeartbeat.status, 200);
 
     const duplicateStart = await updateSession(ownerToken, "start");
     const duplicateStartPayload = await duplicateStart.json();
@@ -532,42 +979,159 @@ test("shared session start requires a verified YouTube broadcast and remains ind
       `${origin}/api/live-room/session/pause`,
       { method: "POST" },
     );
-    assert.equal(unauthorizedPause.status, 401);
+    assert.equal(unauthorizedPause.status, 410);
 
-    const pausedResponse = await updateSession(ownerToken, "pause");
-    assert.equal(pausedResponse.status, 200);
-    const paused = await pausedResponse.json();
-    assert.equal(paused.changed, true);
-    assert.equal(paused.session.status, "live");
-    assert.equal(paused.session.isPaused, true);
-    assert.equal(paused.session.sessionId, started.session.sessionId);
-    const pausedEvent = await readSseEvent(reader);
-    assert.equal(pausedEvent.session.isPaused, true);
-    assert.equal(pausedEvent.session.sessionId, started.session.sessionId);
+    const removedPauseResponse = await updateSession(ownerToken, "pause");
+    assert.equal(removedPauseResponse.status, 410);
+    assert.equal(
+      (await removedPauseResponse.json()).code,
+      "LIVE_PLAYBACK_PAUSE_REMOVED",
+    );
+
+    const existingViewerHeartbeatDuringPause = await fetch(
+      `${origin}/api/live-room/viewer/heartbeat`,
+      {
+        method: "POST",
+        headers: pauseInteractionHeaders,
+        body: JSON.stringify({
+          sessionId: started.session.sessionId,
+          clientId: existingViewerClientId,
+        }),
+      },
+    );
+    assert.equal(existingViewerHeartbeatDuringPause.status, 200);
+
+    const newViewerHeartbeatDuringPause = await fetch(
+      `${origin}/api/live-room/viewer/heartbeat`,
+      {
+        method: "POST",
+        headers: pauseInteractionHeaders,
+        body: JSON.stringify({
+          sessionId: started.session.sessionId,
+          clientId: newViewerClientId,
+        }),
+      },
+    );
+    assert.equal(newViewerHeartbeatDuringPause.status, 200);
+
+    const pausedComment = await fetch(`${origin}/api/live-room/messages`, {
+      method: "POST",
+      headers: pauseInteractionHeaders,
+      body: JSON.stringify({
+        message: "This comment should remain active.",
+        requestId: randomUUID(),
+      }),
+    });
+    assert.equal(pausedComment.status, 201);
+
+    const pausedReaction = await fetch(`${origin}/api/live-room/reactions`, {
+      method: "POST",
+      headers: pauseInteractionHeaders,
+      body: JSON.stringify({ emoji: "👏" }),
+    });
+    assert.equal(pausedReaction.status, 201);
+
+    const pausedLike = await fetch(`${origin}/api/live-room/likes`, {
+      method: "POST",
+      headers: pauseInteractionHeaders,
+      body: JSON.stringify({
+        sessionId: started.session.sessionId,
+        requestId: randomUUID(),
+      }),
+    });
+    assert.equal(pausedLike.status, 200);
+
+    const youtubeDuringPauseResponse = await fetch(`${origin}/api/live/youtube`);
+    assert.equal(youtubeDuringPauseResponse.status, 200);
+    const youtubeDuringPause = (
+      await youtubeDuringPauseResponse.json()
+    ).connection;
+    assert.equal(youtubeDuringPause.videoId, "dQw4w9WgXcQ");
+    assert.equal(youtubeDuringPause.status, "live");
 
     const duplicatePause = await updateSession(developerToken, "pause");
-    assert.equal((await duplicatePause.json()).changed, false);
+    assert.equal(duplicatePause.status, 410);
 
     const resumedResponse = await updateSession(developerToken, "resume");
-    assert.equal(resumedResponse.status, 200);
-    const resumed = await resumedResponse.json();
-    assert.equal(resumed.changed, true);
-    assert.equal(resumed.session.isPaused, false);
-    assert.equal(resumed.session.sessionId, started.session.sessionId);
-    const resumedEvent = await readSseEvent(reader);
-    assert.equal(resumedEvent.session.isPaused, false);
-    assert.equal(resumedEvent.session.sessionId, started.session.sessionId);
+    assert.equal(resumedResponse.status, 410);
+
+    const newViewerHeartbeatAfterResume = await fetch(
+      `${origin}/api/live-room/viewer/heartbeat`,
+      {
+        method: "POST",
+        headers: pauseInteractionHeaders,
+        body: JSON.stringify({
+          sessionId: started.session.sessionId,
+          clientId: newViewerClientId,
+        }),
+      },
+    );
+    assert.equal(newViewerHeartbeatAfterResume.status, 200);
+
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 810));
+    const resumedComment = await fetch(`${origin}/api/live-room/messages`, {
+      method: "POST",
+      headers: pauseInteractionHeaders,
+      body: JSON.stringify({
+        message: "Comments work after resuming.",
+        requestId: randomUUID(),
+      }),
+    });
+    assert.equal(
+      resumedComment.status,
+      201,
+      JSON.stringify(await resumedComment.json()),
+    );
+
+    const resumedReaction = await fetch(`${origin}/api/live-room/reactions`, {
+      method: "POST",
+      headers: pauseInteractionHeaders,
+      body: JSON.stringify({ emoji: "👏" }),
+    });
+    assert.equal(resumedReaction.status, 201);
+
+    const resumedLike = await fetch(`${origin}/api/live-room/likes`, {
+      method: "POST",
+      headers: pauseInteractionHeaders,
+      body: JSON.stringify({
+        sessionId: started.session.sessionId,
+        requestId: randomUUID(),
+      }),
+    });
+    assert.equal(resumedLike.status, 200);
 
     const endResponse = await updateSession(developerToken, "end");
     assert.equal(endResponse.status, 200);
     const ended = await endResponse.json();
     assert.equal(ended.changed, true);
     assert.equal(ended.session.status, "offline");
-    assert.equal(ended.session.isPaused, false);
+    assert.equal(ended.session.entryVerification, null);
+    assert.equal("isPaused" in ended.session, false);
     assert.equal(ended.session.updatedBy, "developer");
     assert.equal((await readSseEvent(reader)).session.status, "offline");
+
+    const endedCustomerComment = await fetch(
+      `${origin}/api/live-room/messages`,
+      {
+        method: "POST",
+        headers: pauseInteractionHeaders,
+        body: JSON.stringify({ message: "This comment follows the end." }),
+      },
+    );
+    assert.equal(endedCustomerComment.status, 409);
+    assert.match((await endedCustomerComment.json()).error, /offline/i);
+
+    const youtubeAfterEndResponse = await fetch(`${origin}/api/live/youtube`);
+    assert.equal(youtubeAfterEndResponse.status, 200);
+    const youtubeAfterEnd = (await youtubeAfterEndResponse.json()).connection;
+    assert.equal(youtubeAfterEnd.videoId, "dQw4w9WgXcQ");
+    assert.equal(youtubeAfterEnd.status, "live");
   } finally {
     await reader.cancel();
+    if ((await liveRoomStore.getLiveSession()).status === "live") {
+      const cleanupResponse = await updateSession(developerToken, "end");
+      assert.equal(cleanupResponse.status, 200);
+    }
   }
 
   const finalSession = await fetch(`${origin}/api/live-room/session`);
@@ -623,6 +1187,7 @@ test("same-stream reconnect is safe; replacing a stream requires explicitly endi
     youtubeUrl: "https://youtu.be/dQw4w9WgXcQ",
   });
   assert.equal(initialConnection.status, 200);
+  await reportPlayingPreview(ownerToken, "dQw4w9WgXcQ");
 
   const initialSession = (await (
     await request("/api/live-room/session", "GET")
@@ -679,6 +1244,7 @@ test("same-stream reconnect is safe; replacing a stream requires explicitly endi
   "livevideo12",
   );
 
+  await reportPlayingPreview(ownerToken, "livevideo12");
   const newSession = await request("/api/live-room/session/start", "POST");
   assert.equal(newSession.status, 200);
   assert.notEqual(
@@ -719,7 +1285,7 @@ test("a stale concurrent YouTube submission cannot overwrite the accepted stream
   const acceptedConnection = responses.find(({ status }) => status === 200)
     .payload.connection;
   const rejected = responses.find(({ status }) => status === 409);
-  assert.match(rejected.payload.error, /changed in another dashboard/i);
+  assert.match(rejected.payload.error, /shared YouTube connection changed/i);
   assert.equal(
     (await getYouTubeConnectionSnapshot()).videoId,
     acceptedConnection.videoId,
@@ -770,6 +1336,7 @@ test("developer operations share comments, W claims, announcements, settings, an
     videoId: "dQw4w9WgXcQ",
   });
   assert.equal(connectionResponse.status, 200);
+  await reportPlayingPreview(ownerToken, "dQw4w9WgXcQ");
   assert.equal((await updateSession(ownerToken, "start")).status, 200);
 
   const operationsEventResponse = await fetch(
@@ -779,13 +1346,14 @@ test("developer operations share comments, W claims, announcements, settings, an
   const operationsReader = operationsEventResponse.body.getReader();
   await readSseEvent(operationsReader);
 
+  const claimRequestId = randomUUID();
   const claimResponse = await fetch(`${origin}/api/live-room/messages`, {
     method: "POST",
     headers: {
       Cookie: customerCookie.split(";")[0],
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ message: "W" }),
+    body: JSON.stringify({ message: "W", requestId: claimRequestId }),
   });
   assert.equal(claimResponse.status, 201);
   const claimPayload = await claimResponse.json();
@@ -795,6 +1363,25 @@ test("developer operations share comments, W claims, announcements, settings, an
   assert.equal(claimPayload.claim.status, "new");
   assert.equal(claimPayload.claim.size, "");
   assert.equal(claimPayload.claim.colour, "");
+  const claimRetry = await fetch(`${origin}/api/live-room/messages`, {
+    method: "POST",
+    headers: {
+      Cookie: customerCookie.split(";")[0],
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ message: "W", requestId: claimRequestId }),
+  });
+  assert.equal(claimRetry.status, 201);
+  assert.equal((await claimRetry.json()).message.id, claimPayload.message.id);
+  const missingRequestId = await fetch(`${origin}/api/live-room/messages`, {
+    method: "POST",
+    headers: {
+      Cookie: customerCookie.split(";")[0],
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ message: "A comment without an idempotency key." }),
+  });
+  assert.equal(missingRequestId.status, 400);
   assert.equal(typeof (await readSseEvent(operationsReader)).updatedAt, "string");
 
   const secondComment = await fetch(`${origin}/api/live-room/messages`, {
@@ -1231,6 +1818,7 @@ test("owner and developer announcement changes reach all operation streams", asy
       videoId: "dQw4w9WgXcQ",
     });
     assert.equal(connectionResponse.status, 200);
+    await reportPlayingPreview(ownerToken, "dQw4w9WgXcQ");
     const startResponse = await updateSession(ownerToken, "start");
     assert.equal(startResponse.status, 200);
     sessionStarted = true;
@@ -1428,6 +2016,11 @@ test("owner moderation and pinned text are session-scoped and enforced by the se
   const customerResponse = await registerCustomer("@AmaStyle");
   const customerCookie = customerResponse.headers.get("set-cookie").split(";")[0];
   const { customer } = await customerResponse.json();
+  const connectionResponse = await saveYouTubeConnection(ownerToken, {
+    videoId: "dQw4w9WgXcQ",
+  });
+  assert.equal(connectionResponse.status, 200);
+  await reportPlayingPreview(ownerToken, "dQw4w9WgXcQ");
   assert.equal((await updateSession(ownerToken, "start")).status, 200);
 
   const comment = await fetch(`${origin}/api/live-room/messages`, {
@@ -1436,7 +2029,10 @@ test("owner moderation and pinned text are session-scoped and enforced by the se
       Cookie: customerCookie,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ message: "Hello from this session." }),
+    body: JSON.stringify({
+      message: "Hello from this session.",
+      requestId: randomUUID(),
+    }),
   });
   assert.equal(comment.status, 201);
 
@@ -1809,6 +2405,49 @@ async function updateSession(token, action, body) {
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
+}
+
+async function reportPlayerReadiness(token, videoId, status, playerInstanceId, sequence) {
+  const [connectionResponse, sessionResponse] = await Promise.all([
+    fetch(`${origin}/api/live/youtube`),
+    fetch(`${origin}/api/live-room/session`),
+  ]);
+  const { connection } = await connectionResponse.json();
+  const { session } = await sessionResponse.json();
+  return fetch(`${origin}/api/live/youtube/player-readiness`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      videoId,
+      connectionGeneration: connection?.connectionGeneration ?? 1,
+      readinessEpoch: session.readinessEpoch,
+      status,
+      playerInstanceId,
+      sequence,
+    }),
+  });
+}
+
+async function reportPlayingPreview(token, videoId) {
+  const playerInstanceId = randomUUID();
+  for (const [sequence, status] of [
+    [1, "checking"],
+    [2, "ready"],
+    [3, "playing"],
+  ]) {
+    const response = await reportPlayerReadiness(
+      token,
+      videoId,
+      status,
+      playerInstanceId,
+      sequence,
+    );
+    assert.equal(response.status, 200);
+  }
+  return playerInstanceId;
 }
 
 function getCredential(setCookieHeader) {

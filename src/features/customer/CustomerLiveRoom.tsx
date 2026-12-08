@@ -1,8 +1,14 @@
-import { useRef, useState, type CSSProperties, type MouseEvent } from "react";
+import {
+  useRef,
+  useState,
+  type CSSProperties,
+  type MouseEvent,
+} from "react";
 import { X } from "lucide-react";
 import { NavigationBackButton } from "../../components/RoleAwareNavigation";
 import { useVisualViewport } from "../../hooks/useVisualViewport";
 import { CustomerCommentsPanel } from "./components/CustomerCommentsPanel";
+import { CustomerPushNotifications } from "./components/CustomerPushNotifications";
 import { LiveShareButton } from "./components/LiveShareButton";
 import type { LiveVideoOverlayMessage } from "./components/LiveVideoOverlay";
 import { LiveVideoPlaceholder } from "./components/LiveVideoPlaceholder";
@@ -13,8 +19,10 @@ import {
 } from "./types";
 import { useSharedLiveOperations } from "../live/useSharedLiveOperations";
 import { useSharedLiveSession } from "../live/useSharedLiveSession";
-import { INITIAL_YOUTUBE_PLAYBACK } from "../live/youtubePlayback";
 import { useLiveRoomPresence } from "./hooks/useLiveRoomPresence";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
+import { useSharedYouTubeConnection } from "../live/useSharedYouTubeConnection";
+import { isVerifiedLiveConnection } from "../live/sharedYouTubeConnectionContext";
 
 type CustomerLiveRoomProps = {
   customer: CustomerEntryDetails;
@@ -25,6 +33,33 @@ type CustomerLiveRoomProps = {
   showBackButton: boolean;
   overlays?: readonly LiveVideoOverlayMessage[];
 };
+
+const completedLikeGuidance = new Set<string>();
+
+function hasCompletedLikeGuidance(customerId: string) {
+  if (completedLikeGuidance.has(customerId)) return true;
+  try {
+    return (
+      window.localStorage.getItem(
+        `premium-collections:like-guidance:v1:${customerId}`,
+      ) === "complete"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function rememberLikeGuidanceCompletion(customerId: string) {
+  completedLikeGuidance.add(customerId);
+  try {
+    window.localStorage.setItem(
+      `premium-collections:like-guidance:v1:${customerId}`,
+      "complete",
+    );
+  } catch {
+    return;
+  }
+}
 
 export function CustomerLiveRoom({
   customer,
@@ -38,29 +73,41 @@ export function CustomerLiveRoom({
   const [tapLikeError, setTapLikeError] = useState<string | null>(null);
   const [tapHearts, setTapHearts] = useState<Array<{ id: number; x: number; y: number; style: CSSProperties }>>([]);
   const nextTapHeartId = useRef(0);
-  const [playbackEntry, setPlaybackEntry] = useState(() => ({
-    videoId,
-    state: INITIAL_YOUTUBE_PLAYBACK,
-  }));
-  const playback =
-    playbackEntry.videoId === videoId
-      ? playbackEntry.state
-      : INITIAL_YOUTUBE_PLAYBACK;
-
   const operations = useSharedLiveOperations();
   const liveSession = useSharedLiveSession();
-  const canUseCustomerEngagement = Boolean(
+  const youtubeConnection = useSharedYouTubeConnection().connection;
+  const isCustomerLiveSessionActive = Boolean(
     !liveSession.isLoading &&
       !liveSession.error &&
       liveSession.session?.status === "live",
   );
+  const canUseCustomerEngagement = Boolean(
+    isCustomerLiveSessionActive,
+  );
+  const [showLikeGuidance, setShowLikeGuidance] = useState(() =>
+    Boolean(
+      customerId &&
+        canUseCustomerEngagement &&
+        !hasCompletedLikeGuidance(customerId),
+    ),
+  );
+
+  const dismissLikeGuidance = () => {
+    if (customerId) rememberLikeGuidanceCompletion(customerId);
+    setShowLikeGuidance(false);
+  };
+  const sendCustomerLike = async () => {
+    await operations.sendLike();
+    dismissLikeGuidance();
+  };
+  const liveVideoStatusMessage = null;
   const customerEngagementStatus = liveSession.isLoading
-    ? "Checking the shared Premium Collections app session. Customer comments are paused."
+    ? "Checking the shared Premium Collections app session."
     : liveSession.error || !liveSession.session
-      ? "The shared Premium Collections app-session status is unavailable. Customer comments are paused."
+      ? "The shared Premium Collections app-session status is unavailable."
       : liveSession.session.status !== "live"
         ? "The live room is getting ready. Comments will open when the broadcast starts."
-        : `The Premium Collections live room is active. ${playback.message}`;
+        : "The Premium Collections live room is active.";
   const comments = (operations.snapshot?.messages ?? [])
     .filter((message) => message.removedAt === null)
     .map((message) => ({
@@ -95,8 +142,8 @@ export function CustomerLiveRoom({
             textSize: overlay.textSize,
           }))
       : [];
-  const addComment = async (message: string) => {
-    await operations.sendMessage(message, customer.tiktokName);
+  const addComment = async (message: string, requestId: string) => {
+    await operations.sendMessage(message, customer.tiktokName, requestId);
     return true;
   };
   const isViewerBlocked = Boolean(
@@ -137,10 +184,10 @@ export function CustomerLiveRoom({
     setTapHearts((current) => [...current, ...hearts].slice(-56));
     setTapLikeError(null);
     try {
-      await operations.sendLike();
+      await sendCustomerLike();
     } catch (error) {
       setTapLikeError(
-        error instanceof Error ? error.message : "Your like could not be sent.",
+        normalizeUserFacingError(error, "Your like could not be sent."),
       );
     }
   };
@@ -198,6 +245,7 @@ export function CustomerLiveRoom({
     >
       <header className="customer-live-header relative z-30 bg-charcoal/90">
         <div className="mx-auto flex max-w-7xl items-center justify-end gap-2 px-3 py-2 sm:px-6 sm:py-3 lg:px-8">
+          <CustomerPushNotifications variant="live-room" />
           <button
             aria-label="Leave the live"
             className="live-room-icon-button inline-flex size-10 items-center justify-center rounded-full border border-white/20 bg-black/35 text-white hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
@@ -249,29 +297,28 @@ export function CustomerLiveRoom({
                 ? "unavailable"
                 : liveSession.session.status
           }
-          isPaused={liveSession.session?.isPaused}
-          onPlaybackStatusChange={(state) =>
-            setPlaybackEntry({ videoId, state })
-          }
           likeCount={operations.likeCount}
           viewerCount={operations.snapshot?.viewerCount ?? null}
           viewers={operations.snapshot?.viewers ?? []}
           roseCount={operations.snapshot?.roseCount ?? null}
           activitySnapshot={operations.snapshot}
           statusMessage={
-            liveSession.session?.status === "live" &&
-            liveSession.session.isPaused
-              ? "Live is paused. It will resume shortly."
-              : null
+            liveVideoStatusMessage
           }
           onLike={
             canUseCustomerEngagement && !isViewerMuted && !operations.isLoading
-              ? () => operations.sendLike().then(() => undefined)
+              ? () => sendCustomerLike()
               : undefined
           }
+          showLikeGuidance={showLikeGuidance}
+          onDismissLikeGuidance={dismissLikeGuidance}
           videoId={videoId}
+          isLiveBroadcast={Boolean(
+            youtubeConnection?.videoId === videoId &&
+              isVerifiedLiveConnection(youtubeConnection),
+          )}
         >
-          {canUseCustomerEngagement ? (
+          {isCustomerLiveSessionActive ? (
             <CustomerCommentsPanel
               comments={comments}
               customerName={customer.tiktokName}

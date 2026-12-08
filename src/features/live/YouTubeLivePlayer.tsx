@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   buildYouTubeEmbedUrl,
+  getYouTubeVideoIdFromPlayerUrl,
 } from "./youtubeLiveUrl";
 import {
   getYouTubePlaybackMessage,
@@ -10,13 +11,13 @@ import {
   loadYouTubeIframeApi,
   type YouTubePlayer,
 } from "./youtubeIframeApi";
+import {
+  getLiveEdgeEstimate,
+  youtubeLivePlaybackPolicy,
+} from "./youtubeLivePlaybackPolicy.js";
 
 const playerReadyTimeoutMs = 30_000;
 const initialBufferingTimeoutMs = 8_000;
-// For live streaming, auto-play and auto-mute are essential for good UX.
-// hideControls=true enables autoplay=1 and mute=1 in the YouTube embed URL,
-// ensuring the video starts automatically without requiring user interaction.
-const liveStreamingHideControls = true;
 
 type YouTubeLivePlayerProps = {
   videoId: string;
@@ -25,9 +26,7 @@ type YouTubeLivePlayerProps = {
   connectionGeneration?: number;
   readinessEpoch?: number;
   maintainReadinessLease?: boolean;
-  hideControls?: boolean;
-// For live streaming, auto-play and auto-mute are essential for good UX.
-  playbackPaused?: boolean;
+  isLiveBroadcast?: boolean;
   onStatusChange?: (
     state: YouTubePlaybackState,
     playerInstanceId: string,
@@ -40,19 +39,7 @@ type YouTubeLivePlayerProps = {
 };
 
 export function YouTubeLivePlayer(props: YouTubeLivePlayerProps) {
-  return (
-    <YouTubeLivePlayerInstance
-      key={JSON.stringify([
-        props.videoId,
-        props.connectionGeneration ?? null,
-        props.readinessEpoch ?? null,
-        props.maintainReadinessLease ?? false,
-        props.hideControls ?? false,
-        props.reconnectNonce ?? 0,
-      ])}
-      {...props}
-    />
-  );
+  return <YouTubeLivePlayerInstance {...props} />;
 }
 
 function YouTubeLivePlayerInstance({
@@ -62,19 +49,46 @@ function YouTubeLivePlayerInstance({
   connectionGeneration,
   readinessEpoch,
   maintainReadinessLease = false,
-  hideControls = true,
-  playbackPaused = false,
+  isLiveBroadcast = false,
   onStatusChange,
   onPlayerReady,
   reconnectNonce = 0,
 }: YouTubeLivePlayerProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
-  const [showPlayAction, setShowPlayAction] = useState(false);
-  const [isMuted, setIsMuted] = useState(true);
-  const [playerInitialized, setPlayerInitialized] = useState(false);
+  const [playActionPlayerKey, setPlayActionPlayerKey] = useState<string | null>(
+    null,
+  );
+  const playerKey = `${videoId}:${reconnectNonce}`;
+  const showPlayAction = playActionPlayerKey === playerKey;
+  const setShowPlayAction = useCallback(
+    (show: boolean) => {
+      setPlayActionPlayerKey(show ? playerKey : null);
+    },
+    [playerKey],
+  );
   const playerRef = useRef<YouTubePlayer | null>(null);
   const statusCallbackRef = useRef(onStatusChange);
   const playerReadyCallbackRef = useRef(onPlayerReady);
+  const readinessPropsRef = useRef({
+    connectionGeneration,
+    readinessEpoch,
+    maintainReadinessLease,
+    isLiveBroadcast,
+  });
+
+  useEffect(() => {
+    readinessPropsRef.current = {
+      connectionGeneration,
+      readinessEpoch,
+      maintainReadinessLease,
+      isLiveBroadcast,
+    };
+  }, [
+    connectionGeneration,
+    readinessEpoch,
+    maintainReadinessLease,
+    isLiveBroadcast,
+  ]);
 
   useEffect(() => {
     statusCallbackRef.current = onStatusChange;
@@ -85,17 +99,6 @@ function YouTubeLivePlayerInstance({
   }, [onPlayerReady]);
 
   useEffect(() => {
-    if (!playbackPaused || !playerRef.current) {
-      return;
-    }
-    try {
-      playerRef.current.pauseVideo();
-    } catch (error) {
-      console.warn("Could not pause the customer YouTube player.", error);
-    }
-  }, [playbackPaused, playerInitialized]);
-
-  useEffect(() => {
     playerRef.current = null;
     let active = true;
     let player: YouTubePlayer | null = null;
@@ -103,6 +106,22 @@ function YouTubeLivePlayerInstance({
     let playerFailed = false;
     let readyTimeout: number | null = null;
     let readinessHeartbeat: number | null = null;
+    let liveSyncInterval: number | null = null;
+    let playbackRecoveryTimer: number | null = null;
+    let lastSeekAt = 0;
+    let lastPlayAttemptAt = 0;
+    let playRecoveryAttempts = 0;
+    let pendingPlaybackRecoveryAt = 0;
+    let pendingPlaybackRecoveryTime = 0;
+    let playerRecoveryCount = 0;
+    let bufferingSinceAt = 0;
+    let lastBufferingRecoveryAt = 0;
+    let bufferingRecoveryAttempts = 0;
+    let seekRecoveryAttempts = 0;
+    let liveEdgeRecoveryCount = 0;
+    let pendingSeekAt = 0;
+    let recoverOnForeground: (() => void) | null = null;
+    let recoverOnOnline: (() => void) | null = null;
     let sequence = 0;
     let lastReportedStatus: YouTubePlaybackState["status"] | null = null;
     let lastReportedMessage: string | null = null;
@@ -126,8 +145,8 @@ function YouTubeLivePlayerInstance({
         { status, message },
         playerInstanceId,
         ++sequence,
-        connectionGeneration,
-        readinessEpoch,
+        readinessPropsRef.current.connectionGeneration,
+        readinessPropsRef.current.readinessEpoch,
       );
     };
 
@@ -145,13 +164,266 @@ function YouTubeLivePlayerInstance({
       }
     };
 
+    const clearLiveSyncInterval = () => {
+      if (liveSyncInterval !== null) {
+        window.clearInterval(liveSyncInterval);
+        liveSyncInterval = null;
+      }
+    };
+
+    const clearPlaybackRecoveryTimer = () => {
+      if (playbackRecoveryTimer !== null) {
+        window.clearTimeout(playbackRecoveryTimer);
+        playbackRecoveryTimer = null;
+      }
+    };
+
+    const reportPlaybackDiagnostics = (
+      currentTime: number,
+      duration: number,
+      driftSeconds: number | null,
+    ) => {
+      const iframe = iframeRef.current;
+      if (!iframe) return;
+      iframe.dataset.liveEdgeDriftSeconds =
+        driftSeconds === null ? "" : driftSeconds.toFixed(1);
+      iframe.dataset.playerCurrentTime = Number.isFinite(currentTime)
+        ? currentTime.toFixed(1)
+        : "";
+      iframe.dataset.playerDuration = Number.isFinite(duration)
+        ? duration.toFixed(1)
+        : "";
+      iframe.dataset.liveEdgeRecoveryCount = String(liveEdgeRecoveryCount);
+      iframe.dataset.liveEdgeSeekAttempts = String(seekRecoveryAttempts);
+      iframe.dataset.playerRecoveryCount = String(playerRecoveryCount);
+      iframe.dataset.bufferingRecoveryAttempts = String(
+        bufferingRecoveryAttempts,
+      );
+      iframe.dataset.playerInstanceId = playerInstanceId;
+    };
+
+    const recoverPausedPlayback = (
+      api: Awaited<ReturnType<typeof loadYouTubeIframeApi>>,
+    ) => {
+      if (
+        !active ||
+        !player ||
+        !playerReady ||
+        playbackRecoveryTimer !== null
+      ) {
+        return;
+      }
+      let state: number;
+      try {
+        state = player.getPlayerState();
+      } catch (error) {
+        console.warn("Could not inspect YouTube playback state.", {
+          errorName: error instanceof Error ? error.name : "UnknownError",
+        });
+        setShowPlayAction(true);
+        return;
+      }
+      if (state === api.PlayerState.PLAYING) {
+        clearPlaybackRecoveryTimer();
+        playRecoveryAttempts = 0;
+        lastPlayAttemptAt = 0;
+        setShowPlayAction(false);
+        return;
+      }
+      if (
+        state !== api.PlayerState.PAUSED &&
+        state !== api.PlayerState.CUED
+      ) {
+        return;
+      }
+      if (playRecoveryAttempts >= youtubeLivePlaybackPolicy.maxPlayAttempts) {
+        setShowPlayAction(true);
+        return;
+      }
+
+      const delay = Math.max(
+        0,
+        youtubeLivePlaybackPolicy.playRetryDelayMs -
+          (Date.now() - lastPlayAttemptAt),
+      );
+      playbackRecoveryTimer = window.setTimeout(() => {
+        playbackRecoveryTimer = null;
+        if (!active || !player || !playerReady) return;
+        try {
+          const currentState = player.getPlayerState();
+          if (
+            currentState !== api.PlayerState.PAUSED &&
+            currentState !== api.PlayerState.CUED
+          ) {
+            return;
+          }
+          playRecoveryAttempts += 1;
+          lastPlayAttemptAt = Date.now();
+          pendingPlaybackRecoveryAt = Date.now();
+          pendingPlaybackRecoveryTime = player.getCurrentTime();
+          player.playVideo();
+          if (
+            playRecoveryAttempts >= youtubeLivePlaybackPolicy.maxPlayAttempts
+          ) {
+            playbackRecoveryTimer = window.setTimeout(() => {
+              playbackRecoveryTimer = null;
+              if (!active || !player) return;
+              try {
+                const latestState = player.getPlayerState();
+                if (
+                  latestState === api.PlayerState.PAUSED ||
+                  latestState === api.PlayerState.CUED
+                ) {
+                  setShowPlayAction(true);
+                }
+              } catch (error) {
+                console.warn("YouTube playback recovery attempt failed.", {
+                  errorName: error instanceof Error ? error.name : "UnknownError",
+                });
+                setShowPlayAction(true);
+              }
+            }, youtubeLivePlaybackPolicy.playRetryDelayMs);
+            return;
+          }
+          recoverPausedPlayback(api);
+        } catch {
+          setShowPlayAction(true);
+        }
+      }, delay);
+    };
+
+    const recoverLivePlayback = (
+      api: Awaited<ReturnType<typeof loadYouTubeIframeApi>>,
+    ) => {
+      if (!active || !player || !playerReady) {
+        return;
+      }
+      try {
+        if (!isExpectedVideo(player, videoId)) {
+          return;
+        }
+        const state = player.getPlayerState();
+        if (state === api.PlayerState.PAUSED || state === api.PlayerState.CUED) {
+          recoverPausedPlayback(api);
+        }
+        const currentTime = player.getCurrentTime();
+        const duration = player.getDuration();
+        const estimate = getLiveEdgeEstimate(currentTime, duration);
+        if (pendingPlaybackRecoveryAt > 0) {
+          if (
+            state === api.PlayerState.PLAYING &&
+            currentTime > pendingPlaybackRecoveryTime + 0.5
+          ) {
+            playerRecoveryCount += 1;
+            pendingPlaybackRecoveryAt = 0;
+            playRecoveryAttempts = 0;
+            lastPlayAttemptAt = 0;
+            setShowPlayAction(false);
+          } else if (Date.now() - pendingPlaybackRecoveryAt >= 60_000) {
+            pendingPlaybackRecoveryAt = 0;
+          }
+        }
+        if (state === api.PlayerState.BUFFERING) {
+          bufferingSinceAt ||= Date.now();
+          if (
+            Date.now() - bufferingSinceAt >=
+              youtubeLivePlaybackPolicy.bufferingRecoveryDelayMs &&
+            bufferingRecoveryAttempts <
+              youtubeLivePlaybackPolicy.maxBufferingRecoveryAttempts &&
+            Date.now() - lastBufferingRecoveryAt >=
+              youtubeLivePlaybackPolicy.bufferingRecoveryCooldownMs
+          ) {
+            player.playVideo();
+            bufferingRecoveryAttempts += 1;
+            lastBufferingRecoveryAt = Date.now();
+            pendingPlaybackRecoveryAt = lastBufferingRecoveryAt;
+            pendingPlaybackRecoveryTime = currentTime;
+          }
+        } else {
+          bufferingSinceAt = 0;
+          bufferingRecoveryAttempts = 0;
+          lastBufferingRecoveryAt = 0;
+        }
+        if (!readinessPropsRef.current.isLiveBroadcast) {
+          reportPlaybackDiagnostics(
+            currentTime,
+            duration,
+            estimate?.driftSeconds ?? null,
+          );
+          return;
+        }
+        if (!estimate) {
+          reportPlaybackDiagnostics(currentTime, duration, null);
+          return;
+        }
+        reportPlaybackDiagnostics(
+          currentTime,
+          duration,
+          estimate.driftSeconds,
+        );
+        if (pendingSeekAt > 0) {
+          if (!estimate.isBehind) {
+            liveEdgeRecoveryCount += 1;
+            seekRecoveryAttempts = 0;
+            pendingSeekAt = 0;
+            reportPlaybackDiagnostics(
+              currentTime,
+              duration,
+              estimate.driftSeconds,
+            );
+          } else if (Date.now() - pendingSeekAt < 10_000) {
+            return;
+          } else {
+            pendingSeekAt = 0;
+          }
+        }
+        if (!estimate.isBehind) {
+          seekRecoveryAttempts = 0;
+          return;
+        }
+        if (
+          seekRecoveryAttempts < youtubeLivePlaybackPolicy.maxSeekAttempts &&
+          Date.now() - lastSeekAt >= youtubeLivePlaybackPolicy.seekCooldownMs
+        ) {
+          player.seekTo(estimate.targetSeconds, true);
+          lastSeekAt = Date.now();
+          pendingSeekAt = Date.now();
+          seekRecoveryAttempts += 1;
+          reportPlaybackDiagnostics(
+            currentTime,
+            duration,
+            estimate.driftSeconds,
+          );
+        }
+      } catch (error) {
+        console.warn("YouTube live playback check failed.", {
+          errorName: error instanceof Error ? error.name : "UnknownError",
+        });
+        reportPlaybackDiagnostics(Number.NaN, Number.NaN, null);
+      }
+    };
+
+    const startLiveSync = (
+      api: Awaited<ReturnType<typeof loadYouTubeIframeApi>>,
+    ) => {
+      if (liveSyncInterval === null) {
+        liveSyncInterval = window.setInterval(
+          () => recoverLivePlayback(api),
+          youtubeLivePlaybackPolicy.syncIntervalMs,
+        );
+      }
+    };
+
     const startReadinessHeartbeat = (
       api: Awaited<ReturnType<typeof loadYouTubeIframeApi>>,
     ) => {
-      if (maintainReadinessLease && readinessHeartbeat === null) {
+      if (
+        readinessPropsRef.current.maintainReadinessLease &&
+        readinessHeartbeat === null
+      ) {
         readinessHeartbeat = window.setInterval(
           () => reportCurrentPlayerState(api),
-          readinessHeartbeatMs,
+          youtubeLivePlaybackPolicy.readinessHeartbeatMs,
         );
       }
     };
@@ -162,8 +434,9 @@ function YouTubeLivePlayerInstance({
       if (!active || !player || !playerReady) {
         return;
       }
+      recoverLivePlayback(api);
       try {
-        if (player.getVideoData().video_id !== videoId) {
+        if (!isExpectedVideo(player, videoId)) {
           playerFailed = true;
           clearReadinessHeartbeat();
           playerReadyCallbackRef.current?.(null);
@@ -175,7 +448,7 @@ function YouTubeLivePlayerInstance({
           state === api.PlayerState.PLAYING
             ? "playing"
             : state === api.PlayerState.PAUSED
-              ? "paused"
+              ? "buffering"
               : state === api.PlayerState.BUFFERING
                 ? "buffering"
                 : state === api.PlayerState.ENDED
@@ -200,6 +473,14 @@ function YouTubeLivePlayerInstance({
         if (!active || !iframe) {
           return;
         }
+        recoverOnForeground = () => {
+          if (document.visibilityState === "visible") {
+            recoverLivePlayback(api);
+          }
+        };
+        recoverOnOnline = () => recoverLivePlayback(api);
+        document.addEventListener("visibilitychange", recoverOnForeground);
+        window.addEventListener("online", recoverOnOnline);
 
         player = new api.Player(iframe, {
           events: {
@@ -216,29 +497,31 @@ function YouTubeLivePlayerInstance({
               }
               playerReady = true;
               playerRef.current = target;
-              setPlayerInitialized(true);
+              target.getIframe().dataset.playerInstanceId = playerInstanceId;
               playerReadyCallbackRef.current?.(target);
               reportStatus("ready");
               try {
                 target.mute();
-                setIsMuted(true);
                 target.playVideo();
+                startLiveSync(api);
+                recoverLivePlayback(api);
               } catch {
-                if (!hideControls) setShowPlayAction(true);
+                setShowPlayAction(true);
               }
               window.setTimeout(() => {
                 if (!active || playerFailed) {
                   return;
                 }
-                // Player may still be buffering/CUED - this is normal during initialization
-                // Only show play action if we've been in a non-playing state for too long
                 try {
                   const currentState = target.getPlayerState();
-                  if (currentState !== api.PlayerState.PLAYING) {
-                    // Player is still initializing - don't setShowPlayAction yet
+                  if (
+                    currentState === api.PlayerState.PAUSED ||
+                    currentState === api.PlayerState.CUED
+                  ) {
+                    recoverPausedPlayback(api);
                   }
                 } catch {
-                  if (!hideControls) setShowPlayAction(true);
+                  setShowPlayAction(true);
                 }
               }, initialBufferingTimeoutMs);
               startReadinessHeartbeat(api);
@@ -273,14 +556,27 @@ function YouTubeLivePlayerInstance({
               if (status === "playing") {
                 playerFailed = false;
                 setShowPlayAction(false);
+                clearPlaybackRecoveryTimer();
+                playRecoveryAttempts = 0;
+                lastPlayAttemptAt = 0;
+                seekRecoveryAttempts = 0;
+                pendingSeekAt = 0;
                 playerRef.current = target;
                 if (!playerReady) {
                   playerReady = true;
                   playerReadyCallbackRef.current?.(target);
                 }
                 startReadinessHeartbeat(api);
+                startLiveSync(api);
+              } else if (
+                data === api.PlayerState.PAUSED ||
+                data === api.PlayerState.CUED
+              ) {
+                recoverPausedPlayback(api);
               }
-              reportStatus(status);
+              reportStatus(
+                data === api.PlayerState.PAUSED ? "buffering" : status,
+              );
             },
             onError: ({ data }) => {
               playerFailed = true;
@@ -296,9 +592,6 @@ function YouTubeLivePlayerInstance({
                 videoId,
                 playerErrorCode: data,
               });
-              if (!hideControls) {
-                setShowPlayAction(true);
-              }
               reportStatus(status, message);
             },
           },
@@ -324,49 +617,35 @@ function YouTubeLivePlayerInstance({
       });
 
     return () => {
-      if (maintainReadinessLease) {
+      if (readinessPropsRef.current.maintainReadinessLease) {
         reportStatus("unavailable", undefined, true);
       }
       active = false;
       clearReadyTimeout();
       clearReadinessHeartbeat();
+      clearLiveSyncInterval();
+      clearPlaybackRecoveryTimer();
+      if (recoverOnForeground) {
+        document.removeEventListener("visibilitychange", recoverOnForeground);
+      }
+      if (recoverOnOnline) {
+        window.removeEventListener("online", recoverOnOnline);
+      }
       playerReadyCallbackRef.current?.(null);
       if (playerRef.current === player) {
         playerRef.current = null;
       }
       player?.destroy();
     };
-  }, [
-    connectionGeneration,
-    hideControls,
-    maintainReadinessLease,
-    readinessEpoch,
-    reconnectNonce,
-    videoId,
-  ]);
+  }, [reconnectNonce, setShowPlayAction, videoId]);
 
-  const iframeUrl = buildYouTubeEmbedUrl(videoId, window.location.origin, {
-    hideControls,
-  });
+  const iframeUrl = buildYouTubeEmbedUrl(videoId, window.location.origin);
 
   const playFromUserGesture = () => {
     const player = playerRef.current;
     if (!player) return;
     try {
-      player.mute();
-      setIsMuted(true);
       player.playVideo();
-    } catch {
-      setShowPlayAction(true);
-    }
-  };
-
-  const unmute = () => {
-    const player = playerRef.current;
-    if (!player) return;
-    try {
-      player.unMute();
-      setIsMuted(false);
     } catch {
       setShowPlayAction(true);
     }
@@ -384,22 +663,14 @@ function YouTubeLivePlayerInstance({
         style={{ position: "absolute", inset: 0, width: "100%", height: "100%", border: 0 }}
         title={title}
       />
-      {showPlayAction && !hideControls && (
+      {showPlayAction && (
         <button
+          aria-label="Resume the live video"
           className="absolute left-1/2 top-1/2 z-40 -translate-x-1/2 -translate-y-1/2 rounded-full bg-charcoal px-5 py-3 text-sm font-semibold text-white shadow-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
           onClick={playFromUserGesture}
           type="button"
         >
-          Play Live Stream
-        </button>
-      )}
-      {!hideControls && !showPlayAction && isMuted && playerInitialized && (
-        <button
-          className="absolute bottom-3 right-3 z-40 rounded-full bg-charcoal/90 px-3 py-2 text-xs font-semibold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-          onClick={unmute}
-          type="button"
-        >
-          Unmute
+          Resume Live Video
         </button>
       )}
     </>
@@ -408,7 +679,7 @@ function YouTubeLivePlayerInstance({
 
 function isExpectedVideo(player: YouTubePlayer, videoId: string): boolean {
   try {
-    return player.getVideoData().video_id === videoId;
+    return getYouTubeVideoIdFromPlayerUrl(player.getVideoUrl()) === videoId;
   } catch {
     return false;
   }

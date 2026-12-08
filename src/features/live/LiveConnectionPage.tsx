@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { LoaderCircle } from "lucide-react";
 import { NavigationBackButton } from "../../components/RoleAwareNavigation";
 import { Button } from "../../components/ui/Button";
@@ -7,6 +7,7 @@ import {
   INVALID_YOUTUBE_LIVE_URL,
   parseYouTubeLiveUrl,
 } from "./youtubeLiveUrl";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
 
 type LiveConnectionPageProps = {
   token: string | null;
@@ -40,6 +41,12 @@ export function LiveConnectionPage({
   const inputVideoId = parseYouTubeLiveUrl(youtubeLink);
   const isBusy = connectState === "saving";
 
+  useEffect(() => {
+    if (!connectionError) return;
+    const timeoutId = window.setTimeout(() => setConnectionError(null), 5_000);
+    return () => window.clearTimeout(timeoutId);
+  }, [connectionError]);
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (inFlight.current) return;
@@ -67,9 +74,10 @@ export function LiveConnectionPage({
       onConnected();
     } catch (error) {
       setConnectionError(
-        error instanceof Error
-          ? error.message
-          : "The YouTube Live link could not be connected.",
+        normalizeUserFacingError(
+          error,
+          "The YouTube Live link could not be connected.",
+        ),
       );
     } finally {
       inFlight.current = false;
@@ -112,7 +120,7 @@ export function LiveConnectionPage({
               YouTube Live link
             </label>
             <input
-              autoComplete="url"
+              autoComplete="off"
               className="min-h-12 w-full rounded-control border border-border bg-white px-3 text-sm text-primary placeholder:text-muted focus-visible:border-charcoal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-charcoal/20 disabled:cursor-not-allowed disabled:bg-soft-grey"
               disabled={isBusy}
               id="youtube-live-link"
@@ -129,10 +137,15 @@ export function LiveConnectionPage({
                 YouTube link format accepted.
               </p>
             )}
-            {(connectionError || backendError) && (
+            {connectionError && (
               <p className="text-sm text-error" role="alert">
-                {connectionError ??
-                  `The saved connection could not be checked: ${backendError}`}
+                {connectionError}
+              </p>
+            )}
+            {backendError && !connectionError && (
+              <p className="text-sm text-secondary" role="status">
+                The saved connection status is unavailable. You can still enter
+                a new YouTube Live link.
               </p>
             )}
             {backendError && (

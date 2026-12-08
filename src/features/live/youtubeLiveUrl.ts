@@ -1,3 +1,5 @@
+import { youtubeLivePlaybackPolicy } from "./youtubeLivePlaybackPolicy.js";
+
 const videoIdPattern = /^[A-Za-z0-9_-]{11}$/;
 const supportedHosts = new Set([
   "youtube.com",
@@ -10,7 +12,10 @@ const supportedHosts = new Set([
 export const INVALID_YOUTUBE_LIVE_URL =
   "Paste the viewer-facing YouTube watch or Live link. Studio and Live Control Room links cannot be played here.";
 
-export function buildYouTubeEmbedUrl(videoId: string, origin: string): string {
+export function buildYouTubeEmbedUrl(
+  videoId: string,
+  origin: string,
+): string {
   if (!videoIdPattern.test(videoId)) {
     throw new TypeError("A valid YouTube video ID is required.");
   }
@@ -30,9 +35,13 @@ export function buildYouTubeEmbedUrl(videoId: string, origin: string): string {
   embedUrl.search = new URLSearchParams({
     enablejsapi: "1",
     origin: appOrigin.origin,
-    playsinline: "1",
-    controls: "1",
-    rel: "0",
+    playsinline: String(youtubeLivePlaybackPolicy.playsinline),
+    controls: String(youtubeLivePlaybackPolicy.controls),
+    disablekb: String(youtubeLivePlaybackPolicy.disablekb),
+    fs: String(youtubeLivePlaybackPolicy.fs),
+    autoplay: String(youtubeLivePlaybackPolicy.autoplay),
+    mute: String(youtubeLivePlaybackPolicy.mute),
+    rel: String(youtubeLivePlaybackPolicy.rel),
   }).toString();
   return embedUrl.toString();
 }
@@ -76,5 +85,38 @@ export function parseYouTubeLiveUrl(value: string): string | null {
     videoId = pathSegments[1];
   }
 
+  return videoId && videoIdPattern.test(videoId) ? videoId : null;
+}
+
+export function getYouTubeVideoIdFromPlayerUrl(value: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.port ||
+    !supportedHosts.has(url.hostname.toLowerCase())
+  ) {
+    return null;
+  }
+  if (url.hostname.toLowerCase().endsWith("youtu.be")) {
+    const [videoId, ...remainingPath] = url.pathname.split("/").filter(Boolean);
+    return remainingPath.length === 0 && videoIdPattern.test(videoId ?? "")
+      ? videoId
+      : null;
+  }
+  const pathSegments = url.pathname.split("/").filter(Boolean);
+  const videoId =
+    url.pathname === "/watch"
+      ? url.searchParams.get("v")
+      : ["embed", "live"].includes(pathSegments[0] ?? "") &&
+          pathSegments.length === 2
+        ? pathSegments[1]
+        : null;
   return videoId && videoIdPattern.test(videoId) ? videoId : null;
 }

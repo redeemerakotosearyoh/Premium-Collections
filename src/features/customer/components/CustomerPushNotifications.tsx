@@ -26,49 +26,85 @@ export function CustomerPushNotifications({
   }
 
   if (variant === "landing") {
-    if (
-      push.status === "subscribed" ||
-      push.status === "checking" ||
-      push.status === "denied" ||
-      push.status === "unsupported"
-    ) {
+    if (push.status === "checking") {
       return null;
     }
 
-    const canEnable =
-      push.status === "prompt" ||
-      push.status === "dismissed" ||
-      push.status === "error";
-
     return (
-      <section aria-label="Live notifications" className="customer-offline-notification mt-7 text-center">
-        <div className="mt-3 flex justify-center">
-          {canEnable && (
-            <button
-              className="mx-auto inline-flex min-h-12 w-full max-w-xs items-center justify-center gap-2 rounded-full bg-charcoal px-5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-charcoal/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-charcoal/40 focus-visible:ring-offset-2"
-              onClick={() => void push.enable()}
-              type="button"
-            >
-              <BellRing aria-hidden="true" size={17} />
-              {push.status === "error"
-                ? "Try again"
-                : "Enable notifications"}
-            </button>
-          )}
-          {push.status === "working" && (
-            <span
-              className="inline-flex min-h-11 items-center"
-              role="status"
-            >
-              <LoaderCircle
-                aria-hidden="true"
-                className="animate-spin"
-                size={15}
-              />
-              <span className="sr-only">Updating notification settings</span>
-            </span>
-          )}
-        </div>
+      <section
+        aria-label="Live notifications"
+        className="customer-offline-notification mt-7 text-center"
+      >
+        {(push.status === "prompt" || push.status === "error") && (
+          <>
+            <p className="mx-auto max-w-sm text-xs leading-5 text-muted">
+              Get an alert when a Premium Collections live shopping session
+              starts. You can change this choice later.
+            </p>
+            <div className="mt-3 flex flex-wrap justify-center gap-2">
+              <button
+                className="inline-flex min-h-12 w-full max-w-xs items-center justify-center gap-2 rounded-full bg-charcoal px-5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-charcoal/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-charcoal/40 focus-visible:ring-offset-2"
+                onClick={() => void push.enable()}
+                type="button"
+              >
+                <BellRing aria-hidden="true" size={17} />
+                {push.status === "error" ? "Try again" : "Enable notifications"}
+              </button>
+              {push.status === "prompt" && (
+                <button
+                  className="min-h-11 rounded-full px-4 text-sm font-medium text-charcoal/70 hover:bg-black/5 hover:text-charcoal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-charcoal/40"
+                  onClick={handleDismiss}
+                  type="button"
+                >
+                  Not now
+                </button>
+              )}
+            </div>
+          </>
+        )}
+        {push.status === "dismissed" && (
+          <p className="mx-auto max-w-sm text-xs leading-5 text-muted" role="status">
+            No problem. You can turn on live alerts later from notification
+            settings in the live room.
+          </p>
+        )}
+        {push.status === "disabled" && (
+          <p className="mx-auto max-w-sm text-xs leading-5 text-muted" role="status">
+            Live alerts are off. You can turn them back on from notification
+            settings in the live room.
+          </p>
+        )}
+        {push.status === "subscribed" && (
+          <p className="mx-auto max-w-sm text-xs leading-5 text-muted" role="status">
+            Live alerts are on. You can turn them off from notification settings
+            in the live room.
+          </p>
+        )}
+        {push.status === "denied" && (
+          <p className="mx-auto max-w-sm text-xs leading-5 text-muted" role="status">
+            Notifications are blocked in this browser. You can change that in
+            your browser or device settings.
+          </p>
+        )}
+        {push.status === "unsupported" && (
+          <p className="mx-auto max-w-sm text-xs leading-5 text-muted" role="status">
+            Push notifications are not available in this browser context.
+          </p>
+        )}
+        {push.status === "working" && (
+          <span className="mt-3 inline-flex min-h-11 items-center gap-2" role="status">
+            <LoaderCircle aria-hidden="true" className="animate-spin" size={15} />
+            <span className="text-xs">Updating notification settings</span>
+          </span>
+        )}
+        {push.status === "error" && (
+          <p
+            className="mx-auto mt-2 max-w-sm text-xs leading-5 text-rose-700"
+            role="alert"
+          >
+            {push.errorMessage}
+          </p>
+        )}
       </section>
     );
   }
@@ -113,6 +149,8 @@ export function CustomerPushNotifications({
                 ? "Alerts blocked"
                 : push.status === "unsupported"
                   ? "Alerts unavailable"
+                  : push.status === "disabled" || push.status === "dismissed"
+                    ? "Alerts off"
                 : push.status === "working"
                   ? "Updating…"
                   : push.status === "checking"
@@ -141,7 +179,9 @@ export function CustomerPushNotifications({
               >
                 {push.status === "subscribed"
                   ? "Notifications are on"
-                  : "Get notified when we're live"}
+                  : push.status === "disabled"
+                    ? "Notifications are off"
+                    : "Get notified when we're live"}
               </h2>
               <p className="mt-1 text-xs leading-5 text-white/75">
                 Get an alert when a Premium Collections shopping session starts.
@@ -168,6 +208,16 @@ export function CustomerPushNotifications({
             <p className="mt-3 text-xs leading-5 text-white/75" role="status">
               Notifications are blocked in this browser. You can change that in
               the browser or device settings.
+            </p>
+          )}
+          {push.status === "disabled" && (
+            <p className="mt-3 text-xs leading-5 text-white/75" role="status">
+              Alerts are off. You can turn them back on whenever you like.
+            </p>
+          )}
+          {push.status === "dismissed" && (
+            <p className="mt-3 text-xs leading-5 text-white/75" role="status">
+              No problem. Enable alerts here whenever you are ready.
             </p>
           )}
           {push.status === "unsupported" && (

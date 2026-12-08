@@ -13,11 +13,14 @@ export type YouTubePlayerOptions = {
 export type YouTubePlayer = {
   destroy: () => void;
   getIframe: () => HTMLIFrameElement;
-  getVideoData: () => { isLive?: boolean; video_id?: string };
+  getVideoUrl: () => string;
+  getPlayerState: () => number;
+  getCurrentTime: () => number;
+  getDuration: () => number;
   isMuted: () => boolean;
   mute: () => void;
-  pauseVideo: () => void;
   playVideo: () => void;
+  seekTo: (seconds: number, allowSeekAhead: boolean) => void;
   unMute: () => void;
 };
 
@@ -41,7 +44,7 @@ type YouTubeWindow = Window & {
 };
 
 export type YouTubePlayerReadyEvent = { target: YouTubePlayer };
-export type YouTubePlayerStateEvent = { data: number };
+export type YouTubePlayerStateEvent = { data: number; target: YouTubePlayer };
 export type YouTubePlayerErrorEvent = { data: number };
 
 let apiPromise: Promise<YouTubeIframeApi> | null = null;

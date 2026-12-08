@@ -1,0 +1,849 @@
+import { PGlite } from "@electric-sql/pglite";
+import { readdir, readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  pushNotificationWorkflowAssertionsSql,
+  pushCancellationAssertionsSql,
+  pushCancellationFixtureSql,
+} from "../../push-cancellation-test-fixture.js";
+
+const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
+const migrationDirectory = resolve(root, "supabase/migrations");
+const db = new PGlite();
+
+await db.exec(`
+  create role anon;
+  create role authenticated;
+  create role service_role;
+`);
+
+const names = (await readdir(migrationDirectory))
+  .filter((name) => /^\d+_.+\.sql$/.test(name))
+  .sort();
+
+const applied = [];
+const failures = [];
+const pushCancellationRegressionTests = [];
+const pushBaselineRegressionTests = [];
+const readinessEpochUpgradeAssertions = [];
+
+for (const name of names) {
+  const sql = await readFile(resolve(migrationDirectory, name), "utf8");
+  try {
+    if (name === "20261207130000_cancel_ended_live_session_push.sql") {
+      await db.exec(pushCancellationFixtureSql);
+    }
+    await db.exec(sql);
+    if (name === "20261206090000_durable_youtube_readiness.sql") {
+      await db.exec(`
+        update public.live_room_state
+        set youtube_video_id = 'abcdefghijk',
+            youtube_status = 'live',
+            youtube_verified_at = now(),
+            youtube_connection_generation = 3,
+            youtube_readiness_player_instance = '00000000-0000-4000-8000-000000000201',
+            session_id = '00000000-0000-4000-8000-000000000202',
+            session_video_id = 'abcdefghijk',
+            session_status = 'live',
+            session_started_at = now()
+        where room_key = 'daavi';
+
+        insert into public.youtube_playback_readiness (
+          room_key, video_id, connection_generation, session_id,
+          reporter_identity, player_instance_id, report_sequence,
+          playback_status, server_reported_at, expires_at
+        ) values (
+          'daavi', 'abcdefghijk', 3,
+          '00000000-0000-4000-8000-000000000202',
+          'pre-epoch-player',
+          '00000000-0000-4000-8000-000000000201',
+          1, 'playing', now(), now() + interval '45 seconds'
+        );
+      `);
+    }
+    if (name === "20261207090000_youtube_readiness_session_epoch.sql") {
+      const state = await db.query(`
+        select youtube_video_id, youtube_status, youtube_connection_generation,
+               youtube_readiness_epoch, youtube_readiness_player_instance,
+               session_id, session_video_id, session_status
+        from public.live_room_state
+        where room_key = 'daavi'
+      `);
+      const readiness = await db.query(`
+        select count(*)::integer as count
+        from public.youtube_playback_readiness
+        where room_key = 'daavi'
+      `);
+      const row = state.rows[0];
+      if (
+        row?.youtube_video_id !== "abcdefghijk" ||
+        row?.youtube_status !== "live" ||
+        Number(row?.youtube_connection_generation) !== 3 ||
+        Number(row?.youtube_readiness_epoch) < 2 ||
+        row?.youtube_readiness_player_instance !== null ||
+        row?.session_id !== "00000000-0000-4000-8000-000000000202" ||
+        row?.session_video_id !== "abcdefghijk" ||
+        row?.session_status !== "live" ||
+        Number(readiness.rows[0]?.count) !== 0
+      ) {
+        throw new Error(
+          "The readiness epoch migration did not preserve the live session and connection while invalidating stale player readiness",
+        );
+      }
+      readinessEpochUpgradeAssertions.push(
+        "epoch upgrade preserves the connected YouTube stream and active session while invalidating old player readiness",
+      );
+      await db.exec(`
+        update public.live_room_state
+        set youtube_video_id = null,
+            youtube_status = 'unverified',
+            youtube_verified_at = null,
+            youtube_readiness_player_instance = null,
+            session_id = null,
+            session_video_id = null,
+            session_status = 'offline',
+            session_started_at = null
+        where room_key = 'daavi';
+      `);
+    }
+    if (name === "20261207120000_push_notification_lifecycle_baseline.sql") {
+      await db.exec(pushNotificationWorkflowAssertionsSql);
+      const before = await db.query(`
+        select
+          (select count(*)::integer from public.push_subscriptions) as subscriptions,
+          (select count(*)::integer from public.push_session_notifications) as markers,
+          (select count(*)::integer from public.push_notification_runs) as runs,
+          (select count(*)::integer from public.push_notification_deliveries) as deliveries
+      `);
+      await db.exec(sql);
+      const after = await db.query(`
+        select
+          (select count(*)::integer from public.push_subscriptions) as subscriptions,
+          (select count(*)::integer from public.push_session_notifications) as markers,
+          (select count(*)::integer from public.push_notification_runs) as runs,
+          (select count(*)::integer from public.push_notification_deliveries) as deliveries
+      `);
+      if (JSON.stringify(before.rows[0]) !== JSON.stringify(after.rows[0])) {
+        throw new Error("Reapplying the baseline changed existing push history");
+      }
+      pushBaselineRegressionTests.push(
+        "fresh lifecycle tables, indexes, constraints, RLS, and service-role grants",
+        "session-start enqueue, duplicate prevention, claim and delivered completion",
+        "retryable and expired outcomes, lease cleanup, and delivery summary",
+        "baseline re-run preserves existing subscription and notification rows",
+        "reviewed routine signatures, fixed search paths, and restricted execution",
+      );
+    }
+    if (name === "20261207130000_cancel_ended_live_session_push.sql") {
+      await db.exec(pushCancellationAssertionsSql);
+      pushCancellationRegressionTests.push(
+        "backfilled ended sessions; pending, processing, and retryable deliveries",
+        "expired, delivered, and permanently failed statuses preserved",
+        "processing leases cleared and completion constraints enforced",
+        "markers, delivery rows, and audit history retained",
+        "session-end trigger completes cancellation; RPC signature and grants verified",
+      );
+    }
+    applied.push(name);
+  } catch (error) {
+    failures.push({
+      migration: name,
+      message:
+        error instanceof Error
+          ? error.message
+          : "Unknown PostgreSQL-compatible validation error",
+      position:
+        error && typeof error === "object" && "position" in error
+          ? error.position
+          : null,
+      detail:
+        error && typeof error === "object" && "detail" in error
+          ? error.detail
+          : null,
+      hint:
+        error && typeof error === "object" && "hint" in error
+          ? error.hint
+          : null,
+    });
+    break;
+  }
+}
+
+if (failures.length > 0) {
+  console.log(
+    JSON.stringify(
+      {
+        engine: "PGlite PostgreSQL-compatible disposable runtime",
+        hostedPostgresqlValidation: false,
+        appliedCount: applied.length,
+        applied,
+        failureCount: failures.length,
+        failures,
+      },
+      null,
+      2,
+    ),
+  );
+  await db.close();
+  process.exit(1);
+}
+const requiredTables = [
+  "live_room_state",
+  "youtube_playback_readiness",
+  "live_session_history",
+  "live_messages",
+  "live_reactions",
+  "live_claims",
+  "live_room_viewer_presence",
+  "live_room_viewer_customers",
+  "live_room_dashboard_viewer_presence",
+  "live_room_viewer_likes",
+  "live_room_viewer_like_batches",
+  "live_customer_moderation",
+  "live_session_overlays",
+  "push_subscriptions",
+  "push_session_notifications",
+  "push_notification_runs",
+  "push_notification_deliveries",
+  "live_claim_status_history",
+  "live_data_retention_settings",
+  "database_cleanup_runs",
+];
+
+const tableResults = {};
+for (const table of requiredTables) {
+  const result = await db.query(
+    "select to_regclass($1) is not null as exists",
+    [`public.${table}`],
+  );
+  tableResults[table] = result.rows[0]?.exists === true;
+}
+
+const requiredColumns = {
+  live_room_state: [
+    "youtube_connection_generation",
+    "youtube_readiness_epoch",
+    "youtube_readiness_player_instance",
+  ],
+  youtube_playback_readiness: [
+    "room_key",
+    "video_id",
+    "connection_generation",
+    "readiness_epoch",
+    "session_id",
+    "reporter_identity",
+    "player_instance_id",
+    "report_sequence",
+    "playback_status",
+    "server_reported_at",
+    "expires_at",
+    "updated_at",
+  ],
+};
+const columnResults = {};
+for (const [table, columns] of Object.entries(requiredColumns)) {
+  const result = await db.query(
+    `select column_name
+       from information_schema.columns
+      where table_schema = 'public'
+        and table_name = $1
+        and column_name = any($2::text[])`,
+    [table, columns],
+  );
+  columnResults[table] = result.rows.map((row) => row.column_name);
+}
+
+const rpcNames = [
+  "set_live_room_youtube",
+  "set_live_room_youtube_verification",
+  "set_live_room_youtube_status",
+  "clear_live_room_youtube",
+  "set_live_room_session",
+  "report_live_room_youtube_readiness",
+  "get_live_room_youtube_readiness",
+  "invalidate_live_room_youtube_readiness",
+  "heartbeat_live_room_dashboard_viewer",
+  "leave_live_room_dashboard_viewer",
+  "cancel_push_notification_run",
+  "enqueue_push_notification_run",
+  "enqueue_push_notification_run_on_session_start",
+  "claim_push_notification_deliveries",
+  "complete_push_notification_delivery",
+  "get_push_notification_delivery_summary",
+  "heartbeat_live_room_viewer",
+  "leave_live_room_viewer",
+  "get_live_room_viewer_count",
+  "get_live_room_viewers",
+  "get_live_room_summary",
+  "record_live_room_viewer_likes",
+  "create_live_message",
+  "page_live_messages",
+  "set_live_customer_moderation",
+  "set_live_session_pinned_text",
+  "record_dashboard_auth_event",
+  "set_live_data_retention_settings",
+  "preview_live_data_cleanup",
+  "run_live_data_cleanup",
+  "get_daavi_database_overview",
+  "get_daavi_database_diagnostics",
+];
+const requiredRpcSignatures = [
+  "public.set_live_room_youtube(text,text,text)",
+  "public.set_live_room_session(boolean,text,text,text,bigint)",
+  "public.set_live_room_youtube_status(text,text,text)",
+  "public.set_live_room_youtube_verification(text,text,text,text)",
+  "public.clear_live_room_youtube(text,text)",
+  "public.report_live_room_youtube_readiness(text,bigint,bigint,text,uuid,bigint,text)",
+  "public.create_live_message(uuid,uuid,text,text,text,text,uuid)",
+  "public.create_live_reaction(uuid,uuid,text,text,text,text)",
+  "public.set_live_session_pinned_text(uuid,text,text,integer,text,text)",
+  "public.set_live_customer_moderation(uuid,uuid,text,text,boolean,integer,text,text)",
+  "public.page_live_messages(uuid,timestamp with time zone,uuid,integer,boolean)",
+  "public.get_live_room_summary(uuid)",
+  "public.heartbeat_live_room_dashboard_viewer(uuid,text,text,uuid,text)",
+  "public.leave_live_room_dashboard_viewer(uuid,text,text,uuid)",
+  "public.record_live_room_viewer_likes(uuid,uuid,text,text,uuid,text,integer)",
+  "public.get_live_room_youtube_readiness(text,bigint,uuid)",
+  "public.invalidate_live_room_youtube_readiness(text,bigint)",
+  "public.enqueue_push_notification_run(uuid)",
+  "public.enqueue_push_notification_run_on_session_start()",
+  "public.claim_push_notification_deliveries(uuid,integer,integer)",
+  "public.complete_push_notification_delivery(uuid,uuid,text,text,integer)",
+  "public.get_push_notification_delivery_summary()",
+  "public.cancel_push_notification_run(uuid)",
+  "public.record_dashboard_auth_event(text,text,text,text)",
+  "public.set_live_data_retention_settings(integer,integer,integer,integer,integer,text,text)",
+  "public.preview_live_data_cleanup()",
+  "public.run_live_data_cleanup(text,text,boolean)",
+  "public.get_daavi_database_overview()",
+  "public.get_daavi_database_diagnostics()",
+];
+
+const rpcResults = {};
+for (const rpc of rpcNames) {
+  const result = await db.query(
+    `select count(*)::integer as count
+       from pg_catalog.pg_proc as p
+       join pg_catalog.pg_namespace as n
+         on n.oid = p.pronamespace
+      where n.nspname = 'public'
+        and p.proname = $1`,
+    [rpc],
+  );
+  rpcResults[rpc] = Number(result.rows[0]?.count) > 0;
+}
+
+for (const [table, exists] of Object.entries(tableResults)) {
+  if (!exists) {
+    failures.push({
+      migration: "schema-verification",
+      message: `Required table is missing: public.${table}`,
+    });
+  }
+}
+for (const [table, expectedColumns] of Object.entries(requiredColumns)) {
+  const actualColumns = columnResults[table] ?? [];
+  for (const column of expectedColumns) {
+    if (!actualColumns.includes(column)) {
+      failures.push({
+        migration: "schema-verification",
+        message: `Required column is missing: public.${table}.${column}`,
+      });
+    }
+  }
+}
+for (const [rpc, exists] of Object.entries(rpcResults)) {
+  if (!exists) {
+    failures.push({
+      migration: "schema-verification",
+      message: `Required RPC is missing: public.${rpc}`,
+    });
+  }
+}
+const signatureResults = {};
+for (const signature of requiredRpcSignatures) {
+  const result = await db.query(
+    "select to_regprocedure($1) is not null as exists",
+    [signature],
+  );
+  signatureResults[signature] = result.rows[0]?.exists === true;
+  if (!signatureResults[signature]) {
+    failures.push({
+      migration: "schema-verification",
+      message: `Required application RPC signature is missing: ${signature}`,
+    });
+  }
+}
+
+const singleSignatureRpcNames = [
+  "cancel_push_notification_run",
+  "clear_live_room_youtube",
+  "get_live_room_summary",
+  "get_live_room_youtube_readiness",
+  "heartbeat_live_room_dashboard_viewer",
+  "invalidate_live_room_youtube_readiness",
+  "leave_live_room_dashboard_viewer",
+  "record_live_room_viewer_likes",
+  "report_live_room_youtube_readiness",
+  "set_live_room_session",
+  "set_live_room_youtube",
+  "set_live_room_youtube_status",
+  "set_live_room_youtube_verification",
+  "create_live_message",
+  "set_live_session_pinned_text",
+  "set_live_customer_moderation",
+  "record_dashboard_auth_event",
+  "set_live_data_retention_settings",
+  "preview_live_data_cleanup",
+  "run_live_data_cleanup",
+  "get_daavi_database_overview",
+  "get_daavi_database_diagnostics",
+];
+const rpcOverloadResults = {};
+for (const rpc of singleSignatureRpcNames) {
+  const result = await db.query(
+    `select count(*)::integer as count
+       from pg_catalog.pg_proc as p
+       join pg_catalog.pg_namespace as n
+         on n.oid = p.pronamespace
+      where n.nspname = 'public'
+        and p.proname = $1`,
+    [rpc],
+  );
+  rpcOverloadResults[rpc] = Number(result.rows[0]?.count);
+  if (rpcOverloadResults[rpc] !== 1) {
+    failures.push({
+      migration: "schema-verification",
+      message: `Expected exactly one current application signature for public.${rpc}; found ${rpcOverloadResults[rpc]}`,
+    });
+  }
+}
+
+const restrictedRpcSignatures = [
+  "public.record_dashboard_auth_event(text,text,text,text)",
+  "public.set_live_data_retention_settings(integer,integer,integer,integer,integer,text,text)",
+  "public.preview_live_data_cleanup()",
+  "public.run_live_data_cleanup(text,text,boolean)",
+  "public.get_daavi_database_overview()",
+  "public.get_daavi_database_diagnostics()",
+  "public.cancel_push_notification_run(uuid)",
+  "public.clear_live_room_youtube(text,text)",
+  "public.get_live_room_summary(uuid)",
+  "public.get_live_room_youtube_readiness(text,bigint,uuid)",
+  "public.heartbeat_live_room_dashboard_viewer(uuid,text,text,uuid,text)",
+  "public.invalidate_live_room_youtube_readiness(text,bigint)",
+  "public.leave_live_room_dashboard_viewer(uuid,text,text,uuid)",
+  "public.record_live_room_viewer_likes(uuid,uuid,text,text,uuid,text,integer)",
+  "public.report_live_room_youtube_readiness(text,bigint,bigint,text,uuid,bigint,text)",
+  "public.set_live_room_session(boolean,text,text,text,bigint)",
+  "public.set_live_room_youtube(text,text,text)",
+  "public.set_live_room_youtube_status(text,text,text)",
+  "public.set_live_room_youtube_verification(text,text,text,text)",
+  "public.create_live_message(uuid,uuid,text,text,text,text,uuid)",
+  "public.set_live_session_pinned_text(uuid,text,text,integer,text,text)",
+  "public.set_live_customer_moderation(uuid,uuid,text,text,boolean,integer,text,text)",
+];
+const securityResults = {};
+for (const signature of restrictedRpcSignatures) {
+  const result = await db.query(
+    `select
+       p.prosecdef as security_definer,
+       p.proconfig @>
+         array['search_path=pg_catalog, public, pg_temp']::text[] as fixed_search_path,
+       has_function_privilege('service_role', p.oid, 'EXECUTE') as service_role,
+       has_function_privilege('anon', p.oid, 'EXECUTE') as anon,
+       has_function_privilege('authenticated', p.oid, 'EXECUTE') as authenticated
+     from pg_catalog.pg_proc as p
+     where p.oid = to_regprocedure($1)`,
+    [signature],
+  );
+  const access = result.rows[0];
+  const valid =
+    access?.security_definer === true &&
+    access.fixed_search_path === true &&
+    access.service_role === true &&
+    access.anon === false &&
+    access.authenticated === false;
+  securityResults[signature] = valid;
+  if (!valid) {
+    failures.push({
+      migration: "schema-verification",
+      message: `RPC security contract is incorrect or missing: ${signature}`,
+    });
+  }
+}
+
+const pauseArtifacts = await db.query(`
+  select
+    exists (
+      select 1
+      from information_schema.columns
+      where table_schema = 'public'
+        and table_name = 'live_room_state'
+        and column_name = 'session_paused'
+    ) as pause_column,
+    to_regprocedure(
+      'public.set_live_room_session_paused(boolean,text,text)'
+    ) is not null as pause_rpc,
+    to_regprocedure('public.reset_live_room_pause_state()') is not null
+      as pause_trigger_function,
+    exists (
+      select 1
+      from pg_catalog.pg_trigger
+      where tgname = 'live_room_state_reset_pause'
+        and not tgisinternal
+    ) as pause_trigger
+`);
+if (Object.values(pauseArtifacts.rows[0] ?? {}).some(Boolean)) {
+  failures.push({
+    migration: "schema-verification",
+    message: "Legacy application pause state or routines remain in the final schema",
+  });
+}
+
+const readinessTableSecurity = await db.query(`
+  select
+    relation.relrowsecurity as rls_enabled,
+    has_table_privilege('service_role', relation.oid, 'select') as service_select,
+    has_table_privilege('service_role', relation.oid, 'insert') as service_insert,
+    has_table_privilege('service_role', relation.oid, 'update') as service_update,
+    has_table_privilege('service_role', relation.oid, 'delete') as service_delete,
+    has_table_privilege('anon', relation.oid, 'select') as anon_select,
+    has_table_privilege('authenticated', relation.oid, 'select') as authenticated_select,
+    (
+      select count(*)::integer
+      from pg_catalog.pg_policies as policy
+      where policy.schemaname = 'public'
+        and policy.tablename = 'youtube_playback_readiness'
+    ) as policy_count,
+    exists (
+      select 1
+      from pg_catalog.pg_indexes
+      where schemaname = 'public'
+        and tablename = 'youtube_playback_readiness'
+        and indexname = 'youtube_playback_readiness_lookup_idx'
+    ) as lookup_index
+  from pg_catalog.pg_class as relation
+  join pg_catalog.pg_namespace as namespace
+    on namespace.oid = relation.relnamespace
+  where namespace.nspname = 'public'
+    and relation.relname = 'youtube_playback_readiness'
+`);
+const readinessSecurity = readinessTableSecurity.rows[0];
+if (
+  readinessSecurity?.rls_enabled !== true ||
+  readinessSecurity.service_select !== true ||
+  readinessSecurity.service_insert !== true ||
+  readinessSecurity.service_update !== true ||
+  readinessSecurity.service_delete !== true ||
+  readinessSecurity.anon_select !== false ||
+  readinessSecurity.authenticated_select !== false ||
+  Number(readinessSecurity.policy_count) !== 0 ||
+  readinessSecurity.lookup_index !== true
+) {
+  failures.push({
+    migration: "schema-verification",
+    message: "YouTube readiness table RLS, grants, policies, or index are incorrect",
+  });
+}
+
+const readinessLifecycleAssertions = [];
+try {
+  const videoId = "abcdefghijk";
+  const actorIdentity = "migration-contract-test";
+  const playerInstanceId = "00000000-0000-4000-8000-000000000101";
+  await db.query(
+    "select public.set_live_room_youtube($1, $2, $3)",
+    [videoId, "business-owner", actorIdentity],
+  );
+  await db.query(
+    "select public.set_live_room_youtube_verification($1, $2, $3, $4)",
+    [videoId, "live", "business-owner", actorIdentity],
+  );
+  const stateResult = await db.query(`
+    select youtube_connection_generation, youtube_readiness_epoch
+    from public.live_room_state
+    where room_key = 'daavi'
+  `);
+  const connectionGeneration = Number(
+    stateResult.rows[0]?.youtube_connection_generation,
+  );
+  const readinessEpoch = Number(stateResult.rows[0]?.youtube_readiness_epoch);
+  if (
+    !Number.isSafeInteger(connectionGeneration) ||
+    connectionGeneration < 1 ||
+    !Number.isSafeInteger(readinessEpoch) ||
+    readinessEpoch < 1
+  ) {
+    throw new Error("The shared YouTube generation or readiness epoch is invalid");
+  }
+
+  const reportReadiness = async (sequence, status) => {
+    const result = await db.query(
+      `select public.report_live_room_youtube_readiness(
+         $1, $2, $3, $4, $5, $6, $7
+       ) as result`,
+      [
+        videoId,
+        connectionGeneration,
+        readinessEpoch,
+        actorIdentity,
+        playerInstanceId,
+        sequence,
+        status,
+      ],
+    );
+    if (result.rows[0]?.result?.accepted !== true) {
+      throw new Error(`The current ${status} readiness report was not accepted`);
+    }
+  };
+  const readReadiness = async (sessionId = null) => {
+    const result = await db.query(
+      `select public.get_live_room_youtube_readiness(
+         $1, $2, $3
+       ) as result`,
+      [videoId, connectionGeneration, sessionId],
+    );
+    return result.rows[0]?.result;
+  };
+
+  await reportReadiness(1, "ready");
+  if ((await readReadiness())?.status !== "ready") {
+    throw new Error("The readiness getter did not return the accepted ready state");
+  }
+  await reportReadiness(2, "playing");
+  if ((await readReadiness())?.status !== "playing") {
+    throw new Error("The readiness getter did not return the current playing state");
+  }
+
+  const startResult = await db.query(
+    `select public.set_live_room_session(
+       true, $1, $2, $3, $4
+     ) as result`,
+    ["business-owner", videoId, actorIdentity, connectionGeneration],
+  );
+  const started = startResult.rows[0]?.result;
+  const sessionId = started?.session?.sessionId;
+  if (
+    started?.changed !== true ||
+    started.session?.status !== "live" ||
+    typeof sessionId !== "string" ||
+    Object.prototype.hasOwnProperty.call(started.session, "isPaused")
+  ) {
+    throw new Error("The verified YouTube player did not start a pause-free live session");
+  }
+  readinessLifecycleAssertions.push(
+    "ready and playing reports are retrievable and authorize only the matching verified player",
+  );
+
+  const endResult = await db.query(
+    `select public.set_live_room_session(
+       false, $1, null, $2, $3
+     ) as result`,
+    ["business-owner", actorIdentity, connectionGeneration],
+  );
+  const ended = endResult.rows[0]?.result;
+  const finalState = await db.query(`
+    select youtube_video_id, youtube_status, session_status,
+           youtube_connection_generation, youtube_readiness_epoch
+    from public.live_room_state
+    where room_key = 'daavi'
+  `);
+  const finalRow = finalState.rows[0];
+  const postEndReadiness = await readReadiness();
+  if (
+    ended?.changed !== true ||
+    ended.session?.status !== "offline" ||
+    finalRow?.youtube_video_id !== videoId ||
+    finalRow?.youtube_status !== "live" ||
+    finalRow?.session_status !== "offline" ||
+    Number(finalRow?.youtube_connection_generation) !== connectionGeneration ||
+    Number(finalRow?.youtube_readiness_epoch) <= readinessEpoch ||
+    postEndReadiness?.status !== null
+  ) {
+    throw new Error(
+      `Ending the app session changed the YouTube connection or retained stale readiness: ${JSON.stringify(
+        { ended, finalRow, postEndReadiness },
+      )}`,
+    );
+  }
+  readinessLifecycleAssertions.push(
+    "ending the application session invalidates readiness without ending the YouTube connection",
+  );
+
+  try {
+    await db.query(
+      `select public.set_live_room_session(
+         true, $1, $2, $3, $4
+       )`,
+      ["business-owner", videoId, actorIdentity, connectionGeneration],
+    );
+    throw new Error("Starting without current readiness unexpectedly succeeded");
+  } catch (error) {
+    if (
+      !(error instanceof Error) ||
+      !error.message.includes("The YouTube player is not currently playing")
+    ) {
+      throw error;
+    }
+  }
+  readinessLifecycleAssertions.push(
+    "session start fails closed when no current player readiness exists",
+  );
+} catch (error) {
+  failures.push({
+    migration: "schema-contract-verification",
+    message:
+      error instanceof Error
+        ? error.message
+        : "Unknown YouTube readiness/session contract failure",
+  });
+}
+
+if (rpcResults.page_live_messages) {
+  try {
+    const sessionId = "00000000-0000-4000-8000-000000000101";
+    const messageIds = [
+      "00000000-0000-4000-8000-000000000111",
+      "00000000-0000-4000-8000-000000000112",
+      "00000000-0000-4000-8000-000000000113",
+      "00000000-0000-4000-8000-000000000114",
+    ];
+    await db.query(
+      `insert into public.live_session_history
+         (id, video_id, started_at, started_by, started_by_identity)
+       values ($1, 'abcdefghijk', '2026-01-01T00:00:00Z', 'business-owner', 'test')`,
+      [sessionId],
+    );
+    for (const [index, id] of messageIds.entries()) {
+      await db.query(
+        `insert into public.live_messages
+           (id, session_id, author_name, actor_role, message, created_at, removed_at)
+         values ($1, $2, 'Customer', 'customer', $3, $4, $5)`,
+        [
+          id,
+          sessionId,
+          `Message ${index}`,
+          index < 2
+            ? "2026-01-01T00:00:00Z"
+            : "2026-01-01T00:00:01Z",
+          index === 3 ? "2026-01-01T00:00:02Z" : null,
+        ],
+      );
+    }
+
+    const visiblePage = await db.query(
+      `select id::text
+         from public.page_live_messages($1, null, null, 100, false)`,
+      [sessionId],
+    );
+    const expectedVisibleIds = messageIds.slice(0, 3);
+    if (
+      visiblePage.rows.map((row) => row.id).join(",") !==
+      expectedVisibleIds.join(",")
+    ) {
+      failures.push({
+        migration: "schema-verification",
+        message: "page_live_messages did not return visible rows in chronological cursor order",
+      });
+    }
+
+    const firstPage = await db.query(
+      `select id::text, created_at
+         from public.page_live_messages($1, null, null, 2, false)`,
+      [sessionId],
+    );
+    const olderPage = await db.query(
+      `select id::text
+         from public.page_live_messages($1, $2, $3, 100, false)`,
+      [sessionId, firstPage.rows[0].created_at, firstPage.rows[0].id],
+    );
+    if (
+      firstPage.rows.map((row) => row.id).join(",") !==
+        messageIds.slice(1, 3).join(",") ||
+      olderPage.rows.map((row) => row.id).join(",") !== messageIds[0]
+    ) {
+      failures.push({
+        migration: "schema-verification",
+        message: "page_live_messages keyset pagination skipped or reordered rows",
+      });
+    }
+
+    const removedRows = await db.query(
+      `select id::text
+         from public.page_live_messages($1, null, null, 100, true)`,
+      [sessionId],
+    );
+    if (removedRows.rows.length !== messageIds.length) {
+      failures.push({
+        migration: "schema-verification",
+        message: "page_live_messages did not honor the include-removed option",
+      });
+    }
+
+    const privileges = await db.query(
+      `select
+         has_function_privilege(
+           'service_role',
+           'public.page_live_messages(uuid,timestamp with time zone,uuid,integer,boolean)',
+           'EXECUTE'
+         ) as service_role,
+         has_function_privilege(
+           'anon',
+           'public.page_live_messages(uuid,timestamp with time zone,uuid,integer,boolean)',
+           'EXECUTE'
+         ) as anon,
+         has_function_privilege(
+           'authenticated',
+           'public.page_live_messages(uuid,timestamp with time zone,uuid,integer,boolean)',
+           'EXECUTE'
+         ) as authenticated`,
+    );
+    const [access] = privileges.rows;
+    if (!access.service_role || access.anon || access.authenticated) {
+      failures.push({
+        migration: "schema-verification",
+        message: "page_live_messages execution grants are not restricted to service_role",
+      });
+    }
+  } catch (error) {
+    failures.push({
+      migration: "schema-verification",
+      message:
+        error instanceof Error
+          ? error.message
+          : "Unknown page_live_messages validation error",
+    });
+  }
+}
+
+console.log(
+  JSON.stringify(
+    {
+      engine: "PGlite PostgreSQL-compatible disposable runtime",
+      hostedPostgresqlValidation: false,
+      appliedCount: applied.length,
+      applied,
+      pushBaselineRegressionTests,
+      pushCancellationRegressionTests,
+      readinessEpochUpgradeAssertions,
+      readinessLifecycleAssertions,
+      failureCount: failures.length,
+      failures,
+      tables: tableResults,
+      columns: columnResults,
+      rpcs: rpcResults,
+      rpcSignatures: signatureResults,
+      rpcOverloads: rpcOverloadResults,
+      rpcSecurity: securityResults,
+    },
+    null,
+    2,
+  ),
+);
+
+await db.close();
+if (failures.length > 0) {
+  process.exitCode = 1;
+}

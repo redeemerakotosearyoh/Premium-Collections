@@ -1,8 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { recordPublicReturnPath } from "./components/publicReturnPath";
 import { NavigationBackButton } from "./components/RoleAwareNavigation";
-import { BusinessOwnerLoginPage } from "./features/business/BusinessOwnerLoginPage";
-import { BusinessDashboard } from "./features/business/dashboard/BusinessDashboard";
 import {
   authenticateDemoOwner,
   clearDemoSession,
@@ -14,16 +19,12 @@ import {
   getDeveloperSessionToken,
   validateDeveloperSession,
 } from "./features/developer/devAdminAuth";
-import { DeveloperDashboard } from "./features/developer/DeveloperDashboard";
 import { getDeveloperSection } from "./features/developer/developerSections";
-import { DeveloperLoginPage } from "./features/developer/DeveloperLoginPage";
-import { CustomerLiveRoom } from "./features/customer/CustomerLiveRoom";
-import { CustomerInstallLandingPage } from "./features/customer/CustomerInstallLandingPage";
-import { CustomerSessionHome } from "./features/customer/CustomerSessionHome";
 import {
   CustomerLiveSearchTransition,
   CustomerStartupTransition,
 } from "./features/customer/CustomerStartupTransition";
+import { CustomerSessionHome } from "./features/customer/CustomerSessionHome";
 import { CustomerWelcomeScreen } from "./features/customer/CustomerWelcomeScreen";
 import {
   fetchRecognizedCustomer,
@@ -43,9 +44,52 @@ import {
 } from "./features/pwa/installLandingStorage";
 import { usePwaInstall } from "./features/pwa/usePwaInstall";
 import { useSharedYouTubeConnection } from "./features/live/useSharedYouTubeConnection";
-import { isVerifiedLiveConnection } from "./features/live/sharedYouTubeConnectionContext";
 import { useSharedLiveSession } from "./features/live/useSharedLiveSession";
-import { LiveConnectionPage } from "./features/live/LiveConnectionPage";
+import {
+  getCustomerAutoEntrySessionId,
+  getCustomerNotificationTarget,
+  isCustomerNotificationTargetStale,
+} from "./features/live/customerAutoEntry";
+import {
+  canCustomerEnterLiveSession,
+  canCustomerRemainInLiveSession,
+} from "./features/live/sharedLiveSessionContext";
+
+const BusinessOwnerLoginPage = lazy(() =>
+  import("./features/business/BusinessOwnerLoginPage").then((module) => ({
+    default: module.BusinessOwnerLoginPage,
+  })),
+);
+const BusinessDashboard = lazy(() =>
+  import("./features/business/dashboard/BusinessDashboard").then((module) => ({
+    default: module.BusinessDashboard,
+  })),
+);
+const DeveloperDashboard = lazy(() =>
+  import("./features/developer/DeveloperDashboard").then((module) => ({
+    default: module.DeveloperDashboard,
+  })),
+);
+const DeveloperLoginPage = lazy(() =>
+  import("./features/developer/DeveloperLoginPage").then((module) => ({
+    default: module.DeveloperLoginPage,
+  })),
+);
+const CustomerLiveRoom = lazy(() =>
+  import("./features/customer/CustomerLiveRoom").then((module) => ({
+    default: module.CustomerLiveRoom,
+  })),
+);
+const CustomerInstallLandingPage = lazy(() =>
+  import("./features/customer/CustomerInstallLandingPage").then((module) => ({
+    default: module.CustomerInstallLandingPage,
+  })),
+);
+const LiveConnectionPage = lazy(() =>
+  import("./features/live/LiveConnectionPage").then((module) => ({
+    default: module.LiveConnectionPage,
+  })),
+);
 
 async function recordDashboardLogout(token: string | null): Promise<void> {
   if (!token) {
@@ -78,6 +122,7 @@ export default function App() {
     null,
   );
   const [pathname, setPathname] = useState(() => window.location.pathname);
+  const [routeSearch, setRouteSearch] = useState(() => window.location.search);
   const routeHistory = useRef<string[]>([getCurrentRoute()]);
   const lastAutoJoinedLiveSessionId = useRef<string | null>(null);
   const [liveAdminRole, setLiveAdminRole] = useState<
@@ -131,6 +176,7 @@ export default function App() {
     }
 
     setPathname(window.location.pathname);
+    setRouteSearch(window.location.search);
   }, [developerAccess]);
 
   const handleBack = useCallback(
@@ -152,13 +198,38 @@ export default function App() {
     async (
       role: "business-owner" | "developer",
       destinationMode: "dashboard" | "live" | "connect" | "room" = "dashboard",
+      loadingDeadline?: number,
     ) => {
-      setConnectNavigationPending(destinationMode === "connect");
       setLiveAdminRole(role);
       setLiveAdminSessionReady(false);
-      const connection = await refreshSharedYouTube();
+      let connection: Awaited<ReturnType<typeof refreshSharedYouTube>> = null;
+      let initialized = false;
+      const initialization = Promise.all([
+        refreshSharedYouTube(),
+        refreshLiveSession(),
+      ]).then(([nextConnection]) => {
+        connection = nextConnection;
+        initialized = true;
+      });
+      if (loadingDeadline === undefined) {
+        await initialization;
+      } else {
+        let timeoutId: number | undefined;
+        await Promise.race([
+          initialization,
+          new Promise<void>((resolve) => {
+            timeoutId = window.setTimeout(
+              resolve,
+              Math.max(0, loadingDeadline - Date.now()),
+            );
+          }),
+        ]);
+        if (timeoutId !== undefined) {
+          window.clearTimeout(timeoutId);
+        }
+      }
       setLiveAdminSessionReady(true);
-      navigate(
+      const destination =
         role === "developer" && destinationMode === "dashboard"
           ? "/developer/dashboard/overview"
           : destinationMode === "connect"
@@ -167,11 +238,16 @@ export default function App() {
               : "/live/connect?role=business-owner"
             : destinationMode === "room"
               ? "/live/room"
-              : getAdminLiveDestination(connection, null),
-        true,
+              : !initialized && role === "business-owner"
+                ? "/live/connect"
+                : getAdminLiveDestination(connection, null);
+      setConnectNavigationPending(
+        new URL(destination, window.location.origin).pathname ===
+          "/live/connect",
       );
+      navigate(destination, true);
     },
-    [navigate, refreshSharedYouTube],
+    [navigate, refreshLiveSession, refreshSharedYouTube],
   );
 
   useEffect(() => {
@@ -193,6 +269,7 @@ export default function App() {
         setDeveloperAccess("checking");
       }
       setPathname(window.location.pathname);
+      setRouteSearch(window.location.search);
     };
     window.addEventListener("popstate", handlePopState);
 
@@ -350,27 +427,56 @@ export default function App() {
     pathname === "/" &&
     !pwa.isInstalled &&
     !hasContinuedFromInstallLanding;
-  const connectedVideoId = sharedYouTube.connection?.videoId ?? null;
   const currentLiveSession = liveSession.session;
-  const activeSessionUsesConnectedVideo = Boolean(
-    isVerifiedLiveConnection(sharedYouTube.connection) &&
-      currentLiveSession?.status === "live" &&
-      currentLiveSession.videoId &&
-      currentLiveSession.videoId === connectedVideoId,
+  const activeSessionUsesConnectedVideo = canCustomerEnterLiveSession(
+    currentLiveSession,
+    sharedYouTube.connection,
   );
-  const activeCustomerLiveSessionId =
+  const isCustomerWaitingForVideo = Boolean(
+    currentLiveSession?.status === "live" &&
+      !activeSessionUsesConnectedVideo,
+  );
+  const currentSessionCanRemainVisible = canCustomerRemainInLiveSession(
+    currentLiveSession,
+    sharedYouTube.connection,
+  );
+  const visibleCustomerLiveSessionId =
     !liveSession.isLoading &&
     !liveSession.error &&
     !sharedYouTube.isLoading &&
     !sharedYouTube.error &&
-    activeSessionUsesConnectedVideo
+    currentSessionCanRemainVisible
       ? currentLiveSession?.sessionId ?? null
       : null;
   const customerHasActiveSession = Boolean(
     customerIdentity?.customerId &&
       joinedLiveSessionId &&
-      activeCustomerLiveSessionId === joinedLiveSessionId,
+      visibleCustomerLiveSessionId === joinedLiveSessionId,
   );
+  const browserThemeColor = shouldShowInstallLanding
+    ? "#e4b721"
+    : customerHasActiveSession || isAdminLiveRoomRoute
+      ? "#050505"
+      : "#fafaf9";
+  const customerNotificationTarget = useMemo(
+    () => getCustomerNotificationTarget(pathname, routeSearch),
+    [pathname, routeSearch],
+  );
+  const customerNotificationIsStale = isCustomerNotificationTargetStale(
+    customerNotificationTarget,
+    currentLiveSession,
+    liveSession.isLoading,
+    liveSession.error,
+  );
+
+  useEffect(() => {
+    const themeColor = document.querySelector<HTMLMetaElement>(
+      'meta[name="theme-color"]',
+    );
+    if (themeColor) {
+      themeColor.content = browserThemeColor;
+    }
+  }, [browserThemeColor]);
 
   useEffect(() => {
     if (
@@ -387,22 +493,41 @@ export default function App() {
       return;
     }
 
-    if (
-      !activeCustomerLiveSessionId ||
-      lastAutoJoinedLiveSessionId.current === activeCustomerLiveSessionId
-    ) {
+    const sessionId = getCustomerAutoEntrySessionId({
+      session: currentLiveSession,
+      connection: sharedYouTube.connection,
+      notificationTarget: customerNotificationTarget,
+      customerId: customerIdentity.customerId,
+      lastAutoJoinedSessionId: lastAutoJoinedLiveSessionId.current,
+      isCustomerRoute,
+      shouldShowInstallLanding,
+      isEditingCustomerName,
+      sessionIsLoading: liveSession.isLoading,
+      sessionError: liveSession.error,
+      connectionIsLoading: sharedYouTube.isLoading,
+      connectionError: sharedYouTube.error,
+    });
+    if (!sessionId) {
       return;
     }
 
-    lastAutoJoinedLiveSessionId.current = activeCustomerLiveSessionId;
-    setJoinedLiveSessionId(activeCustomerLiveSessionId);
+    lastAutoJoinedLiveSessionId.current = sessionId;
+    setJoinedLiveSessionId(sessionId);
   }, [
-    activeCustomerLiveSessionId,
     currentLiveSession?.status,
+    currentLiveSession,
     customerIdentity?.customerId,
     isCustomerRoute,
     isEditingCustomerName,
+    liveSession.error,
+    liveSession.isLoading,
+    sharedYouTube.connection,
+    sharedYouTube.error,
+    sharedYouTube.isLoading,
     shouldShowInstallLanding,
+    customerNotificationTarget,
+    pathname,
+    routeSearch,
   ]);
 
   useEffect(() => {
@@ -464,9 +589,9 @@ export default function App() {
     }
   }, [isCustomerRoute, pathname]);
 
-  const handleBusinessAuthenticated = useCallback(() => {
+  const handleBusinessAuthenticated = useCallback(async (loadingDeadline: number) => {
     setLoginNotice(null);
-    void routeAdminToLive("business-owner", "connect");
+    await routeAdminToLive("business-owner", "dashboard", loadingDeadline);
   }, [routeAdminToLive]);
 
   useEffect(() => {
@@ -662,14 +787,10 @@ export default function App() {
             "Could not register customer identity.",
             error,
           );
-          const reason =
-            error instanceof Error
-              ? error.message
-              : "Customer registration is temporarily unavailable.";
           throw new Error(
             localSave.ok
-              ? `Your name is saved on this device, but viewer registration failed: ${reason}`
-              : `${localSave.message} Viewer registration failed: ${reason}`,
+              ? "Your name is saved on this device, but viewer registration is temporarily unavailable. Please try again."
+              : `${localSave.message} Viewer registration is temporarily unavailable. Please try again.`,
             { cause: error },
           );
         }
@@ -878,17 +999,37 @@ export default function App() {
       onExit={() => setJoinedLiveSessionId(null)}
       onNavigate={navigate}
       showBackButton={!pwa.isStandalone}
-      videoId={connectedVideoId}
+      videoId={currentLiveSession?.videoId ?? null}
     />
   ) : customerIdentity?.customerId && !isEditingCustomerName ? (
     <CustomerSessionHome
       customer={customerIdentity.details}
+      isLiveVideoUnavailable={isCustomerWaitingForVideo}
+      notificationNotice={
+        customerNotificationIsStale
+          ? "This live invitation is no longer current. Stay here to see when the next session is ready."
+          : null
+      }
+      waitingState={
+        isCustomerWaitingForVideo
+            ? "connecting"
+            : liveSession.isLoading
+              ? "searching"
+              : currentLiveSession?.status === "offline" &&
+                  currentLiveSession.endedAt
+                ? "ended"
+                : "searching"
+      }
       onEditName={() => setIsEditingCustomerName(true)}
       onBack={() => setIsEditingCustomerName(true)}
     />
   ) : (
     <CustomerWelcomeScreen
       initialName={customerIdentity?.details.tiktokName}
+      focusNameInput={Boolean(
+        customerIdentity?.customerId && isEditingCustomerName,
+      )}
+      isLiveVideoUnavailable={isCustomerWaitingForVideo}
       notice={customerIdentityNotice}
       onContinue={handleCustomerContinue}
       onBack={() => {

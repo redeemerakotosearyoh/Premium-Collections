@@ -73,7 +73,7 @@ export function CustomerInstallLandingPage({
         className="customer-install-landing__artwork"
         fetchPriority="high"
         height={512}
-        src="/icons/daavis-live-512.png"
+        src="/assets/daavis-live-512.webp"
         width={512}
       />
       <h1 className="customer-install-landing__brand">Premium Collections</h1>

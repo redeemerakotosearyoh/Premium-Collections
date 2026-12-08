@@ -11,6 +11,13 @@ import {
   type LiveSessionMutation,
   type SharedLiveSession,
 } from "./sharedLiveSessionContext";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
+import {
+  createBackoffPoller,
+  isRetryableHttpStatus,
+  parseRetryAfterMs,
+} from "../../shared/retryPolicy.js";
+import { refreshOnForeground } from "../../shared/refreshOnForeground.js";
 
 const sessionIdPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -26,10 +33,16 @@ export function SharedLiveSessionProvider({
   const [error, setError] = useState<string | null>(null);
   const [readGuard] = useState(() => new SharedConnectionReadGuard());
 
-  const refresh = useCallback(async () => {
+  const refreshWithOutcome = useCallback(async () => {
     const read = readGuard.beginRead();
+    let status: number | null = null;
+    let retryAfterMs: number | null = null;
     try {
       const response = await fetchWithTimeout("/api/live-room/session");
+      status = response.status;
+      retryAfterMs = parseRetryAfterMs(
+        response.headers.get("Retry-After"),
+      );
       if (!response.ok) {
         throw new Error(
           `Could not read the Premium Collections status (status ${response.status}).`,
@@ -37,35 +50,40 @@ export function SharedLiveSessionProvider({
       }
       const nextSession = parseSessionPayload(await response.json());
       if (!readGuard.isCurrentRead(read)) {
-        return;
+        return { success: true, retryable: true } as const;
       }
       setSession(nextSession);
       setError(null);
+      return { success: true, retryable: true } as const;
     } catch (requestError) {
       if (!readGuard.isCurrentRead(read)) {
-        return;
+        return { success: true, retryable: true } as const;
       }
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "The Premium Collections status could not be read.",
+        normalizeUserFacingError(
+          requestError,
+          "The Premium Collections status could not be read.",
+        ),
       );
+      return {
+        success: false,
+        retryable: isRetryableHttpStatus(status),
+        retryAfterMs,
+      } as const;
     } finally {
       if (readGuard.isLatestRead(read)) {
         setIsLoading(false);
       }
     }
   }, [readGuard]);
+  const refresh = useCallback(async () => {
+    await refreshWithOutcome();
+  }, [refreshWithOutcome]);
 
   const mutateSession = useCallback(
     async (
-      action: "start" | "end" | "pause" | "resume",
+      action: "start" | "end",
       token: string | null,
-      operatorConfirmation?: {
-        operatorConfirmed: true;
-        playerReady: true;
-        playerStatus: "playing";
-      },
     ): Promise<LiveSessionMutation> => {
       if (!token) {
         throw new Error("Your dashboard session is missing. Sign in again.");
@@ -81,7 +99,7 @@ export function SharedLiveSessionProvider({
               Authorization: `Bearer ${token}`,
               "Content-Type": "application/json",
             },
-            body: JSON.stringify(operatorConfirmation ?? {}),
+            body: JSON.stringify({}),
           },
         );
       } catch {
@@ -92,7 +110,7 @@ export function SharedLiveSessionProvider({
 
       const payload = await readResponsePayload(response);
       if (!response.ok) {
-        throw new Error(readApiError(payload));
+        throw new Error(readApiError(payload, response.status));
       }
 
       const nextSession = parseSessionPayload(payload);
@@ -128,37 +146,31 @@ export function SharedLiveSessionProvider({
   );
 
   const startSession = useCallback(
-    (token: string | null, operatorConfirmation?: Parameters<typeof mutateSession>[2]) =>
-      mutateSession("start", token, operatorConfirmation),
+    (token: string | null) => mutateSession("start", token),
     [mutateSession],
   );
   const endSession = useCallback(
     (token: string | null) => mutateSession("end", token),
     [mutateSession],
   );
-  const pauseSession = useCallback(
-    (token: string | null) => mutateSession("pause", token),
-    [mutateSession],
-  );
-  const resumeSession = useCallback(
-    (token: string | null) => mutateSession("resume", token),
-    [mutateSession],
-  );
-
   useEffect(() => {
     let receivedInitialUpdate = false;
-    let fallbackPoll: number | null = null;
-    const startFallbackPoll = () => {
-      if (fallbackPoll === null) {
-        fallbackPoll = window.setInterval(() => void refresh(), 10_000);
-      }
-    };
-    const stopFallbackPoll = () => {
-      if (fallbackPoll !== null) {
-        window.clearInterval(fallbackPoll);
-        fallbackPoll = null;
-      }
-    };
+    let fallbackPollTerminal = false;
+    const fallbackPoll = createBackoffPoller(refreshWithOutcome, {
+      baseDelayMs: 2_000,
+      maxDelayMs: 15_000,
+      onTerminal: () => {
+        fallbackPollTerminal = true;
+      },
+      onError: (pollError) => {
+        setError(
+          normalizeUserFacingError(
+            pollError,
+            "The Premium Collections status could not be read.",
+          ),
+        );
+      },
+    });
     const updates = new EventSource("/api/live-room/session/events");
     updates.addEventListener("session", (event) => {
       try {
@@ -167,31 +179,36 @@ export function SharedLiveSessionProvider({
         );
         readGuard.noteConnectionUpdate();
         receivedInitialUpdate = true;
-        stopFallbackPoll();
+        fallbackPollTerminal = false;
+        fallbackPoll.stop();
         setSession(nextSession);
         setError(null);
         setIsLoading(false);
       } catch (eventError) {
         setError(
-          eventError instanceof Error
-            ? eventError.message
-            : "A Premium Collections status update could not be read.",
+          normalizeUserFacingError(
+            eventError,
+            "A Premium Collections status update could not be read.",
+          ),
         );
       }
     });
     updates.onerror = () => {
       if (!receivedInitialUpdate) {
         receivedInitialUpdate = true;
-        void refresh();
       }
-      startFallbackPoll();
+      if (!fallbackPollTerminal) {
+        fallbackPoll.start();
+      }
     };
+    const stopForegroundRefresh = refreshOnForeground(refreshWithOutcome);
 
     return () => {
       updates.close();
-      stopFallbackPoll();
+      fallbackPoll.stop();
+      stopForegroundRefresh();
     };
-  }, [readGuard, refresh]);
+  }, [readGuard, refreshWithOutcome]);
 
   const value = useMemo(
     () => ({
@@ -200,11 +217,9 @@ export function SharedLiveSessionProvider({
       error,
       refresh,
       startSession,
-      pauseSession,
-      resumeSession,
       endSession,
     }),
-    [endSession, error, isLoading, pauseSession, refresh, resumeSession, session, startSession],
+    [endSession, error, isLoading, refresh, session, startSession],
   );
 
   return (
@@ -222,7 +237,24 @@ function parseSessionPayload(value: unknown): SharedLiveSession {
   const session = value.session;
   if (
     (session.status !== "live" && session.status !== "offline") ||
-    (session.isPaused !== undefined && typeof session.isPaused !== "boolean") ||
+    typeof session.readinessEpoch !== "number" ||
+    !Number.isSafeInteger(session.readinessEpoch) ||
+    session.readinessEpoch < 1 ||
+    (session.entryVerification !== undefined &&
+      session.entryVerification !== null &&
+      session.entryVerification !== "youtube-confirmed") ||
+    (session.playbackStatus !== undefined &&
+      session.playbackStatus !== "unknown" &&
+      session.playbackStatus !== "checking" &&
+      session.playbackStatus !== "ready" &&
+      session.playbackStatus !== "playing" &&
+      session.playbackStatus !== "paused" &&
+      session.playbackStatus !== "buffering" &&
+      session.playbackStatus !== "ended" &&
+      session.playbackStatus !== "unavailable" &&
+      session.playbackStatus !== "error") ||
+    (session.playbackReady !== undefined &&
+      typeof session.playbackReady !== "boolean") ||
     (session.sessionId !== null &&
       (typeof session.sessionId !== "string" ||
         !sessionIdPattern.test(session.sessionId))) ||
@@ -243,7 +275,23 @@ function parseSessionPayload(value: unknown): SharedLiveSession {
     sessionId: session.sessionId,
     videoId: session.videoId,
     status: session.status,
-    isPaused: session.isPaused === true,
+    readinessEpoch: session.readinessEpoch,
+    entryVerification:
+      session.entryVerification === "youtube-confirmed"
+        ? session.entryVerification
+        : null,
+    playbackStatus:
+      session.playbackStatus === "checking" ||
+      session.playbackStatus === "ready" ||
+      session.playbackStatus === "playing" ||
+      session.playbackStatus === "paused" ||
+      session.playbackStatus === "buffering" ||
+      session.playbackStatus === "ended" ||
+      session.playbackStatus === "unavailable" ||
+      session.playbackStatus === "error"
+        ? session.playbackStatus
+        : "unknown",
+    playbackReady: session.playbackReady === true,
     startedAt: session.startedAt,
     endedAt: session.endedAt,
     updatedAt: session.updatedAt,
@@ -287,14 +335,17 @@ async function readResponsePayload(response: Response): Promise<unknown> {
   }
 }
 
-function readApiError(payload: unknown) {
+function readApiError(payload: unknown, status: number) {
   if (
     typeof payload === "object" &&
     payload !== null &&
     "error" in payload &&
     typeof payload.error === "string"
   ) {
-    return payload.error;
+    return normalizeUserFacingError(
+      { message: payload.error, status },
+      "The live-session action could not be completed.",
+    );
   }
   return "The live-session action could not be completed.";
 }

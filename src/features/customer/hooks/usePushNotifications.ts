@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
+import { normalizeUserFacingError } from "../../../shared/userFacingError.js";
 
 type PushStatus =
   | "checking"
   | "prompt"
   | "dismissed"
+  | "disabled"
   | "denied"
   | "subscribed"
   | "working"
@@ -50,15 +52,20 @@ export function usePushNotifications() {
 
       const subscription = await registration.pushManager.getSubscription();
       if (subscription) {
-        await saveSubscription(toSubscriptionPayload(subscription));
+        if (!(await isSubscriptionRegistered(subscription.endpoint))) {
+          await saveSubscription(toSubscriptionPayload(subscription));
+        }
         setStatus("subscribed");
         return;
       }
 
+      const consent = window.localStorage.getItem(consentStorageKey);
       setStatus(
-        window.localStorage.getItem(consentStorageKey) === "dismissed"
+        consent === "dismissed"
           ? "dismissed"
-          : "prompt",
+          : consent === "disabled"
+            ? "disabled"
+            : "prompt",
       );
     } catch (error) {
       setStatus("error");
@@ -74,7 +81,12 @@ export function usePushNotifications() {
   }, [refreshStatus]);
 
   const enable = useCallback(async () => {
-    if (typeof Notification === "undefined") {
+    if (
+      typeof Notification === "undefined" ||
+      !("serviceWorker" in navigator) ||
+      !("PushManager" in window) ||
+      !window.isSecureContext
+    ) {
       setStatus("unsupported");
       return;
     }
@@ -155,8 +167,8 @@ export function usePushNotifications() {
         await readJsonResponse(response);
         await subscription.unsubscribe();
       }
-      window.localStorage.setItem(consentStorageKey, "dismissed");
-      setStatus("dismissed");
+      window.localStorage.setItem(consentStorageKey, "disabled");
+      setStatus("disabled");
     } catch (error) {
       setStatus("error");
       setErrorMessage(getErrorMessage(error));
@@ -180,6 +192,19 @@ async function saveSubscription(subscription: PushSubscriptionPayload) {
     body: JSON.stringify({ subscription }),
   });
   await readJsonResponse(response);
+}
+
+async function isSubscriptionRegistered(endpoint: string) {
+  const response = await fetch("/api/push/subscriptions/check", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ endpoint }),
+  });
+  const payload = await readJsonResponse(response);
+  if (typeof payload.registered !== "boolean") {
+    throw new Error("Notification service returned an invalid response.");
+  }
+  return payload.registered;
 }
 
 async function readJsonResponse(response: Response) {
@@ -241,9 +266,10 @@ function decodeVapidPublicKey(value: string) {
 }
 
 function getErrorMessage(error: unknown) {
-  return error instanceof Error
-    ? error.message
-    : "Notification settings could not be updated.";
+  return normalizeUserFacingError(
+    error,
+    "Notification settings could not be updated.",
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

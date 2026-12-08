@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { defineConfig, loadEnv, type Plugin, type ProxyOptions } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
@@ -12,6 +13,16 @@ export default defineConfig(({ mode }) => {
   }
   const proxyTarget =
     environment.DEV_BACKEND_URL?.trim() || "http://127.0.0.1:3001";
+  const httpsPfxPath = environment.DEV_HTTPS_PFX?.trim();
+  const httpsPfxPassphrase =
+    environment.DEV_HTTPS_PFX_PASSPHRASE?.trim();
+  const https =
+    httpsPfxPath && httpsPfxPassphrase
+      ? {
+          pfx: readFileSync(httpsPfxPath),
+          passphrase: httpsPfxPassphrase,
+        }
+      : undefined;
 
   const apiProxy: ProxyOptions = {
     target: proxyTarget,
@@ -57,6 +68,7 @@ export default defineConfig(({ mode }) => {
       host: "0.0.0.0",
       port: 4173,
       strictPort: true,
+      https,
       proxy: {
         "/api": apiProxy,
       },

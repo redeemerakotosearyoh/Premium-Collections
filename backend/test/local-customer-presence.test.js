@@ -9,7 +9,59 @@ import bcrypt from "bcryptjs";
 import { LocalCustomerIdentityStore } from "../src/localCustomerIdentityStore.js";
 import { LiveRoomStore } from "../src/liveRoomStore.js";
 import { SharedLiveOperationsStore } from "../src/sharedLiveOperationsStore.js";
-import { createApp } from "../src/server.js";
+import {
+  createApp,
+  createViewerPresenceExpiryScheduler,
+} from "../src/server.js";
+
+test("viewer presence expiry refreshes after the last heartbeat and cancels on cleanup", () => {
+  let now = 0;
+  const timers = [];
+  const expired = [];
+  const scheduler = createViewerPresenceExpiryScheduler(
+    (sessionId, customerId) => expired.push([sessionId, customerId]),
+    {
+      now: () => now,
+      setTimeoutImpl: (callback, delay) => {
+        const timer = {
+          callback,
+          delay,
+          dueAt: now + delay,
+          unref() {},
+        };
+        timers.push(timer);
+        return timer;
+      },
+      clearTimeoutImpl: (timer) => {
+        timer.cancelled = true;
+      },
+    },
+  );
+  const sessionId = randomUUID();
+  const customerId = randomUUID();
+
+  scheduler.refresh(sessionId, customerId);
+  assert.equal(timers[0].delay, 45_000);
+  now = 15_000;
+  scheduler.refresh(sessionId, customerId);
+  assert.equal(timers.length, 1, "heartbeats reuse one expiry timer");
+
+  now = 45_000;
+  timers[0].callback();
+  assert.deepEqual(expired, []);
+  assert.equal(timers[1].dueAt, 60_000);
+  now = 60_000;
+  timers[1].callback();
+  assert.deepEqual(expired, [[sessionId, customerId]]);
+
+  scheduler.refresh(sessionId, customerId);
+  const cleanupTimer = timers[2];
+  scheduler.clearSession(sessionId);
+  assert.equal(cleanupTimer.cancelled, true);
+  now += 45_000;
+  cleanupTimer.callback();
+  assert.equal(expired.length, 1);
+});
 
 test("development customer identities drive live presence and dashboard updates", async () => {
   const directory = await mkdtemp(join(tmpdir(), "live-customer-presence-"));
@@ -38,18 +90,12 @@ test("development customer identities drive live presence and dashboard updates"
       env: environment,
       liveRoomStore,
       sharedLiveOperationsStore: operationsStore,
+      youtubeLiveVerifier: async () => ({ status: "live" }),
       startPushDeliveryWorker: false,
     });
     server = app.listen(0, "127.0.0.1");
     await once(server, "listening");
     const origin = `http://127.0.0.1:${server.address().port}`;
-
-    const started = await liveRoomStore.setLiveSession(
-      true,
-      "business-owner",
-      "abcdefghijk",
-    );
-    const firstSessionId = started.session.sessionId;
 
     const firstCustomer = await registerCustomer(origin, "@SameName");
     const secondCustomer = await registerCustomer(origin, "@SameName");
@@ -75,6 +121,53 @@ test("development customer identities drive live presence and dashboard updates"
       environment.DEV_AUTH_USERNAME,
       ownerPassword,
     );
+    const connectionResponse = await fetch(`${origin}/api/live/youtube`, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        videoId: "abcdefghijk",
+        expectedConnection: null,
+      }),
+    });
+    assert.equal(connectionResponse.status, 200);
+    const connectedPayload = await connectionResponse.json();
+    const sessionStateResponse = await fetch(
+      `${origin}/api/live-room/session`,
+    );
+    const sessionState = await sessionStateResponse.json();
+
+    const playerInstanceId = randomUUID();
+    const readinessResponse = await fetch(
+      `${origin}/api/live/youtube/player-readiness`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          videoId: "abcdefghijk",
+          connectionGeneration:
+            connectedPayload.connection.connectionGeneration,
+          readinessEpoch: sessionState.session.readinessEpoch,
+          playerInstanceId,
+          sequence: 1,
+          status: "playing",
+        }),
+      },
+    );
+    assert.equal(readinessResponse.status, 200);
+
+    const startResponse = await fetch(`${origin}/api/live-room/session/start`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(startResponse.status, 200);
+    const firstSessionId = (await startResponse.json()).session.sessionId;
+
     const developerToken = await login(
       origin,
       "/api/dev-admin/login",
@@ -90,22 +183,111 @@ test("development customer identities drive live presence and dashboard updates"
       readSseEvent(developerStream),
     ]);
 
+    const unauthorizedHeartbeat = await fetch(
+      `${origin}/api/live-room/viewer/heartbeat`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: firstSessionId,
+          clientId: randomUUID(),
+          customerId: firstCustomer.customer.id,
+          viewerCount: 999,
+        }),
+      },
+    );
+    assert.equal(unauthorizedHeartbeat.status, 401);
+    const unauthorizedDashboardHeartbeat = await fetch(
+      `${origin}/api/live-room/dashboard-viewer/heartbeat`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId: firstSessionId,
+          clientId: randomUUID(),
+        }),
+      },
+    );
+    assert.equal(unauthorizedDashboardHeartbeat.status, 401);
+    const ownerHeartbeat = await fetch(
+      `${origin}/api/live-room/viewer/heartbeat`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sessionId: firstSessionId,
+          clientId: randomUUID(),
+        }),
+      },
+    );
+    assert.equal(ownerHeartbeat.status, 401);
+    assert.equal((await getOperationsSnapshot(origin, ownerToken)).viewerCount, 0);
+
+    const originalHeartbeatViewer =
+      operationsStore.heartbeatViewer.bind(operationsStore);
+    operationsStore.heartbeatViewer = async () => {
+      throw new Error("test presence-store failure");
+    };
+    const failedHeartbeat = await fetch(
+      `${origin}/api/live-room/viewer/heartbeat`,
+      {
+        method: "POST",
+        headers: {
+          Cookie: firstCustomer.cookie,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sessionId: firstSessionId,
+          clientId: randomUUID(),
+        }),
+      },
+    );
+    operationsStore.heartbeatViewer = originalHeartbeatViewer;
+    assert.equal(failedHeartbeat.status, 500);
+    assert.deepEqual(await failedHeartbeat.json(), {
+      error: "The backend request could not be completed.",
+    });
+    assert.equal((await getOperationsSnapshot(origin, ownerToken)).viewerCount, 0);
+
     const firstTabId = randomUUID();
     const secondTabId = randomUUID();
     const otherCustomerTabId = randomUUID();
 
-    await sendHeartbeat(origin, firstCustomer.cookie, firstSessionId, firstTabId);
+    await sendHeartbeat(
+      origin,
+      firstCustomer.cookie,
+      firstSessionId,
+      firstTabId,
+      {
+        customerId: secondCustomer.customer.id,
+        viewerCount: 999,
+      },
+    );
     await Promise.all([
       readSseEvent(ownerStream),
       readSseEvent(developerStream),
     ]);
     const firstJoinSnapshot = await getOperationsSnapshot(origin, ownerToken);
+    assert.equal(firstJoinSnapshot.viewerCount, 1);
+    const storedPresence = JSON.parse(
+      await readFile(environment.LIVE_OPERATIONS_FILE, "utf8"),
+    ).viewerPresence;
+    assert.deepEqual(
+      storedPresence.map(({ customerId }) => customerId),
+      [firstCustomer.customer.id],
+      "the customer identity comes from the authenticated credential",
+    );
     assert.deepEqual(
       firstJoinSnapshot.activityEvents
         .filter((event) => event.type === "join")
         .map(({ displayName }) => displayName),
       ["@SameName"],
     );
+    await sendHeartbeat(origin, firstCustomer.cookie, firstSessionId, firstTabId);
+    assert.equal((await getOperationsSnapshot(origin, ownerToken)).viewerCount, 1);
 
     await sendHeartbeat(origin, firstCustomer.cookie, firstSessionId, secondTabId);
     await sendHeartbeat(
@@ -121,8 +303,15 @@ test("development customer identities drive live presence and dashboard updates"
 
     const ownerSnapshot = await getOperationsSnapshot(origin, ownerToken);
     const developerSnapshot = await getOperationsSnapshot(origin, developerToken);
+    const customerSnapshotResponse = await fetch(
+      `${origin}/api/live-room/operations`,
+      { headers: { Cookie: firstCustomer.cookie } },
+    );
+    assert.equal(customerSnapshotResponse.status, 200);
+    const customerSnapshot = await customerSnapshotResponse.json();
     assert.equal(ownerSnapshot.viewerCount, 2);
     assert.equal(developerSnapshot.viewerCount, 2);
+    assert.equal(customerSnapshot.viewerCount, 2);
     assert.equal(ownerSnapshot.viewers.length, 2);
     assert.deepEqual(
       ownerSnapshot.viewers.map(({ displayName }) => displayName).sort(),
@@ -148,7 +337,7 @@ test("development customer identities drive live presence and dashboard updates"
           Cookie: firstCustomer.cookie,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ requestId }),
+        body: JSON.stringify({ sessionId: firstSessionId, requestId }),
       });
       assert.equal(response.status, 200);
       assert.equal((await response.json()).likeCount, index + 1);
@@ -230,6 +419,114 @@ test("development customer identities drive live presence and dashboard updates"
     );
     assert.equal((await getOperationsSnapshot(origin, ownerToken)).viewerCount, 1);
 
+    const ownerDashboardClientIds = [randomUUID(), randomUUID()];
+    const ownerDashboardHeartbeat = await sendDashboardHeartbeat(
+      origin,
+      ownerToken,
+      firstSessionId,
+      ownerDashboardClientIds[0],
+    );
+    assert.deepEqual(ownerDashboardHeartbeat, { changed: true });
+    await Promise.all([
+      readSseEvent(ownerStream),
+      readSseEvent(developerStream),
+    ]);
+    assert.deepEqual(
+      await sendDashboardHeartbeat(
+        origin,
+        ownerToken,
+        firstSessionId,
+        ownerDashboardClientIds[1],
+      ),
+      { changed: false },
+      "the Owner is counted once across dashboard tabs",
+    );
+    const developerDashboardClientId = randomUUID();
+    assert.deepEqual(
+      await sendDashboardHeartbeat(
+        origin,
+        developerToken,
+        firstSessionId,
+        developerDashboardClientId,
+      ),
+      { changed: true },
+    );
+    await Promise.all([
+      readSseEvent(ownerStream),
+      readSseEvent(developerStream),
+    ]);
+
+    const ownerWithStaffSnapshot = await getOperationsSnapshot(
+      origin,
+      ownerToken,
+    );
+    const developerWithStaffSnapshot = await getOperationsSnapshot(
+      origin,
+      developerToken,
+    );
+    const customerWithStaffResponse = await fetch(
+      `${origin}/api/live-room/operations`,
+      { headers: { Cookie: firstCustomer.cookie } },
+    );
+    assert.equal(customerWithStaffResponse.status, 200);
+    const customerWithStaffSnapshot = await customerWithStaffResponse.json();
+    assert.equal(ownerWithStaffSnapshot.viewerCount, 2);
+    assert.equal(developerWithStaffSnapshot.viewerCount, 2);
+    assert.equal(customerWithStaffSnapshot.viewerCount, 2);
+    assert.deepEqual(
+      ownerWithStaffSnapshot.viewers.map(({ actorRole }) => actorRole).sort(),
+      ["business-owner", "customer", "developer"],
+    );
+    assert.equal(
+      developerWithStaffSnapshot.viewers.some(
+        ({ actorRole }) => actorRole === "developer",
+      ),
+      true,
+    );
+    assert.equal(
+      customerWithStaffSnapshot.viewers.some(
+        ({ actorRole }) => actorRole === "developer",
+      ),
+      false,
+      "developer presence is private to authenticated dashboards",
+    );
+
+    await sendDashboardLeave(
+      origin,
+      ownerToken,
+      firstSessionId,
+      ownerDashboardClientIds[0],
+    );
+    assert.equal((await getOperationsSnapshot(origin, ownerToken)).viewerCount, 2);
+    await sendDashboardLeave(
+      origin,
+      ownerToken,
+      firstSessionId,
+      ownerDashboardClientIds[1],
+    );
+    await Promise.all([
+      readSseEvent(ownerStream),
+      readSseEvent(developerStream),
+    ]);
+    assert.equal((await getOperationsSnapshot(origin, ownerToken)).viewerCount, 1);
+
+    await sendDashboardLeave(
+      origin,
+      developerToken,
+      firstSessionId,
+      developerDashboardClientId,
+    );
+    await Promise.all([
+      readSseEvent(ownerStream),
+      readSseEvent(developerStream),
+    ]);
+    assert.equal((await getOperationsSnapshot(origin, ownerToken)).viewerCount, 1);
+    assert.deepEqual(
+      JSON.parse(await readFile(environment.LIVE_OPERATIONS_FILE, "utf8"))
+        .dashboardViewerPresence,
+      [],
+    );
+
     await operationsStore.createReaction({
       sessionId: firstSessionId,
       customerId: firstCustomer.customer.id,
@@ -247,6 +544,17 @@ test("development customer identities drive live presence and dashboard updates"
       (await getOperationsSnapshot(origin, ownerToken)).viewerCount,
       0,
     );
+    const restartedConnection = await liveRoomStore.getYouTubeConnection();
+    await liveRoomStore.reportYouTubeReadiness({
+      videoId: "abcdefghijk",
+      connectionGeneration:
+        restartedConnection?.connectionGeneration ?? 1,
+      readinessEpoch: (await liveRoomStore.getLiveSession()).readinessEpoch,
+      reporterIdentity: "test-owner",
+      playerInstanceId: randomUUID(),
+      sequence: 1,
+      status: "playing",
+    });
     const nextSession = await liveRoomStore.setLiveSession(
       true,
       "business-owner",
@@ -332,16 +640,27 @@ async function readSseEvent(reader) {
   }
 }
 
-async function sendHeartbeat(origin, cookie, sessionId, clientId) {
+async function sendHeartbeat(
+  origin,
+  cookie,
+  sessionId,
+  clientId,
+  additionalFields = {},
+) {
   const response = await fetch(`${origin}/api/live-room/viewer/heartbeat`, {
     method: "POST",
     headers: {
       Cookie: cookie,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ sessionId, clientId }),
+    body: JSON.stringify({ sessionId, clientId, ...additionalFields }),
   });
-  assert.equal(response.status, 200);
+  if (response.status !== 200) {
+    const body = await response.text();
+    throw new Error(
+      `Viewer heartbeat returned ${response.status}: ${body}`,
+    );
+  }
   return response.json();
 }
 
@@ -354,6 +673,38 @@ async function sendLeave(origin, cookie, sessionId, clientId) {
     },
     body: JSON.stringify({ sessionId, clientId }),
   });
+  assert.equal(response.status, 204);
+}
+
+async function sendDashboardHeartbeat(origin, token, sessionId, clientId) {
+  const response = await fetch(
+    `${origin}/api/live-room/dashboard-viewer/heartbeat`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ sessionId, clientId }),
+    },
+  );
+  const body = await response.text();
+  assert.equal(response.status, 200, body);
+  return JSON.parse(body);
+}
+
+async function sendDashboardLeave(origin, token, sessionId, clientId) {
+  const response = await fetch(
+    `${origin}/api/live-room/dashboard-viewer/leave`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ sessionId, clientId }),
+    },
+  );
   assert.equal(response.status, 204);
 }
 

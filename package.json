@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "backend": "node backend/src/server.js",
+    "backend:staging": "node --env-file=backend/.env.staging backend/src/server.js",
+    "dev:staging": "vite --mode staging",
+    "dev:all:staging": "concurrently -k -n frontend,backend -c cyan,magenta \"vite --mode staging\" \"npm run backend:staging\"",
     "dev:all": "concurrently -k -n frontend,backend -c cyan,magenta \"vite --bypass-lock\" \"node backend/src/server.js\"",
     "setup:secrets": "node backend/scripts/setup-local-secrets.js",
     "rotate:session-secret": "node backend/scripts/setup-local-secrets.js --rotate-session-secret",
@@ -17,11 +20,19 @@
     "test:backend": "node --test backend/test/*.test.js",
     "build": "tsc -b && vite build && node scripts/finalize-sw-build.js",
     "parse:sql": "node scripts/parse-verification-sql.mjs",
+    "verify:migrations": "node backend/scripts/verify-migration-order.js",
+    "verify:schema": "node backend/scripts/verify-supabase-live-schema.js",
+    "test:migrations": "node backend/scripts/test-migrations-pglite.js",
+    "test:push-cancellation-postgres": "node backend/scripts/test-push-cancellation-postgres.js",
+    "test:migration-runner-powershell": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-native-command-capture.ps1",
+    "migrations:approved": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-approved-supabase-migrations.ps1",
+    "migrations:candidate-preflight": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-approved-supabase-migrations.ps1 -CandidatePreflight",
     "lint": "eslint .",
     "preview": "vite preview"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
+    "compression": "^1.8.2",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "lucide-react": "^1.84.0",
@@ -30,6 +41,7 @@
     "web-push": "^4.0.0"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.1",
     "@eslint/js": "^10.0.1",
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^26.6.11",

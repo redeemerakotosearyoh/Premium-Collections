@@ -2,8 +2,6 @@ import {
   CircleHelp,
   Clock3,
   Megaphone,
-  Pause,
-  Play,
   Settings,
   Tag,
   Users,
@@ -43,8 +41,6 @@ export function DashboardWorkspace({
 
 function LiveStudioWorkspace() {
   const playbackControls = [
-    { label: "Pause all viewers", icon: Pause },
-    { label: "Resume all viewers", icon: Play },
     { label: "Mute all viewers", icon: VolumeX },
     { label: "Unmute all viewers", icon: Volume2 },
   ];

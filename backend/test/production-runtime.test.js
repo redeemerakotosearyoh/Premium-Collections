@@ -90,6 +90,14 @@ test("production server binds externally and serves the built application", asyn
     shellResponse.headers.get("content-security-policy") ?? "",
     /script-src 'self' https:\/\/www\.youtube\.com/,
   );
+  assert.match(
+    shellResponse.headers.get("content-security-policy") ?? "",
+    /style-src 'self' 'unsafe-inline' https:\/\/fonts\.googleapis\.com/,
+  );
+  assert.match(
+    shellResponse.headers.get("content-security-policy") ?? "",
+    /font-src 'self' data: https:\/\/fonts\.gstatic\.com/,
+  );
   assert.match(await shellResponse.text(), /Premium Collections/);
 
   const clientRouteResponse = await fetch(`${origin}/owner/dashboard`);

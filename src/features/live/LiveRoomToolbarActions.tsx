@@ -8,7 +8,6 @@ import {
 import {
   Check,
   LoaderCircle,
-  Pause,
   Play,
   Power,
   Volume2,
@@ -25,6 +24,7 @@ import {
   INVALID_YOUTUBE_LIVE_URL,
   parseYouTubeLiveUrl,
 } from "./youtubeLiveUrl";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
 import type {
   LiveRoomConnection,
   YouTubeVerificationResult,
@@ -32,15 +32,7 @@ import type {
 
 export type LiveSessionAction =
   | "start"
-  | "pause"
-  | "resume"
   | "end";
-
-export type OperatorStartConfirmation = {
-  operatorConfirmed: true;
-  playerReady: true;
-  playerStatus: "playing";
-};
 
 export function LiveYouTubeConnectControl({
   token,
@@ -82,12 +74,18 @@ export function LiveYouTubeConnectControl({
 
   useEffect(() => {
     if (isOpen && !wasOpen.current) {
-      setYoutubeLink(connectionUrl);
+      setYoutubeLink("");
       setError(null);
       setVerificationMessage(null);
     }
     wasOpen.current = isOpen;
-  }, [connectionUrl, isOpen]);
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!error) return;
+    const timeoutId = window.setTimeout(() => setError(null), 5_000);
+    return () => window.clearTimeout(timeoutId);
+  }, [error]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -98,6 +96,7 @@ export function LiveYouTubeConnectControl({
     }
 
     setError(null);
+    setVerificationMessage(null);
     setIsSaving(true);
     try {
       let result = await updateConnection(youtubeLink.trim(), token);
@@ -119,9 +118,10 @@ export function LiveYouTubeConnectControl({
       }
     } catch (requestError) {
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "The YouTube Live link could not be connected.",
+        normalizeUserFacingError(
+          requestError,
+          "The YouTube Live link could not be connected.",
+        ),
       );
     } finally {
       setIsSaving(false);
@@ -141,9 +141,10 @@ export function LiveYouTubeConnectControl({
       );
     } catch (requestError) {
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "The YouTube stream could not be disconnected.",
+        normalizeUserFacingError(
+          requestError,
+          "The YouTube stream could not be disconnected.",
+        ),
       );
     } finally {
       setIsDisconnecting(false);
@@ -219,13 +220,15 @@ export function LiveYouTubeConnectControl({
                   )}
               </>
             ) : (
-              <p className="mt-2 text-sm text-white/75">
-                No YouTube Live stream is connected to this room.
+              <p className="mt-2 text-sm text-white/75" role="status">
+                {connectionError
+                  ? "The current stream status could not be checked."
+                  : "No YouTube Live stream is connected to this room."}
               </p>
             )}
-            {connectionError && (
-              <p className="mt-2 text-xs leading-5 text-red-100" role="alert">
-                {connectionError}
+            {connection && connectionError && (
+              <p className="mt-2 text-xs leading-5 text-white/75" role="status">
+                The saved stream status could not be refreshed.
               </p>
             )}
           </section>
@@ -238,7 +241,7 @@ export function LiveYouTubeConnectControl({
               YouTube Live link
             </label>
             <input
-              autoComplete="url"
+              autoComplete="off"
               className="live-toolbar-panel__input"
               disabled={isBusy}
               id={`${panelId}-link`}
@@ -292,6 +295,7 @@ export function LiveYouTubeConnectControl({
                 onClick={() => {
                   if (isBusy) return;
                   setError(null);
+                  setVerificationMessage(null);
                   setIsSaving(true);
                   void verifyConnection(token)
                     .then(({ verification }) =>
@@ -301,9 +305,10 @@ export function LiveYouTubeConnectControl({
                     )
                     .catch((requestError: unknown) =>
                       setError(
-                        requestError instanceof Error
-                          ? requestError.message
-                          : "The YouTube broadcast could not be rechecked.",
+                        normalizeUserFacingError(
+                          requestError,
+                          "The YouTube broadcast could not be rechecked.",
+                        ),
                       ),
                     )
                     .finally(() => setIsSaving(false));
@@ -428,12 +433,11 @@ function getVerificationMessage(
 
 export function LivePowerControl({
   sessionStatus,
-  sessionPaused,
   sessionLoading,
   sessionError,
+  sessionPlaybackStatus,
   isBusy,
   canStartSession,
-  canOperatorConfirmStart,
   playerReady,
   previewPlaying,
   playerMuted,
@@ -441,26 +445,39 @@ export function LivePowerControl({
   onTogglePlayerMute,
 }: {
   sessionStatus: "live" | "offline" | null;
-  sessionPaused: boolean;
   sessionLoading: boolean;
   sessionError: string | null;
+  sessionPlaybackReady: boolean;
+  sessionPlaybackStatus:
+    | "unknown"
+    | "checking"
+    | "ready"
+    | "playing"
+    | "paused"
+    | "buffering"
+    | "ended"
+    | "unavailable"
+    | "error";
   isBusy: boolean;
   canStartSession: boolean;
-  canOperatorConfirmStart: boolean;
   playerReady: boolean;
   previewPlaying: boolean;
   playerMuted: boolean;
-  onSessionAction: (
-    action: LiveSessionAction,
-    confirmation?: OperatorStartConfirmation,
-  ) => void | Promise<void>;
+  onSessionAction: (action: LiveSessionAction) => void | Promise<void>;
   onTogglePlayerMute: () => void;
 }) {
   const panelId = useId();
   const [isOpen, setIsOpen] = useState(false);
+  const actionInFlight = useRef(false);
   const isLive = sessionStatus === "live";
-  const canStartFromPreview =
-    playerReady && previewPlaying && canOperatorConfirmStart;
+  const hasBackendPlaybackReadiness =
+    sessionPlaybackStatus === "playing" ||
+    sessionPlaybackStatus === "ready";
+  const canStart =
+    canStartSession &&
+    playerReady &&
+    previewPlaying &&
+    hasBackendPlaybackReadiness;
   const canOperate =
     !sessionLoading && !sessionError && !isBusy;
   const sessionStatusLabel = sessionLoading
@@ -468,27 +485,14 @@ export function LivePowerControl({
     : sessionError
       ? "Unavailable"
       : sessionStatus === "live"
-        ? sessionPaused
-          ? "Paused"
-          : "Live"
+        ? "Live"
         : sessionStatus === "offline"
           ? "Offline"
           : "Not available";
 
   const handleAction = (action: LiveSessionAction) => {
-    let confirmation: OperatorStartConfirmation | undefined;
-    if (action === "start" && !canStartSession) {
-      if (!canStartFromPreview) return;
-      const accepted = window.confirm(
-        "YouTube could not verify this broadcast. Confirm that the playing preview is the correct active YouTube live broadcast. This starts only the Premium Collections customer room.",
-      );
-      if (!accepted) return;
-      confirmation = {
-        operatorConfirmed: true,
-        playerReady: true,
-        playerStatus: "playing",
-      };
-    }
+    if (actionInFlight.current || isBusy || !canOperate) return;
+    if (action === "start" && !canStart) return;
     if (
       action === "end" &&
       !window.confirm(
@@ -497,7 +501,10 @@ export function LivePowerControl({
     ) {
       return;
     }
-    void onSessionAction(action, confirmation);
+    actionInFlight.current = true;
+    Promise.resolve(onSessionAction(action)).finally(() => {
+      actionInFlight.current = false;
+    });
   };
 
   useCloseWhenAnotherLiveControlPanelOpens(
@@ -538,19 +545,32 @@ export function LivePowerControl({
             className="live-session-status"
             role="status"
           >
-            <span>Current Premium Collections session</span>
+            <span>Session</span>
             <strong>{sessionStatusLabel}</strong>
           </div>
           {sessionError && (
             <p className="text-xs leading-5 text-red-100" role="alert">
-              Session status unavailable: {sessionError}
+              {sessionError}
+            </p>
+          )}
+          {!isLive && canOperate && (
+            <p className="text-xs leading-5 text-white/75" role="status">
+              {!canStartSession
+                ? "Connect and verify the shared YouTube live stream before starting."
+                : !playerReady
+                  ? "Waiting for the matching YouTube preview to become ready."
+                  : !previewPlaying
+                    ? "Start playback in the matching YouTube preview before going live."
+                    : !hasBackendPlaybackReadiness
+                      ? "Waiting for the backend to confirm the matching YouTube player's readiness."
+                      : "The verified YouTube preview is ready for Go Live."}
             </p>
           )}
             <div className="grid gap-2">
               <Button
                 className="live-controls-action w-full"
                 data-control="start"
-                disabled={!canOperate || isLive || (!canStartSession && !canStartFromPreview)}
+                disabled={!canOperate || isLive || !canStart}
                 onClick={() => handleAction("start")}
                 type="button"
                 variant="primary"
@@ -566,28 +586,6 @@ export function LivePowerControl({
                     START LIVE
                   </>
                 )}
-              </Button>
-              <Button
-                className="live-controls-action w-full"
-                data-control="pause"
-                disabled={!canOperate || !isLive || sessionPaused}
-                onClick={() => handleAction("pause")}
-                type="button"
-                variant="secondary"
-              >
-                <Pause aria-hidden="true" size={15} />
-                PAUSE LIVE
-              </Button>
-              <Button
-                className="live-controls-action w-full"
-                data-control="resume"
-                disabled={!canOperate || !isLive || !sessionPaused}
-                onClick={() => handleAction("resume")}
-                type="button"
-                variant="secondary"
-              >
-                <Play aria-hidden="true" size={15} />
-                RESUME LIVE
               </Button>
               <Button
                 className="live-controls-action w-full"
@@ -620,7 +618,7 @@ export function LivePowerControl({
                 ) : (
                   <Volume2 aria-hidden="true" size={15} />
                 )}
-                {playerMuted ? "Unmute Live" : "Mute Live"}
+                {playerMuted ? "Unmute Preview" : "Mute Preview"}
               </Button>
             </div>
         </div>

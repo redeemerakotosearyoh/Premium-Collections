@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { PublicAccessLinks } from "../../components/PublicAccessLinks";
 import { NavigationBackButton } from "../../components/RoleAwareNavigation";
-import daavisOriginalPhoto from "../../assets/daavis-live-original-circular-photo.png";
+import daavisOriginalPhoto from "../../assets/daavis-live-original-circular-photo.webp";
 import { CustomerEntryForm } from "./CustomerEntryForm";
 import type { CustomerEntryDetails } from "./types";
 
@@ -13,6 +13,8 @@ const welcomeMessages = [
 
 type CustomerWelcomeScreenProps = {
   initialName?: string;
+  focusNameInput?: boolean;
+  isLiveVideoUnavailable?: boolean;
   notice?: string | null;
   onContinue: (details: CustomerEntryDetails) => void | Promise<void>;
   onBack: () => void;
@@ -22,6 +24,8 @@ type CustomerWelcomeScreenProps = {
 
 export function CustomerWelcomeScreen({
   initialName,
+  focusNameInput = false,
+  isLiveVideoUnavailable = false,
   notice,
   onContinue,
   onBack,
@@ -154,7 +158,7 @@ export function CustomerWelcomeScreen({
             className="customer-welcome-fashion"
             decoding="async"
             height={768}
-            src="/assets/premium-collections-fashion-composition.png"
+            src="/assets/premium-collections-fashion-composition.webp"
             width={768}
           />
 
@@ -167,7 +171,17 @@ export function CustomerWelcomeScreen({
                 {notice}
               </p>
             )}
+            {isLiveVideoUnavailable && (
+              <p
+                className="rounded-control border border-border/70 bg-white/80 px-3 py-2 text-sm leading-5 text-primary"
+                role="status"
+              >
+                The seller’s live video is not ready yet. You can enter your
+                TikTok name now and wait here until it is available.
+              </p>
+            )}
             <CustomerEntryForm
+              autoFocusName={focusNameInput}
               initialName={initialName}
               onContinue={onContinue}
             />

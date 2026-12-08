@@ -1,4 +1,4 @@
-import { StrictMode } from "react";
+import { StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import { SharedLiveSessionProvider } from "./features/live/SharedLiveSession";
@@ -21,7 +21,19 @@ createRoot(rootElement).render(
   <StrictMode>
     <SharedYouTubeConnectionProvider>
       <SharedLiveSessionProvider>
-        <App />
+        <Suspense
+          fallback={
+            <main
+              aria-live="polite"
+              className="grid min-h-[100svh] place-items-center bg-canvas text-secondary"
+              role="status"
+            >
+              Loading Premium Collections...
+            </main>
+          }
+        >
+          <App />
+        </Suspense>
       </SharedLiveSessionProvider>
     </SharedYouTubeConnectionProvider>
   </StrictMode>,

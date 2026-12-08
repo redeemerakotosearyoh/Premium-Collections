@@ -5,7 +5,7 @@ const PRECACHE_URLS = [
   "/",
   "/manifest.webmanifest",
   "/icons/daavis-live-192.png",
-  "/icons/daavis-live-512.png",
+  "/assets/daavis-live-512.webp",
   "/icons/daavis-live-maskable-192.png",
   "/icons/daavis-live-maskable-512.png",
   "/icons/apple-touch-icon.png",
@@ -170,13 +170,34 @@ self.addEventListener("pushsubscriptionchange", (event) => {
   }
 
   event.waitUntil(
-    fetch("/api/push/subscriptions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        subscription: event.newSubscription.toJSON(),
-      }),
-    }),
+    (async () => {
+      const saveResponse = await fetch("/api/push/subscriptions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          subscription: event.newSubscription.toJSON(),
+        }),
+      });
+      if (!saveResponse.ok) {
+        throw new Error("The replacement push subscription could not be saved.");
+      }
+
+      if (
+        event.oldSubscription?.endpoint &&
+        event.oldSubscription.endpoint !== event.newSubscription.endpoint
+      ) {
+        const removeResponse = await fetch("/api/push/subscriptions", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            endpoint: event.oldSubscription.endpoint,
+          }),
+        });
+        if (!removeResponse.ok) {
+          throw new Error("The previous push subscription could not be removed.");
+        }
+      }
+    })(),
   );
 });
 

@@ -1,7 +1,7 @@
 import { SupabaseRestClient } from "./supabaseRestClient.js";
 
 const stateColumns =
-  "youtube_video_id,youtube_status,youtube_verified_at,youtube_updated_at,youtube_updated_by,youtube_updated_by_identity,session_id,session_video_id,session_status,session_paused,session_started_at,session_ended_at,session_updated_at,session_updated_by,session_updated_by_identity";
+  "youtube_video_id,youtube_connection_generation,youtube_readiness_epoch,youtube_status,youtube_verified_at,youtube_updated_at,youtube_updated_by,youtube_updated_by_identity,session_id,session_video_id,session_status,session_started_at,session_ended_at,session_updated_at,session_updated_by,session_updated_by_identity";
 
 export class SupabaseLiveRoomStore {
   #client;
@@ -24,6 +24,10 @@ export class SupabaseLiveRoomStore {
       ? publicConnection({
           videoId: state.youtube_video_id,
           status: state.youtube_status ?? "unverified",
+          connectionGeneration:
+            Number.isSafeInteger(state.youtube_connection_generation)
+              ? state.youtube_connection_generation
+              : 1,
           verifiedAt: state.youtube_verified_at,
           updatedAt: state.youtube_updated_at,
           updatedBy: state.youtube_updated_by,
@@ -33,11 +37,17 @@ export class SupabaseLiveRoomStore {
 
   async getLiveSession() {
     const state = await this.#readState();
+    if (
+      !Number.isSafeInteger(state.youtube_readiness_epoch) ||
+      state.youtube_readiness_epoch < 1
+    ) {
+      throw new Error("Supabase returned an invalid YouTube readiness epoch.");
+    }
     return {
       sessionId: state.session_id,
       videoId: state.session_video_id,
       status: state.session_status,
-      isPaused: state.session_paused === true,
+      readinessEpoch: state.youtube_readiness_epoch,
       startedAt: state.session_started_at,
       endedAt: state.session_ended_at,
       updatedAt: state.session_updated_at,
@@ -153,13 +163,36 @@ export class SupabaseLiveRoomStore {
     return null;
   }
 
-  async setLiveSession(isLive, updatedBy, videoId, updatedByIdentity = updatedBy) {
+  async setLiveSession(
+    isLive,
+    updatedBy,
+    videoId,
+    updatedByIdentity = updatedBy,
+    connectionGeneration = null,
+  ) {
+    if (connectionGeneration === null && typeof videoId === "string") {
+      const connection = await this.getYouTubeConnection();
+      connectionGeneration = connection?.connectionGeneration ?? 1;
+    }
+    if (
+      typeof isLive !== "boolean" ||
+      !["business-owner", "developer"].includes(updatedBy) ||
+      typeof updatedByIdentity !== "string" ||
+      !updatedByIdentity.trim() ||
+      !Number.isSafeInteger(connectionGeneration) ||
+      connectionGeneration < 1 ||
+      (isLive &&
+        (!/^[A-Za-z0-9_-]{11}$/.test(videoId ?? "")))
+    ) {
+      throw new Error("The shared live-session update is invalid.");
+    }
     const result = await this.#client.request("POST", "rpc/set_live_room_session", {
       body: {
         p_is_live: isLive,
         p_actor_role: updatedBy,
         p_video_id: videoId,
         p_actor_identity: updatedByIdentity,
+        p_connection_generation: connectionGeneration,
       },
     });
     return {
@@ -168,22 +201,103 @@ export class SupabaseLiveRoomStore {
     };
   }
 
-  async setLiveSessionPaused(isPaused, updatedBy, updatedByIdentity = updatedBy) {
+  async reportYouTubeReadiness({
+    videoId,
+    connectionGeneration,
+    reporterIdentity,
+    playerInstanceId,
+    readinessEpoch,
+    sequence,
+    status,
+  }) {
+    if (
+      !/^[A-Za-z0-9_-]{11}$/.test(videoId ?? "") ||
+      !Number.isSafeInteger(connectionGeneration) ||
+      connectionGeneration < 1 ||
+      typeof playerInstanceId !== "string" ||
+      typeof reporterIdentity !== "string" ||
+      !reporterIdentity.trim() ||
+      !Number.isSafeInteger(readinessEpoch) ||
+      readinessEpoch < 1 ||
+      !Number.isSafeInteger(sequence) ||
+      sequence < 1 ||
+      ![
+        "checking","ready","playing","paused","buffering","ended","unavailable","error"
+      ].includes(status)
+    ) {
+      throw new Error("The YouTube readiness report is invalid.");
+    }
     const result = await this.#client.request(
       "POST",
-      "rpc/set_live_room_session_paused",
+      "rpc/report_live_room_youtube_readiness",
       {
         body: {
-          p_is_paused: isPaused,
-          p_actor_role: updatedBy,
-          p_actor_identity: updatedByIdentity,
+          p_video_id: videoId,
+          p_connection_generation: connectionGeneration,
+          p_reporter_identity: reporterIdentity,
+          p_player_instance_id: playerInstanceId,
+          p_readiness_epoch: readinessEpoch,
+          p_report_sequence: sequence,
+          p_playback_status: status,
         },
       },
     );
-    return {
-      session: publicSession(readSession(result?.session)),
-      changed: result?.changed === true,
-    };
+    const normalized =
+      Array.isArray(result) ? result[0] : result;
+    return normalized ?? { accepted: false };
+  }
+
+  async getYouTubeReadinessStatus(
+    videoId,
+    connectionGeneration,
+    sessionId = null,
+  ) {
+    if (
+      !/^[A-Za-z0-9_-]{11}$/.test(videoId ?? "") ||
+      !Number.isSafeInteger(connectionGeneration) ||
+      connectionGeneration < 1
+    ) {
+      throw new Error("The YouTube readiness lookup is invalid.");
+    }
+    const result = await this.#client.request(
+      "POST",
+      "rpc/get_live_room_youtube_readiness",
+      {
+        body: {
+          p_video_id: videoId,
+          p_connection_generation: connectionGeneration,
+          p_session_id: sessionId,
+        },
+      },
+    );
+    const normalized =
+      Array.isArray(result) ? result[0] : result;
+    return typeof normalized?.status === "string"
+      ? normalized.status
+      : "unknown";
+  }
+
+  async invalidateYouTubeReadiness(
+    videoId,
+    connectionGeneration,
+  ) {
+    if (
+      !/^[A-Za-z0-9_-]{11}$/.test(videoId ?? "") ||
+      !Number.isSafeInteger(connectionGeneration) ||
+      connectionGeneration < 1
+    ) {
+      throw new Error("The YouTube readiness invalidation is invalid.");
+    }
+    await this.#client.request(
+      "POST",
+      "rpc/invalidate_live_room_youtube_readiness",
+      {
+        body: {
+          p_video_id: videoId,
+          p_connection_generation: connectionGeneration,
+        },
+      },
+    );
   }
 
   async getHistory() {
@@ -250,6 +364,10 @@ function readConnection(value) {
       value.status !== "unavailable") ||
     (value.verifiedAt !== null && typeof value.verifiedAt !== "string") ||
     (value.updatedBy !== "business-owner" && value.updatedBy !== "developer")
+    ||
+    (value.connectionGeneration !== undefined &&
+      (!Number.isSafeInteger(value.connectionGeneration) ||
+        value.connectionGeneration < 1))
   ) {
     throw new Error("Supabase returned an invalid YouTube connection.");
   }
@@ -267,7 +385,8 @@ function readSession(value) {
       value.updatedBy !== "developer") ||
     (value.updatedByIdentity !== null &&
       typeof value.updatedByIdentity !== "string") ||
-    (value.isPaused !== undefined && typeof value.isPaused !== "boolean")
+    !Number.isSafeInteger(value.readinessEpoch) ||
+    value.readinessEpoch < 1
   ) {
     throw new Error("Supabase returned an invalid live-session state.");
   }
@@ -331,7 +450,8 @@ function publicConnection(connection) {
   const verifiedLive =
     connection.status === "live" &&
     typeof connection.verifiedAt === "string" &&
-    !Number.isNaN(Date.parse(connection.verifiedAt));
+    !Number.isNaN(Date.parse(connection.verifiedAt)) &&
+    Date.parse(connection.verifiedAt) >= Date.now() - 5 * 60_000;
   return {
     ...publicValue,
     status: connection.status === "live" && !verifiedLive
@@ -342,6 +462,8 @@ function publicConnection(connection) {
 }
 
 function publicSession(session) {
-  const { updatedByIdentity, ...publicValue } = session;
+  const publicValue = { ...session };
+  delete publicValue.isPaused;
+  delete publicValue.updatedByIdentity;
   return publicValue;
 }

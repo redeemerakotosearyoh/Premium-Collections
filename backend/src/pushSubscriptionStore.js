@@ -25,6 +25,13 @@ const deliveryOutcomes = new Set([
   "expired",
 ]);
 
+export class PushSubscriptionOwnershipError extends Error {
+  constructor() {
+    super("The push subscription belongs to a different customer.");
+    this.name = "PushSubscriptionOwnershipError";
+  }
+}
+
 export class PushSubscriptionStore {
   #filePath;
   #cipher;
@@ -49,11 +56,55 @@ export class PushSubscriptionStore {
     return state.subscriptions;
   }
 
-  async upsert(subscription) {
+  async listPage({ afterCursor = null, limit = 25 } = {}) {
+    if (
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 100 ||
+      (afterCursor !== null && !/^[0-9a-f]{64}$/.test(afterCursor))
+    ) {
+      throw new Error("The push subscription page is invalid.");
+    }
+    const state = await this.#readState();
+    return state.subscriptions
+      .map((subscription) => ({
+        cursor: hashEndpoint(subscription.endpoint),
+        subscription,
+      }))
+      .filter(({ cursor }) => afterCursor === null || cursor > afterCursor)
+      .sort((left, right) => left.cursor.localeCompare(right.cursor))
+      .slice(0, limit);
+  }
+
+  async hasSubscription(endpoint, customerId) {
+    if (typeof customerId !== "string" || !uuidPattern.test(customerId)) {
+      return false;
+    }
+    const endpointHash = hashEndpoint(endpoint);
+    const state = await this.#readState();
+    return (
+      state.subscriptions.some((entry) => entry.endpoint === endpoint) &&
+      state.subscriptionOwners[endpointHash] === customerId
+    );
+  }
+
+  async upsert(subscription, customerId = null) {
     if (!isValidPushSubscription(subscription)) {
       throw new Error("The push subscription is invalid.");
     }
+    if (customerId !== null && !uuidPattern.test(customerId)) {
+      throw new Error("The push-subscription customer ID is invalid.");
+    }
     return this.#mutate((state) => {
+      const endpointHash = hashEndpoint(subscription.endpoint);
+      const existingOwner = state.subscriptionOwners[endpointHash] ?? null;
+      if (
+        customerId !== null &&
+        existingOwner !== null &&
+        existingOwner !== customerId
+      ) {
+        throw new PushSubscriptionOwnershipError();
+      }
       const currentIndex = state.subscriptions.findIndex(
         (entry) => entry.endpoint === subscription.endpoint,
       );
@@ -62,20 +113,30 @@ export class PushSubscriptionStore {
       } else {
         state.subscriptions[currentIndex] = subscription;
       }
+      if (customerId !== null) {
+        state.subscriptionOwners[endpointHash] = customerId;
+      }
       state.expiredEndpointHashes = state.expiredEndpointHashes.filter(
-        (endpointHash) => endpointHash !== hashEndpoint(subscription.endpoint),
+        (expiredHash) => expiredHash !== endpointHash,
       );
     });
   }
 
-  async remove(endpoint) {
+  async remove(endpoint, customerId = null) {
     return this.#mutate((state) => {
+      const endpointHash = hashEndpoint(endpoint);
+      const existingOwner = state.subscriptionOwners[endpointHash] ?? null;
+      if (customerId !== null && existingOwner !== customerId) {
+        return false;
+      }
       state.subscriptions = state.subscriptions.filter(
         (entry) => entry.endpoint !== endpoint,
       );
+      delete state.subscriptionOwners[endpointHash];
       state.expiredEndpointHashes = state.expiredEndpointHashes.filter(
-        (endpointHash) => endpointHash !== hashEndpoint(endpoint),
+        (expiredHash) => expiredHash !== endpointHash,
       );
+      return true;
     });
   }
 
@@ -88,6 +149,7 @@ export class PushSubscriptionStore {
       state.subscriptions = state.subscriptions.filter(
         (entry) => entry.endpoint !== endpoint,
       );
+      delete state.subscriptionOwners[endpointHash];
     });
   }
 
@@ -415,6 +477,7 @@ export class PushSubscriptionStore {
       if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
         return {
           subscriptions: [],
+          subscriptionOwners: {},
           notifiedSessionIds: [],
           notificationRuns: [],
           notificationDeliveries: [],
@@ -435,10 +498,14 @@ export class PushSubscriptionStore {
     state.notificationRuns ??= [];
     state.notificationDeliveries ??= [];
     state.expiredEndpointHashes ??= [];
+    state.subscriptionOwners ??= {};
     if (
       !Array.isArray(state.notificationRuns) ||
       !Array.isArray(state.notificationDeliveries) ||
-      !Array.isArray(state.expiredEndpointHashes)
+      !Array.isArray(state.expiredEndpointHashes) ||
+      typeof state.subscriptionOwners !== "object" ||
+      state.subscriptionOwners === null ||
+      Array.isArray(state.subscriptionOwners)
     ) {
       throw new Error("The encrypted push-delivery state is invalid.");
     }
@@ -467,6 +534,9 @@ export class PushSubscriptionStore {
     }
   }
 }
+
+const uuidPattern =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function assertDurableSessionId(sessionId) {
   if (

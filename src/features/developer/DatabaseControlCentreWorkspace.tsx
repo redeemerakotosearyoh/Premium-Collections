@@ -3,6 +3,7 @@ import { Activity, Database, RefreshCw, ShieldCheck } from "lucide-react";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
 import { getDeveloperSessionToken } from "./devAdminAuth";
 
 type RetentionSettings = {
@@ -144,9 +145,10 @@ export function DatabaseControlCentreWorkspace() {
       );
     } catch (requestError) {
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Database diagnostics could not be loaded.",
+        normalizeUserFacingError(
+          requestError,
+          "Database diagnostics could not be loaded.",
+        ),
       );
     } finally {
       setIsLoading(false);
@@ -180,9 +182,10 @@ export function DatabaseControlCentreWorkspace() {
       await refresh();
     } catch (requestError) {
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Retention settings could not be saved.",
+        normalizeUserFacingError(
+          requestError,
+          "Retention settings could not be saved.",
+        ),
       );
     } finally {
       setIsSavingRetention(false);
@@ -209,9 +212,10 @@ export function DatabaseControlCentreWorkspace() {
       setPreview(payload as CleanupPreview);
     } catch (requestError) {
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Cleanup preview could not be loaded.",
+        normalizeUserFacingError(
+          requestError,
+          "Cleanup preview could not be loaded.",
+        ),
       );
     }
   }
@@ -232,9 +236,10 @@ export function DatabaseControlCentreWorkspace() {
       await refresh();
     } catch (requestError) {
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Database cleanup did not complete.",
+        normalizeUserFacingError(
+          requestError,
+          "Database cleanup did not complete.",
+        ),
       );
       setPreview(null);
       setConfirmation("");

@@ -10,8 +10,8 @@
     "client_mode": "navigate-existing"
   },
   "display": "standalone",
-  "background_color": "#E9B81E",
-  "theme_color": "#E9B81E",
+  "background_color": "#FAFAF9",
+  "theme_color": "#FAFAF9",
   "icons": [
     {
       "src": "/icons/daavis-live-192.png",

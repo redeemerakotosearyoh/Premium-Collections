@@ -1,0 +1,42 @@
+export const youtubeLivePlaybackPolicy = Object.freeze({
+  autoplay: 1,
+  controls: 0,
+  disablekb: 1,
+  fs: 0,
+  mute: 1,
+  playsinline: 1,
+  rel: 0,
+  readinessHeartbeatMs: 15_000,
+  syncIntervalMs: 15_000,
+  driftThresholdSeconds: 25,
+  safetyOffsetSeconds: 12,
+  seekCooldownMs: 30_000,
+  maxSeekAttempts: 3,
+  playRetryDelayMs: 1_000,
+  maxPlayAttempts: 3,
+  bufferingRecoveryDelayMs: 30_000,
+  bufferingRecoveryCooldownMs: 30_000,
+  maxBufferingRecoveryAttempts: 3,
+});
+
+export function getLiveEdgeEstimate(currentTime, duration) {
+  if (
+    !Number.isFinite(currentTime) ||
+    !Number.isFinite(duration) ||
+    currentTime < 0 ||
+    duration <= 0 ||
+    currentTime > duration
+  ) {
+    return null;
+  }
+
+  const driftSeconds = duration - currentTime;
+  return {
+    driftSeconds,
+    isBehind: driftSeconds >= youtubeLivePlaybackPolicy.driftThresholdSeconds,
+    targetSeconds: Math.max(
+      0,
+      duration - youtubeLivePlaybackPolicy.safetyOffsetSeconds,
+    ),
+  };
+}

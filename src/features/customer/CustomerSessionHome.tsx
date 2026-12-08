@@ -2,19 +2,25 @@ import { useMemo } from "react";
 import { Pencil } from "lucide-react";
 import { PublicAccessLinks } from "../../components/PublicAccessLinks";
 import { NavigationBackButton } from "../../components/RoleAwareNavigation";
-import daavisOriginalPhoto from "../../assets/daavis-live-original-circular-photo.png";
+import daavisOriginalPhoto from "../../assets/daavis-live-original-circular-photo.webp";
 import tiktokLogo from "../../assets/tiktok-logo.svg";
 import { CustomerPushNotifications } from "./components/CustomerPushNotifications";
 import type { CustomerEntryDetails } from "./types";
 
 type CustomerSessionHomeProps = {
   customer: CustomerEntryDetails;
+  isLiveVideoUnavailable?: boolean;
+  notificationNotice?: string | null;
+  waitingState?: "searching" | "preparing" | "connecting" | "reconnecting" | "ended";
   onEditName: () => void;
   onBack: () => void;
 };
 
 export function CustomerSessionHome({
   customer,
+  isLiveVideoUnavailable = false,
+  notificationNotice = null,
+  waitingState = "searching",
   onEditName,
   onBack,
 }: CustomerSessionHomeProps) {
@@ -84,7 +90,15 @@ export function CustomerSessionHome({
               />
               <span className="customer-offline-searching-label">
                 <span className="customer-offline-searching-label__text customer-offline-searching-label__text--typing">
-                  SEARCHING FOR LIVE
+                  {waitingState === "preparing"
+                      ? "OWNER PREPARING"
+                      : waitingState === "connecting"
+                        ? "CONNECTING LIVE"
+                        : waitingState === "reconnecting"
+                          ? "RECONNECTING"
+                          : waitingState === "ended"
+                            ? "LIVE ENDED"
+                            : "SEARCHING FOR LIVE"}
                 </span>
                 <span
                   aria-hidden="true"
@@ -98,6 +112,25 @@ export function CustomerSessionHome({
             >
               Daavi’s live will appear here.
             </h1>
+            {isLiveVideoUnavailable && (
+              <div
+                className="mx-auto mt-3 max-w-lg rounded-control border border-[#e1dadd] bg-white/80 px-4 py-3 text-sm leading-5 text-[#573b48]"
+                role="status"
+              >
+                <p>
+                  The seller is preparing the live stream. You can stay here
+                  while Premium Collections connects it automatically.
+                </p>
+              </div>
+            )}
+            {notificationNotice && (
+              <p
+                className="mx-auto mt-3 max-w-lg rounded-control border border-[#e1dadd] bg-white/80 px-4 py-3 text-sm leading-5 text-[#573b48]"
+                role="status"
+              >
+                {notificationNotice}
+              </p>
+            )}
           </div>
 
           <CustomerIdentitySection
@@ -128,7 +161,7 @@ function CustomerIdentitySection({
       aria-label="Customer identity"
       className="mt-5 pt-4 text-center"
     >
-      <div className="mx-auto flex w-full max-w-[21rem] flex-nowrap items-center justify-between gap-2 rounded-full border border-[#e1dadd] bg-white p-1 shadow-sm">
+      <div className="customer-session-home__identity-strip mx-auto flex w-full max-w-[21rem] flex-nowrap items-center justify-between gap-2 rounded-full border border-[#e1dadd] bg-white p-1 shadow-sm">
         <div className="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-1.5">
           <img
             alt="TikTok"

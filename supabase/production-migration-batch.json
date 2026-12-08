@@ -1,0 +1,79 @@
+{
+  "batchId": "premium-collections-live-repair-20261208",
+  "projectRef": "drqjlayhoxpmvkworyyu",
+  "environment": "production",
+  "status": "authorized-pending-preflight-safety-gates",
+  "migrations": [
+    "20261202160000_live_session_pinned_text_position.sql",
+    "20261204020000_live_overlay_size_positions_and_timed_mutes.sql",
+    "20261206090000_durable_youtube_readiness.sql",
+    "20261207090000_youtube_readiness_session_epoch.sql",
+    "20261207130000_cancel_ended_live_session_push.sql",
+    "20261208090000_live_room_viewer_aggregates.sql",
+    "20261208100000_live_message_idempotency.sql",
+    "20261208110000_harden_security_definer_routines.sql",
+    "20261208120000_live_room_dashboard_viewer_presence.sql",
+    "20261208130000_live_room_viewer_like_leaderboard.sql"
+  ],
+  "supplementalRequiredMigrations": [],
+  "authorization": "The current task explicitly approves this exact ten-file batch, conditional on fresh migration history and checksum matching, verified backup/restore, dependency checks, and exact dry-run. Only the nine versions listed as deferred may remain pending; no other migrations are authorized.",
+  "deferredMigrations": [
+    {
+      "file": "20261202090000_youtube_upcoming_broadcasts.sql",
+      "reason": "The later approved readiness-session migration replaces the relevant YouTube status constraint and RPC definitions."
+    },
+    {
+      "file": "20261202140000_live_room_viewer_moderation_identity.sql",
+      "reason": "The approved viewer-aggregate migration replaces the viewer-list implementation."
+    },
+    {
+      "file": "20261202150000_live_share_events.sql",
+      "reason": "Share-event logging is unrelated to the confirmed dashboard and playback failures."
+    },
+    {
+      "file": "20261203010000_live_reaction_rose_rpc.sql",
+      "reason": "This adds the rose emoji to reactions; no current failure implicates this optional reaction."
+    },
+    {
+      "file": "20261204010000_shared_live_pause_control.sql",
+      "reason": "The current dashboard exposes start/end controls and no pause/resume actions."
+    },
+    {
+      "file": "20261207100000_remove_live_session_pause_state.sql",
+      "reason": "This drops session_paused; it is destructive and remains excluded without separate approval."
+    },
+    {
+      "file": "20261207120000_push_notification_lifecycle_baseline.sql",
+      "reason": "The required push tables and relations are already present; this baseline is not needed for the selected cancellation repair."
+    },
+    {
+      "file": "20261208140000_page_live_messages_rpc.sql",
+      "reason": "The existing page_live_messages RPC is present and secure in production."
+    },
+    {
+      "file": "20261208150000_database_control_centre.sql",
+      "reason": "The Database Control Centre RPCs and tables are present; this migration also backfills claim history."
+    }
+  ],
+  "excludedFromBatch": [
+    "20261202090000_youtube_upcoming_broadcasts.sql",
+    "20261202140000_live_room_viewer_moderation_identity.sql",
+    "20261202150000_live_share_events.sql",
+    "20261203010000_live_reaction_rose_rpc.sql",
+    "20261204010000_shared_live_pause_control.sql",
+    "20261207100000_remove_live_session_pause_state.sql",
+    "20261207120000_push_notification_lifecycle_baseline.sql",
+    "20261208140000_page_live_messages_rpc.sql",
+    "20261208150000_database_control_centre.sql"
+  ],
+  "dataSafety": {
+    "dropsTables": false,
+    "dropsColumns": false,
+    "truncatesData": false,
+    "preservesLiveSessionHistory": true,
+    "backfillViewerAggregates": true,
+    "invalidatesAndClearsReadinessRows": true,
+    "cancelsEligiblePushDeliveriesForEndedSessions": true
+  },
+  "rollback": "Restore the verified database backup/snapshot. The batch is additive; do not reverse with destructive SQL."
+}

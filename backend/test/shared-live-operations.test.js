@@ -6,6 +6,11 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { SharedLiveOperationsStore } from "../src/sharedLiveOperationsStore.js";
 import { SupabaseLiveRoomStore } from "../src/supabaseLiveRoomStore.js";
+import {
+  canCustomerEnterLiveSession,
+  canCustomerRemainInLiveSession,
+} from "../../src/features/live/sharedLiveSessionContext.ts";
+import { getCustomerAutoEntrySessionId } from "../../src/features/live/customerAutoEntry.ts";
 import { compareLiveMessageOrder } from "../../src/features/live/useSharedLiveOperations.ts";
 
 const sessionId = randomUUID();
@@ -33,6 +38,7 @@ const newestReactionRows = [
 ];
 const liveState = {
   youtube_video_id: "dQw4w9WgXcQ",
+  youtube_readiness_epoch: 3,
   youtube_status: "live",
   youtube_verified_at: now,
   youtube_updated_at: now,
@@ -43,7 +49,6 @@ const liveState = {
   session_id: sessionId,
   session_video_id: "dQw4w9WgXcQ",
   session_status: "live",
-  session_paused: false,
   session_started_at: now,
   session_ended_at: null,
   session_updated_at: now,
@@ -51,9 +56,234 @@ const liveState = {
   session_updated_by_identity: "websterdeveloper",
 };
 
+test("customer live entry requires a verified matching video and active playback", () => {
+  const session = {
+    sessionId,
+    videoId: "dQw4w9WgXcQ",
+    status: "live",
+    entryVerification: "youtube-confirmed",
+    playbackStatus: "playing",
+    playbackReady: true,
+    startedAt: now,
+    endedAt: null,
+    updatedAt: now,
+    updatedBy: "business-owner",
+  };
+  const providerVerifiedConnection = {
+    videoId: "dQw4w9WgXcQ",
+    status: "live",
+    verifiedAt: now,
+    updatedAt: now,
+    updatedBy: "business-owner",
+  };
+
+  assert.equal(
+    canCustomerEnterLiveSession(session, providerVerifiedConnection),
+    true,
+  );
+  assert.equal(
+    canCustomerRemainInLiveSession(
+      { ...session, isPaused: true },
+      providerVerifiedConnection,
+    ),
+    true,
+  );
+  assert.equal(
+    canCustomerEnterLiveSession(
+      { ...session, isPaused: true },
+      providerVerifiedConnection,
+    ),
+    true,
+  );
+  assert.equal(
+    canCustomerEnterLiveSession(
+      { ...session, playbackReady: false },
+      providerVerifiedConnection,
+    ),
+    false,
+  );
+  assert.equal(
+    canCustomerEnterLiveSession(
+      { ...session, playbackStatus: "buffering" },
+      providerVerifiedConnection,
+    ),
+    false,
+  );
+  assert.equal(
+    canCustomerEnterLiveSession(
+      { ...session, entryVerification: null },
+      providerVerifiedConnection,
+    ),
+    false,
+  );
+  assert.equal(
+    canCustomerEnterLiveSession(
+      { ...session, entryVerification: null },
+      { ...providerVerifiedConnection, status: "unverified", verifiedAt: null },
+    ),
+    false,
+  );
+  assert.equal(
+    canCustomerEnterLiveSession(session, {
+      ...providerVerifiedConnection,
+      verifiedAt: new Date(Date.now() - 5 * 60_000 - 1).toISOString(),
+    }),
+    false,
+  );
+  assert.equal(
+    canCustomerEnterLiveSession(session, {
+      ...providerVerifiedConnection,
+      videoId: "othervideo1",
+    }),
+    false,
+  );
+  assert.equal(
+    canCustomerEnterLiveSession(
+      { ...session, status: "offline" },
+      providerVerifiedConnection,
+    ),
+    false,
+  );
+  assert.equal(
+    canCustomerRemainInLiveSession(
+      { ...session, status: "offline" },
+      providerVerifiedConnection,
+    ),
+    false,
+  );
+});
+
+test("customer auto-entry waits for a verified ready session and joins each session once", () => {
+  const session = {
+    sessionId,
+    videoId: "dQw4w9WgXcQ",
+    status: "live",
+    readinessEpoch: 3,
+    entryVerification: "youtube-confirmed",
+    playbackStatus: "playing",
+    playbackReady: true,
+    startedAt: now,
+    endedAt: null,
+    updatedAt: now,
+    updatedBy: "business-owner",
+  };
+  const connection = {
+    videoId: "dQw4w9WgXcQ",
+    status: "live",
+    verifiedAt: now,
+    updatedAt: now,
+    updatedBy: "business-owner",
+  };
+  const options = {
+    session,
+    connection,
+    customerId: activeViewerId,
+    lastAutoJoinedSessionId: null,
+    isCustomerRoute: true,
+    shouldShowInstallLanding: false,
+    isEditingCustomerName: false,
+    sessionIsLoading: false,
+    sessionError: null,
+    connectionIsLoading: false,
+    connectionError: null,
+  };
+
+  assert.equal(getCustomerAutoEntrySessionId(options), sessionId);
+  assert.equal(
+    getCustomerAutoEntrySessionId({
+      ...options,
+      session: { ...session, playbackReady: false },
+    }),
+    null,
+  );
+  assert.equal(
+    getCustomerAutoEntrySessionId({
+      ...options,
+      session: { ...session, isPaused: true },
+    }),
+    sessionId,
+  );
+  assert.equal(
+    getCustomerAutoEntrySessionId({
+      ...options,
+      session: { ...session, status: "offline" },
+    }),
+    null,
+  );
+  assert.equal(
+    getCustomerAutoEntrySessionId({
+      ...options,
+      connection: {
+        ...connection,
+        verifiedAt: new Date(Date.now() - 6 * 60_000).toISOString(),
+      },
+    }),
+    null,
+  );
+  assert.equal(
+    getCustomerAutoEntrySessionId({
+      ...options,
+      session: { ...session, videoId: "othervideo1" },
+    }),
+    null,
+  );
+  assert.equal(
+    getCustomerAutoEntrySessionId({
+      ...options,
+      lastAutoJoinedSessionId: sessionId,
+    }),
+    null,
+  );
+  const nextSessionId = randomUUID();
+  assert.equal(
+    getCustomerAutoEntrySessionId({
+      ...options,
+      session: { ...session, sessionId: nextSessionId },
+    }),
+    nextSessionId,
+  );
+  assert.equal(
+    getCustomerAutoEntrySessionId({
+      ...options,
+      isCustomerRoute: false,
+    }),
+    null,
+  );
+  assert.equal(
+    getCustomerAutoEntrySessionId({
+      ...options,
+      shouldShowInstallLanding: true,
+    }),
+    null,
+  );
+  assert.equal(
+    getCustomerAutoEntrySessionId({
+      ...options,
+      customerId: null,
+    }),
+    null,
+  );
+  assert.equal(
+    getCustomerAutoEntrySessionId({
+      ...options,
+      sessionIsLoading: true,
+    }),
+    null,
+  );
+  assert.equal(
+    getCustomerAutoEntrySessionId({
+      ...options,
+      connectionError: "temporarily unavailable",
+    }),
+    null,
+  );
+});
+
 test("Supabase stores use server-only credentials and retain Developer actor attribution", async () => {
   const requests = [];
   let snapshotMessages = [];
+  let storedLikeCount = 0;
+  const likeBatches = new Set();
   const fetchStub = async (input, init) => {
     const url = new URL(input);
     requests.push({ url, init });
@@ -90,20 +320,40 @@ test("Supabase stores use server-only credentials and retain Developer actor att
       assert.equal(url.searchParams.get("limit"), "101");
       return jsonResponse(snapshotMessages);
     }
-    if (url.pathname.endsWith("/rpc/get_live_room_viewer_count")) {
-      return jsonResponse(1);
+    if (url.pathname.endsWith("/rpc/get_live_room_summary")) {
+      return jsonResponse({ viewerCount: 1, likeCount: storedLikeCount });
     }
     if (url.pathname.endsWith("/rpc/get_live_room_viewers")) {
       return jsonResponse([
         {
           rank: 1,
           customerId: activeViewerId,
+          actorRole: "customer",
           displayName: "@Aster",
-          reactionCount: 3,
+          likeCount: storedLikeCount,
           joinedAt: now,
           lastSeenAt: now,
         },
       ]);
+    }
+    if (url.pathname.endsWith("/rpc/record_live_room_viewer_likes")) {
+      const body = JSON.parse(init.body);
+      if (!likeBatches.has(body.p_request_id)) {
+        likeBatches.add(body.p_request_id);
+        storedLikeCount += body.p_count;
+      }
+      return jsonResponse({
+        likeCount: storedLikeCount,
+        actorLikeCount: storedLikeCount,
+        activityEvent: {
+          id: body.p_request_id,
+          sessionId: body.p_session_id,
+          type: "like",
+          displayName: body.p_display_name,
+          createdAt: now,
+          requestId: body.p_request_id,
+        },
+      });
     }
     if (url.pathname.endsWith("/rpc/get_daavi_follow_state")) {
       return jsonResponse({ isFollowing: null, followerCount: 0 });
@@ -172,7 +422,7 @@ test("Supabase stores use server-only credentials and retain Developer actor att
           sessionId,
           videoId: "dQw4w9WgXcQ",
           status: "live",
-          isPaused: false,
+          readinessEpoch: liveState.youtube_readiness_epoch,
           startedAt: now,
           endedAt: null,
           updatedAt: now,
@@ -221,8 +471,9 @@ test("Supabase stores use server-only credentials and retain Developer actor att
     {
       rank: 1,
       customerId: activeViewerId,
+      actorRole: "customer",
       displayName: "@Aster",
-      reactionCount: 3,
+      likeCount: 0,
       joinedAt: now,
       lastSeenAt: now,
     },
@@ -248,13 +499,38 @@ test("Supabase stores use server-only credentials and retain Developer actor att
     "live likes must not be counted from persisted reactions",
   );
   const requestCountBeforeLike = requests.length;
-  const liveLike = operationsStore.recordLiveLike(
+  const requestId = randomUUID();
+  const liveLike = await operationsStore.recordLiveLike(
     sessionId,
-    randomUUID(),
+    requestId,
     "@Aster",
+    1,
+    {
+      actorRole: "customer",
+      actorIdentity: activeViewerId,
+      customerId: activeViewerId,
+    },
   );
   assert.equal(liveLike.likeCount, 1);
-  assert.equal(requests.length, requestCountBeforeLike);
+  assert.equal(requests.length, requestCountBeforeLike + 1);
+  assert.equal(
+    requests.at(-1).url.pathname,
+    "/rest/v1/rpc/record_live_room_viewer_likes",
+    "one batched request records viewer likes on the backend",
+  );
+  const duplicateLiveLike = await operationsStore.recordLiveLike(
+    sessionId,
+    requestId,
+    "@Aster",
+    1,
+    {
+      actorRole: "customer",
+      actorIdentity: activeViewerId,
+      customerId: activeViewerId,
+    },
+  );
+  assert.equal(duplicateLiveLike.likeCount, 1);
+  assert.equal(requests.length, requestCountBeforeLike + 2);
   assert.equal(
     (await operationsStore.getSnapshot(sessionId, { isAdmin: true })).likeCount,
     1,
@@ -315,7 +591,7 @@ test("Supabase stores use server-only credentials and retain Developer actor att
     sessionId,
     videoId: "dQw4w9WgXcQ",
     status: "live",
-    isPaused: false,
+    readinessEpoch: liveState.youtube_readiness_epoch,
     startedAt: now,
     endedAt: null,
     updatedAt: now,
@@ -346,6 +622,165 @@ test("Supabase stores use server-only credentials and retain Developer actor att
     requests.some((request) =>
       request.url.pathname.endsWith("/rpc/create_live_message"),
     ),
+  );
+});
+
+test("Supabase comment creation sends the stable customer request ID to its RPC", async () => {
+  const customerId = randomUUID();
+  const requestId = randomUUID();
+  let rpcBody;
+  const store = new SharedLiveOperationsStore({
+    supabaseUrl: "https://project.example.invalid",
+    serviceRoleKey: "server-only-test-key",
+    fetchImpl: async (input, init) => {
+      assert.equal(
+        new URL(input).pathname,
+        "/rest/v1/rpc/create_live_message",
+      );
+      rpcBody = JSON.parse(init.body);
+      return jsonResponse({
+        message: {
+          id: randomUUID(),
+          sessionId,
+          customerId,
+          authorName: "@Aster",
+          actorRole: "customer",
+          message: "Hello",
+          createdAt: now,
+          removedAt: null,
+        },
+        claim: null,
+      });
+    },
+  });
+
+  await store.createMessage({
+    sessionId,
+    customerId,
+    authorName: "@Aster",
+    actorRole: "customer",
+    message: "Hello",
+    requestId,
+  });
+  assert.equal(rpcBody.p_request_id, requestId);
+  assert.equal(rpcBody.p_customer_id, customerId);
+});
+
+test("comment idempotency migration adds a customer-scoped unique request key", async () => {
+  const migration = await readFile(
+    resolve(
+      "supabase/migrations/20261208100000_live_message_idempotency.sql",
+    ),
+    "utf8",
+  );
+  assert.match(
+    migration,
+    /create unique index if not exists live_messages_customer_request_key_idx/i,
+  );
+  assert.match(
+    migration,
+    /on public\.live_messages \(session_id, customer_id, client_request_id\)/i,
+  );
+  assert.match(migration, /p_request_id uuid/i);
+  assert.match(migration, /p_session_id is null/i);
+  assert.match(migration, /p_author_name is null/i);
+  assert.match(migration, /p_message is null/i);
+  assert.match(migration, /on conflict \(session_id, customer_id, client_request_id\)/i);
+  assert.match(
+    migration,
+    /revoke all on function public\.create_live_message/i,
+  );
+});
+
+test("Supabase duplicate-comment lookup is scoped to session, customer and request", async () => {
+  const customerId = randomUUID();
+  const requestId = randomUUID();
+  let lookup;
+  const store = new SharedLiveOperationsStore({
+    supabaseUrl: "https://project.example.invalid",
+    serviceRoleKey: "server-only-test-key",
+    fetchImpl: async (input, init) => {
+      const url = new URL(input);
+      lookup = {
+        path: url.pathname,
+        search: Object.fromEntries(url.searchParams),
+        method: init.method,
+      };
+      return jsonResponse([{ id: randomUUID() }]);
+    },
+  });
+
+  assert.equal(
+    await store.hasMessageRequest(sessionId, customerId, requestId),
+    true,
+  );
+  assert.deepEqual(lookup, {
+    path: "/rest/v1/live_messages",
+    search: {
+      session_id: `eq.${sessionId}`,
+      customer_id: `eq.${customerId}`,
+      client_request_id: `eq.${requestId}`,
+      select: "id",
+      limit: "1",
+    },
+    method: "GET",
+  });
+});
+
+test("Supabase preview confirmation lookup is scoped to an authorized session and video", async () => {
+  const confirmationSessionId = randomUUID();
+  const videoId = "dQw4w9WgXcQ";
+  let auditRows = [
+    {
+      actor_role: "business-owner",
+      action: "live-session.preview-confirmed",
+      resource_type: "live-session",
+      details: {
+        confirmationType: "playing-preview",
+        sessionId: confirmationSessionId,
+        videoId,
+      },
+    },
+  ];
+  const store = new SharedLiveOperationsStore({
+    supabaseUrl: "https://project.example.invalid",
+    serviceRoleKey: "server-only-test-key",
+    fetchImpl: async (input, init) => {
+      const url = new URL(input);
+      assert.equal(url.pathname, "/rest/v1/audit_logs");
+      assert.equal(init.method, "GET");
+      assert.equal(
+        url.searchParams.get("details->>sessionId"),
+        `eq.${confirmationSessionId}`,
+      );
+      assert.equal(url.searchParams.get("details->>videoId"), `eq.${videoId}`);
+      assert.equal(
+        url.searchParams.get("details->>confirmationType"),
+        "eq.playing-preview",
+      );
+      return jsonResponse(auditRows);
+    },
+  });
+
+  assert.equal(
+    await store.hasLiveSessionPreviewConfirmation(
+      confirmationSessionId,
+      videoId,
+    ),
+    true,
+  );
+  auditRows = [
+    {
+      ...auditRows[0],
+      actor_role: "customer",
+    },
+  ];
+  assert.equal(
+    await store.hasLiveSessionPreviewConfirmation(
+      confirmationSessionId,
+      videoId,
+    ),
+    false,
   );
 });
 
@@ -433,8 +868,8 @@ test("claims with expired comment links remain readable with their status histor
     if (url.pathname.endsWith("/live_customer_moderation")) {
       return jsonResponse([]);
     }
-    if (url.pathname.endsWith("/rpc/get_live_room_viewer_count")) {
-      return jsonResponse(0);
+    if (url.pathname.endsWith("/rpc/get_live_room_summary")) {
+      return jsonResponse({ viewerCount: 0, likeCount: 0 });
     }
     if (url.pathname.endsWith("/rpc/get_daavi_follow_state")) {
       return jsonResponse({ isFollowing: null, followerCount: 0 });
@@ -634,6 +1069,55 @@ test("Supabase comment pages overfetch one row to determine whether older messag
   assert.equal(overflowingPage.messages.length, 2);
   assert.equal(overflowingPage.hasMore, true);
   assert.deepEqual(requestedLimits, [3, 3]);
+});
+
+test("Supabase comment pages probe for older rows at the maximum page size", async () => {
+  const rows = Array.from({ length: 101 }, (_, index) => ({
+    id: randomUUID(),
+    session_id: sessionId,
+    customer_id: null,
+    author_name: "Customer",
+    actor_role: "customer",
+    message: `Message ${index}`,
+    created_at: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+    removed_at: null,
+    removed_by: null,
+  }));
+  const requests = [];
+  const store = new SharedLiveOperationsStore({
+    supabaseUrl: "https://project.example.invalid",
+    serviceRoleKey: "server-only-test-key",
+    fetchImpl: async (input, init) => {
+      assert.equal(new URL(input).pathname.endsWith("/rpc/page_live_messages"), true);
+      const body = JSON.parse(init.body);
+      requests.push(body);
+      return jsonResponse(body.p_before_id ? [rows[0]] : rows.slice(1));
+    },
+  });
+
+  const page = await store.getMessagePage(sessionId, { limit: 100 });
+
+  assert.equal(page.messages.length, 100);
+  assert.equal(page.hasMore, true);
+  assert.deepEqual(
+    requests.map((request) => request.p_limit),
+    [100, 1],
+  );
+  assert.equal(requests[1].p_before_id, rows[1].id);
+
+  requests.length = 0;
+  const noOlderRowsStore = new SharedLiveOperationsStore({
+    supabaseUrl: "https://project.example.invalid",
+    serviceRoleKey: "server-only-test-key",
+    fetchImpl: async (_input, init) => {
+      const body = JSON.parse(init.body);
+      requests.push(body);
+      return jsonResponse(body.p_before_id ? [] : rows.slice(1));
+    },
+  });
+  const finalPage = await noOlderRowsStore.getMessagePage(sessionId, { limit: 100 });
+  assert.equal(finalPage.hasMore, false);
+  assert.equal(requests[1].p_limit, 1);
 });
 
 test("message ordering compares PostgreSQL fractional seconds beyond milliseconds", () => {
@@ -1200,7 +1684,7 @@ test("existing local announcement and settings files receive safe additive defau
   }
 });
 
-test("local viewer ranking deduplicates tabs and uses persisted reactions", async () => {
+test("local viewer ranking deduplicates tabs and orders by accumulated likes", async () => {
   const directory = await mkdtemp(join(tmpdir(), "live-viewer-ranking-"));
   const filePath = join(directory, "operations.json");
   const store = new SharedLiveOperationsStore({ filePath });
@@ -1228,17 +1712,28 @@ test("local viewer ranking deduplicates tabs and uses persisted reactions", asyn
       emoji: "🌹",
     });
 
+    await store.recordLiveLike(
+      sessionId,
+      randomUUID(),
+      "Kofi",
+      2,
+      {
+        actorRole: "customer",
+        actorIdentity: secondCustomerId,
+        customerId: secondCustomerId,
+      },
+    );
     const snapshot = await store.getSnapshot(sessionId);
     assert.equal(snapshot.viewerCount, 2);
     assert.deepEqual(
-      snapshot.viewers.map(({ rank, displayName, reactionCount }) => ({
+      snapshot.viewers.map(({ rank, displayName, likeCount }) => ({
         rank,
         displayName,
-        reactionCount,
+        likeCount,
       })),
       [
-        { rank: 1, displayName: "Kofi", reactionCount: 2 },
-        { rank: 2, displayName: "Aster", reactionCount: 0 },
+        { rank: 1, displayName: "Kofi", likeCount: 2 },
+        { rank: 2, displayName: "Aster", likeCount: 0 },
       ],
     );
     assert.equal("customerId" in snapshot.viewers[0], false);
@@ -1246,6 +1741,329 @@ test("local viewer ranking deduplicates tabs and uses persisted reactions", asyn
     assert.deepEqual(
       adminSnapshot.viewers.map(({ customerId }) => customerId),
       [secondCustomerId, firstCustomerId],
+    );
+
+    assert.deepEqual(
+      await store.leaveViewer(sessionId, firstCustomerId, firstTabId),
+      { changed: false },
+    );
+    assert.deepEqual(
+      await store.leaveViewer(sessionId, firstCustomerId, secondTabId),
+      { changed: true },
+    );
+    assert.deepEqual(
+      await store.leaveViewer(sessionId, firstCustomerId, secondTabId),
+      { changed: false },
+    );
+    assert.equal((await store.getSnapshot(sessionId)).viewerCount, 1);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Supabase presence RPCs accept count-free aggregate change results", async () => {
+  const customerId = randomUUID();
+  const clientId = randomUUID();
+  const calls = [];
+  const store = new SharedLiveOperationsStore({
+    supabaseUrl: "https://project.example.invalid",
+    serviceRoleKey: "server-only-test-key",
+    fetchImpl: async (input, init) => {
+      const url = new URL(input);
+      calls.push({ path: url.pathname, body: JSON.parse(init.body) });
+      assert.equal(init.method, "POST");
+      assert.equal(init.headers.apikey, "server-only-test-key");
+      return jsonResponse({ changed: url.pathname.endsWith("/heartbeat_live_room_viewer") });
+    },
+  });
+
+  assert.deepEqual(
+    await store.heartbeatViewer(sessionId, customerId, clientId, "Aster"),
+    { changed: true },
+  );
+  assert.deepEqual(await store.leaveViewer(sessionId, customerId, clientId), {
+    changed: false,
+  });
+  assert.deepEqual(calls, [
+    {
+      path: "/rest/v1/rpc/heartbeat_live_room_viewer",
+      body: {
+        p_session_id: sessionId,
+        p_customer_id: customerId,
+        p_client_id: clientId,
+      },
+    },
+    {
+      path: "/rest/v1/rpc/leave_live_room_viewer",
+      body: {
+        p_session_id: sessionId,
+        p_customer_id: customerId,
+        p_client_id: clientId,
+      },
+    },
+  ]);
+});
+
+test("batched viewer likes persist scores, rank participants, and deduplicate retries", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "live-batched-likes-"));
+  const filePath = join(directory, "operations.json");
+  const sessionId = randomUUID();
+  const firstCustomerId = randomUUID();
+  const secondCustomerId = randomUUID();
+  const firstClientId = randomUUID();
+  const secondClientId = randomUUID();
+  const firstRequestId = randomUUID();
+  const secondRequestId = randomUUID();
+  try {
+    const store = new SharedLiveOperationsStore({ filePath });
+    await store.heartbeatViewer(
+      sessionId,
+      firstCustomerId,
+      firstClientId,
+      "@Aster",
+    );
+    await store.heartbeatViewer(
+      sessionId,
+      secondCustomerId,
+      secondClientId,
+      "@Bora",
+    );
+    const first = await store.recordLiveLike(
+      sessionId,
+      firstRequestId,
+      "@Aster",
+      8,
+      {
+        actorRole: "customer",
+        actorIdentity: firstCustomerId,
+        customerId: firstCustomerId,
+      },
+    );
+    const duplicate = await store.recordLiveLike(
+      sessionId,
+      firstRequestId,
+      "@Aster",
+      8,
+      {
+        actorRole: "customer",
+        actorIdentity: firstCustomerId,
+        customerId: firstCustomerId,
+      },
+    );
+    assert.equal(first.likeCount, 8);
+    assert.equal(duplicate.likeCount, 8);
+    await store.recordLiveLike(
+      sessionId,
+      secondRequestId,
+      "@Bora",
+      12,
+      {
+        actorRole: "customer",
+        actorIdentity: secondCustomerId,
+        customerId: secondCustomerId,
+      },
+    );
+    const restoredStore = new SharedLiveOperationsStore({ filePath });
+    const restoredDuplicate = await restoredStore.recordLiveLike(
+      sessionId,
+      firstRequestId,
+      "@Aster",
+      8,
+      {
+        actorRole: "customer",
+        actorIdentity: firstCustomerId,
+        customerId: firstCustomerId,
+      },
+    );
+    const snapshot = await restoredStore.getSnapshot(sessionId);
+    assert.equal(restoredDuplicate.likeCount, 20);
+    assert.equal(snapshot.likeCount, 20);
+    assert.deepEqual(
+      snapshot.viewers.map(({ displayName, likeCount }) => [
+        displayName,
+        likeCount,
+      ]),
+      [
+        ["@Bora", 12],
+        ["@Aster", 8],
+      ],
+      "the live ranking uses each current viewer's own accumulated likes",
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("duplicate comment requests return the original comment without creating a second one", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "live-comment-dedup-"));
+  const filePath = join(directory, "operations.json");
+  const sessionId = randomUUID();
+  const customerId = randomUUID();
+  const requestId = randomUUID();
+  try {
+    const store = new SharedLiveOperationsStore({ filePath });
+    const message = {
+      sessionId,
+      customerId,
+      authorName: "@Aster",
+      actorRole: "customer",
+      actorIdentity: "@Aster",
+      message: "Hello",
+      requestId,
+    };
+    const first = await store.createMessage(message);
+    const duplicate = await store.createMessage(message);
+    assert.equal(duplicate.message.id, first.message.id);
+    const snapshot = await store.getSnapshot(sessionId);
+    assert.equal(snapshot.messages.length, 1);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("local comment idempotency is customer-scoped and serialized across store instances", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "live-comment-cross-store-"));
+  const filePath = join(directory, "operations.json");
+  const firstStore = new SharedLiveOperationsStore({ filePath });
+  const retryStore = new SharedLiveOperationsStore({ filePath });
+  const customerId = randomUUID();
+  const otherCustomerId = randomUUID();
+  const requestId = randomUUID();
+  const baseMessage = {
+    sessionId,
+    customerId,
+    authorName: "@Aster",
+    actorRole: "customer",
+    message: "Hello",
+    requestId,
+  };
+  try {
+    const [first, retry] = await Promise.all([
+      firstStore.createMessage(baseMessage),
+      retryStore.createMessage(baseMessage),
+    ]);
+    assert.equal(retry.message.id, first.message.id);
+    assert.equal(
+      await firstStore.hasMessageRequest(sessionId, customerId, requestId),
+      true,
+    );
+    assert.equal(
+      await firstStore.hasMessageRequest(sessionId, otherCustomerId, requestId),
+      false,
+    );
+
+    const otherCustomer = await retryStore.createMessage({
+      ...baseMessage,
+      customerId: otherCustomerId,
+      authorName: "@Aster",
+    });
+    const separateIntent = await firstStore.createMessage({
+      ...baseMessage,
+      requestId: randomUUID(),
+      message: "Hello again",
+    });
+    assert.notEqual(otherCustomer.message.id, first.message.id);
+    assert.notEqual(separateIntent.message.id, first.message.id);
+    assert.equal((await firstStore.getSnapshot(sessionId)).messages.length, 3);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("local JSON operations serialize readers and mutations across store instances", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "live-operations-file-queue-"));
+  const filePath = join(directory, "operations.json");
+  const stores = Array.from(
+    { length: 4 },
+    () => new SharedLiveOperationsStore({ filePath }),
+  );
+  const customerIds = Array.from({ length: 80 }, () => randomUUID());
+  const clientIds = customerIds.map(() => randomUUID());
+  try {
+    await Promise.all([
+      ...customerIds.map((customerId, index) =>
+        stores[index % stores.length].heartbeatViewer(
+          sessionId,
+          customerId,
+          clientIds[index],
+          `@Viewer${index}`,
+        ),
+      ),
+      ...Array.from({ length: 12 }, (_, index) =>
+        stores[index % stores.length].getSnapshot(sessionId),
+      ),
+    ]);
+
+    assert.equal((await stores[0].getSnapshot(sessionId)).viewerCount, 80);
+
+    await Promise.all(
+      customerIds.slice(0, 25).map((customerId, index) =>
+        stores[index % stores.length].leaveViewer(
+          sessionId,
+          customerId,
+          clientIds[index],
+        ),
+      ),
+    );
+    assert.equal((await stores[2].getSnapshot(sessionId)).viewerCount, 55);
+    const persisted = JSON.parse(await readFile(filePath, "utf8"));
+    assert.equal(persisted.viewerPresence.length, 55);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("49 simultaneous viewer joins and leaves preserve unique counts", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "live-viewer-concurrency-"));
+  const filePath = join(directory, "operations.json");
+  const concurrentSessionId = randomUUID();
+  try {
+    const store = new SharedLiveOperationsStore({ filePath });
+    const customers = Array.from({ length: 49 }, () => ({
+      customerId: randomUUID(),
+      clientId: randomUUID(),
+    }));
+
+    await Promise.all(
+      customers.map(({ customerId, clientId }, index) =>
+        store.heartbeatViewer(
+          concurrentSessionId,
+          customerId,
+          clientId,
+          `@Concurrent${index + 1}`,
+        ),
+      ),
+    );
+    assert.equal(
+      (await store.getSnapshot(concurrentSessionId)).viewerCount,
+      49,
+    );
+
+    await Promise.all(
+      customers.map(({ customerId, clientId }) =>
+        store.leaveViewer(concurrentSessionId, customerId, clientId),
+      ),
+    );
+    assert.equal(
+      (await store.getSnapshot(concurrentSessionId)).viewerCount,
+      0,
+    );
+
+    await Promise.all(
+      customers.map(({ customerId, clientId }, index) =>
+        index % 2 === 0
+          ? store.heartbeatViewer(
+              concurrentSessionId,
+              customerId,
+              clientId,
+              `@Concurrent${index + 1}`,
+            )
+          : store.leaveViewer(concurrentSessionId, customerId, clientId),
+      ),
+    );
+    assert.equal(
+      (await store.getSnapshot(concurrentSessionId)).viewerCount,
+      25,
     );
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -1259,7 +2077,7 @@ test("live-like counters are temporary, isolated by session, and separate from r
   const customerId = randomUUID();
   try {
     const store = new SharedLiveOperationsStore({ filePath });
-    store.recordLiveLike(previousSessionId, randomUUID(), "Aster");
+    await store.recordLiveLike(previousSessionId, randomUUID(), "Aster");
     assert.equal((await store.getSnapshot(sessionId)).likeCount, 0);
     assert.equal((await store.getSnapshot(previousSessionId)).likeCount, 1);
 
@@ -1282,9 +2100,9 @@ test("live-like counters are temporary, isolated by session, and separate from r
       emoji: "❤️",
     });
     assert.equal((await store.getSnapshot(sessionId)).likeCount, 0);
-    store.recordLiveLike(sessionId, randomUUID(), "Aster");
+    await store.recordLiveLike(sessionId, randomUUID(), "Aster");
     assert.equal((await store.getSnapshot(sessionId)).likeCount, 1);
-    store.clearLiveActivity();
+    await store.clearLiveActivity();
     assert.equal((await store.getSnapshot(sessionId)).likeCount, 0);
     assert.equal((await store.getSnapshot(previousSessionId)).likeCount, 0);
   } finally {
@@ -1298,6 +2116,8 @@ test("local viewer snapshots exclude presence older than the 45-second expiry", 
   const nowMs = Date.now();
   const activeCustomerId = randomUUID();
   const expiredCustomerId = randomUUID();
+  const activeClientId = randomUUID();
+  const expiredClientId = randomUUID();
   await writeFile(
     filePath,
     JSON.stringify({
@@ -1310,7 +2130,7 @@ test("local viewer snapshots exclude presence older than the 45-second expiry", 
         {
           sessionId,
           customerId: activeCustomerId,
-          clientId: randomUUID(),
+          clientId: activeClientId,
           customerName: "@Active",
           firstSeenAt: new Date(nowMs - 30_000).toISOString(),
           lastSeenAt: new Date(nowMs - 15_000).toISOString(),
@@ -1318,7 +2138,7 @@ test("local viewer snapshots exclude presence older than the 45-second expiry", 
         {
           sessionId,
           customerId: expiredCustomerId,
-          clientId: randomUUID(),
+          clientId: expiredClientId,
           customerName: "@Expired",
           firstSeenAt: new Date(nowMs - 70_000).toISOString(),
           lastSeenAt: new Date(nowMs - 50_000).toISOString(),
@@ -1328,16 +2148,58 @@ test("local viewer snapshots exclude presence older than the 45-second expiry", 
   );
 
   try {
-    const snapshot = await new SharedLiveOperationsStore({ filePath }).getSnapshot(
-      sessionId,
-    );
+    const store = new SharedLiveOperationsStore({ filePath });
+    const snapshot = await store.getSnapshot(sessionId);
     assert.equal(snapshot.viewerCount, 1);
     assert.deepEqual(snapshot.viewers.map(({ displayName }) => displayName), [
       "@Active",
     ]);
+    assert.equal(
+      await store.hasActiveViewerPresence(
+        sessionId,
+        activeCustomerId,
+        activeClientId,
+      ),
+      true,
+    );
+    assert.equal(
+      await store.hasActiveViewerPresence(
+        sessionId,
+        expiredCustomerId,
+        expiredClientId,
+      ),
+      false,
+    );
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("Supabase checks only an active matching viewer presence", async () => {
+  const customerId = randomUUID();
+  const clientId = randomUUID();
+  let requestUrl;
+  const store = new SharedLiveOperationsStore({
+    supabaseUrl: "https://project.example.invalid",
+    serviceRoleKey: "server-only-test-key",
+    fetchImpl: async (input, init) => {
+      requestUrl = new URL(input);
+      assert.equal(init.method, "GET");
+      return jsonResponse([{ session_id: sessionId }]);
+    },
+  });
+
+  assert.equal(
+    await store.hasActiveViewerPresence(sessionId, customerId, clientId),
+    true,
+  );
+  assert.equal(requestUrl.pathname, "/rest/v1/live_room_viewer_presence");
+  assert.equal(requestUrl.searchParams.get("session_id"), `eq.${sessionId}`);
+  assert.equal(requestUrl.searchParams.get("customer_id"), `eq.${customerId}`);
+  assert.equal(requestUrl.searchParams.get("client_id"), `eq.${clientId}`);
+  assert.match(requestUrl.searchParams.get("last_seen_at"), /^gt\./);
+  assert.equal(requestUrl.searchParams.get("select"), "session_id");
+  assert.equal(requestUrl.searchParams.get("limit"), "1");
 });
 
 test("Supabase overlay and settings saves use the additive RPC contracts", async () => {

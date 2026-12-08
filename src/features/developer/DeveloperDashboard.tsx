@@ -31,11 +31,11 @@ import { useVisualViewport } from "../../hooks/useVisualViewport";
 import { useSharedYouTubeConnection as useSharedConnection } from "../live/useSharedYouTubeConnection";
 import { useSharedLiveSession } from "../live/useSharedLiveSession";
 import {
-  canConfirmLiveStartFromPreview,
   getSessionStartBlockedReason,
   isVerifiedLiveConnection,
 } from "../live/sharedYouTubeConnectionContext";
 import { getDeveloperSessionToken } from "./devAdminAuth";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
 import { DeveloperLiveMonitor } from "./DeveloperLiveMonitor";
 import { DatabaseControlCentreWorkspace } from "./DatabaseControlCentreWorkspace";
 import { useSharedLiveOperations } from "../live/useSharedLiveOperations";
@@ -49,6 +49,7 @@ import {
   INITIAL_YOUTUBE_PLAYBACK,
   type YouTubePlaybackState,
 } from "../live/youtubePlayback";
+import { reportYouTubePlayerReadiness } from "../live/youtubePlayerReadiness";
 import {
   developerNavigation,
   type DeveloperSection,
@@ -821,7 +822,23 @@ type DeveloperHealth = {
     deliverySummary: PushDeliverySummary | null;
   };
   applicationVersion: string | null;
-  recentErrors: { method: string; path: string; errorName: string; occurredAt: string }[];
+  recentErrors: {
+    method: string;
+    path: string;
+    errorName: string;
+    occurredAt: string;
+    supabaseError?: SupabaseErrorDiagnostics;
+  }[];
+};
+
+type SupabaseErrorDiagnostics = {
+  httpStatus: number;
+  code: string | null;
+  message: string | null;
+  details: string | null;
+  hint: string | null;
+  bodyTooLarge: boolean;
+  causeName: string | null;
 };
 
 type PushDeliverySummary = {
@@ -877,9 +894,10 @@ function useDeveloperHealth() {
       hasLoaded.current = true;
     } catch (requestError) {
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "System health could not be read.",
+        normalizeUserFacingError(
+          requestError,
+          "System health could not be read.",
+        ),
       );
     } finally {
       setIsLoading(false);
@@ -1018,6 +1036,20 @@ function DeveloperHealthWorkspace() {
                 {health.recentErrors.slice(0, 5).map((item, index) => (
                   <li className="text-xs leading-5 text-secondary" key={`${item.occurredAt}:${index}`}>
                     {item.method} {item.path} · {item.errorName} · {formatDate(item.occurredAt)}
+                    {item.supabaseError && (
+                      <div className="mt-1 border-l border-border pl-2">
+                        <p>
+                          Supabase HTTP {item.supabaseError.httpStatus}
+                          {item.supabaseError.code ? ` · ${item.supabaseError.code}` : ""}
+                        </p>
+                        {item.supabaseError.message && <p>{item.supabaseError.message}</p>}
+                        {item.supabaseError.details && <p>{item.supabaseError.details}</p>}
+                        {item.supabaseError.hint && <p>Hint: {item.supabaseError.hint}</p>}
+                        {item.supabaseError.bodyTooLarge && (
+                          <p>Supabase error response was too large to inspect.</p>
+                        )}
+                      </div>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -1112,14 +1144,33 @@ function LiveOperationsWorkspace({
   const canStartSession =
     hasSavedConnection && sessionStartBlockedReason === null;
 
-  async function handleSessionAction(
-    action: LiveSessionAction,
-    confirmation?: {
-      operatorConfirmed: true;
-      playerReady: true;
-      playerStatus: "playing";
-    },
+  function handlePlaybackStatusChange(
+    state: YouTubePlaybackState,
+    playerInstanceId: string,
+    sequence: number,
+    connectionGeneration?: number,
+    readinessEpoch?: number,
   ) {
+    setPlayback(state);
+    void reportYouTubePlayerReadiness(
+      getDeveloperSessionToken(),
+      connection?.videoId ?? null,
+      connectionGeneration ?? 1,
+      readinessEpoch ?? 1,
+      state,
+      playerInstanceId,
+      sequence,
+    ).catch((error: unknown) =>
+      setSessionActionError(
+        normalizeUserFacingError(
+          error,
+          "The YouTube playback status could not be shared.",
+        ),
+      ),
+    );
+  }
+
+  async function handleSessionAction(action: LiveSessionAction) {
     setSessionActionError(null);
     setSessionActionMessage(null);
     if (!isSessionVerified || !liveSession.session) {
@@ -1128,38 +1179,28 @@ function LiveOperationsWorkspace({
       );
       return;
     }
-    if (action === "start" && sessionStartBlockedReason && !confirmation) {
+    if (action === "start" && sessionStartBlockedReason) {
       setSessionActionError(sessionStartBlockedReason);
       return;
     }
     setIsUpdatingSession(true);
     try {
       if (action === "start") {
-        await liveSession.startSession(
-          getDeveloperSessionToken(),
-          confirmation,
-        );
-      } else if (action === "pause") {
-        await liveSession.pauseSession(getDeveloperSessionToken());
-      } else if (action === "resume") {
-        await liveSession.resumeSession(getDeveloperSessionToken());
+        await liveSession.startSession(getDeveloperSessionToken());
       } else {
         await liveSession.endSession(getDeveloperSessionToken());
       }
       setSessionActionMessage(
         action === "start"
           ? "Premium Collections app session is now active."
-          : action === "pause"
-            ? "Premium Collections live room is paused. The YouTube broadcast continues."
-            : action === "resume"
-              ? "Premium Collections live room has resumed."
-              : "Premium Collections app session has ended. The YouTube broadcast was not stopped.",
+          : "Premium Collections app session has ended. The YouTube broadcast was not stopped.",
       );
     } catch (requestError) {
       setSessionActionError(
-        requestError instanceof Error
-          ? requestError.message
-          : "The Premium Collections session could not be updated.",
+        normalizeUserFacingError(
+          requestError,
+          "The Premium Collections session could not be updated.",
+        ),
       );
     } finally {
       setIsUpdatingSession(false);
@@ -1217,9 +1258,10 @@ function LiveOperationsWorkspace({
                   void disconnect(getDeveloperSessionToken()).catch(
                     (disconnectError: unknown) =>
                       setSessionActionError(
-                        disconnectError instanceof Error
-                          ? disconnectError.message
-                          : "The shared stream could not be disconnected.",
+                        normalizeUserFacingError(
+                          disconnectError,
+                          "The shared stream could not be disconnected.",
+                        ),
                       ),
                   )
                 }
@@ -1260,9 +1302,7 @@ function LiveOperationsWorkspace({
                   : !isSessionVerified
                     ? "Unavailable"
                     : isSessionLive
-                      ? liveSession.session?.isPaused
-                        ? "SESSION PAUSED"
-                        : "APP SESSION ACTIVE"
+                      ? "APP SESSION ACTIVE"
                       : "OFFLINE"}
               </Badge>
             </div>
@@ -1273,9 +1313,7 @@ function LiveOperationsWorkspace({
                   (!isSessionVerified
                     ? "The shared app-session status is unavailable."
                     : isSessionLive
-                      ? liveSession.session?.isPaused
-                        ? `Paused since ${formatDate(liveSession.session?.updatedAt ?? "")}. The YouTube broadcast continues.`
-                        : `Started ${formatDate(liveSession.session?.startedAt ?? "")}. The YouTube broadcast is not stopped when this session ends.`
+                      ? `Started ${formatDate(liveSession.session?.startedAt ?? "")}. The YouTube broadcast is not stopped when this session ends.`
                       : "This shared status controls customer access to the live shopping room.")}
             </p>
             {isSessionVerified && liveSession.session?.updatedAt && (
@@ -1300,16 +1338,17 @@ function LiveOperationsWorkspace({
               <div className="relative mt-4 aspect-video overflow-hidden rounded-control bg-charcoal">
                 <YouTubeLivePlayer
                   className="absolute inset-0 size-full"
+                  connectionGeneration={connection.connectionGeneration ?? 1}
+                  isLiveBroadcast={isVerifiedLiveConnection(connection)}
+                  maintainReadinessLease
                   onPlayerReady={(player) => {
                     playerRef.current = player;
                     setPlayerReady(Boolean(player));
                     if (player) setPlayerMuted(player.isMuted());
                   }}
-                  onStatusChange={setPlayback}
-                  remotePauseState={
-                    liveSession.session?.status === "live"
-                      ? liveSession.session.isPaused
-                      : undefined
+                  onStatusChange={handlePlaybackStatusChange}
+                  readinessEpoch={
+                    liveSession.session?.readinessEpoch ?? 1
                   }
                   title="Developer shared YouTube preview"
                   videoId={connection.videoId}
@@ -1318,7 +1357,6 @@ function LiveOperationsWorkspace({
             )}
             <div className="mt-4">
               <LivePowerControl
-                canOperatorConfirmStart={canConfirmLiveStartFromPreview(connection)}
                 canStartSession={canStartSession}
                 isBusy={isUpdatingSession}
                 onSessionAction={handleSessionAction}
@@ -1332,7 +1370,12 @@ function LiveOperationsWorkspace({
                 previewPlaying={playback.status === "playing"}
                 playerMuted={playerMuted}
                 playerReady={playerReady}
-                sessionPaused={liveSession.session?.isPaused ?? false}
+                sessionPlaybackReady={
+                  liveSession.session?.playbackReady === true
+                }
+                sessionPlaybackStatus={
+                  liveSession.session?.playbackStatus ?? "unknown"
+                }
                 sessionError={liveSession.error}
                 sessionLoading={liveSession.isLoading}
                 sessionStatus={liveSession.session?.status ?? null}
@@ -1493,12 +1536,25 @@ function PushBroadcastWorkspace() {
     removedExpired: number;
     subscribed: number;
   } | null>(null);
+  const requestIdRef = useRef<{ fingerprint: string; id: string } | null>(null);
 
   async function sendBroadcast() {
     setError(null);
     setResult(null);
     setIsSending(true);
     try {
+      const requestFingerprint = JSON.stringify({
+        title: title.trim(),
+        body: body.trim(),
+        destination: destination.trim(),
+      });
+      if (requestIdRef.current?.fingerprint !== requestFingerprint) {
+        requestIdRef.current = {
+          fingerprint: requestFingerprint,
+          id: window.crypto.randomUUID(),
+        };
+      }
+      const requestId = requestIdRef.current.id;
       const token = getDeveloperSessionToken();
       const response = await fetch("/api/dev-admin/push/broadcast", {
         method: "POST",
@@ -1508,6 +1564,7 @@ function PushBroadcastWorkspace() {
         },
         body: JSON.stringify({
           confirm: true,
+          requestId,
           title: title.trim(),
           body: body.trim(),
           ...(destination.trim()
@@ -1547,12 +1604,14 @@ function PushBroadcastWorkspace() {
         removedExpired: payload.removedExpired,
         subscribed: payload.subscribed,
       });
+      requestIdRef.current = null;
       setConfirmed(false);
     } catch (requestError) {
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Push notification broadcast failed.",
+        normalizeUserFacingError(
+          requestError,
+          "Push notification broadcast failed.",
+        ),
       );
     } finally {
       setIsSending(false);
@@ -1756,8 +1815,25 @@ function isDeveloperHealth(value: unknown): value is DeveloperHealth {
         typeof entry.method === "string" &&
         typeof entry.path === "string" &&
         typeof entry.errorName === "string" &&
-        typeof entry.occurredAt === "string",
+        typeof entry.occurredAt === "string" &&
+        (entry.supabaseError === undefined ||
+          isSupabaseErrorDiagnostics(entry.supabaseError)),
     )
+  );
+}
+
+function isSupabaseErrorDiagnostics(
+  value: unknown,
+): value is SupabaseErrorDiagnostics {
+  return (
+    isRecord(value) &&
+    typeof value.httpStatus === "number" &&
+    (value.code === null || typeof value.code === "string") &&
+    (value.message === null || typeof value.message === "string") &&
+    (value.details === null || typeof value.details === "string") &&
+    (value.hint === null || typeof value.hint === "string") &&
+    typeof value.bodyTooLarge === "boolean" &&
+    (value.causeName === null || typeof value.causeName === "string")
   );
 }
 

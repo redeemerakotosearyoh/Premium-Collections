@@ -11,6 +11,13 @@ import {
   type LiveRoomConnection,
   type YouTubeVerificationResult,
 } from "./sharedYouTubeConnectionContext";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
+import {
+  createBackoffPoller,
+  isRetryableHttpStatus,
+  parseRetryAfterMs,
+} from "../../shared/retryPolicy.js";
+import { refreshOnForeground } from "../../shared/refreshOnForeground.js";
 
 const videoIdPattern = /^[A-Za-z0-9_-]{11}$/;
 
@@ -24,10 +31,16 @@ export function SharedYouTubeConnectionProvider({
   const [error, setError] = useState<string | null>(null);
   const [readGuard] = useState(() => new SharedConnectionReadGuard());
 
-  const refresh = useCallback(async () => {
+  const refreshWithOutcome = useCallback(async () => {
     const read = readGuard.beginRead();
+    let status: number | null = null;
+    let retryAfterMs: number | null = null;
     try {
-      const response = await fetch("/api/live/youtube");
+      const response = await fetchWithTimeout("/api/live/youtube");
+      status = response.status;
+      retryAfterMs = parseRetryAfterMs(
+        response.headers.get("Retry-After"),
+      );
       if (!response.ok) {
         throw new Error(
           `Could not read the shared stream connection (status ${response.status}).`,
@@ -36,29 +49,51 @@ export function SharedYouTubeConnectionProvider({
       const payload: unknown = await response.json();
       const nextConnection = parseConnectionPayload(payload);
       if (!readGuard.isCurrentRead(read)) {
-        return null;
+        return {
+          success: true,
+          retryable: true,
+          connection: null,
+        } as const;
       }
       setConnection((current) =>
         retainVerificationReason(current, nextConnection),
       );
       setError(null);
-      return nextConnection;
+      return {
+        success: true,
+        retryable: true,
+        connection: nextConnection,
+      } as const;
     } catch (requestError) {
       if (!readGuard.isCurrentRead(read)) {
-        return null;
+        return {
+          success: true,
+          retryable: true,
+          connection: null,
+        } as const;
       }
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "The shared stream connection could not be read.",
+        normalizeUserFacingError(
+          requestError,
+          "The shared stream connection could not be read.",
+        ),
       );
-      return null;
+      return {
+        success: false,
+        retryable: isRetryableHttpStatus(status),
+        retryAfterMs,
+        connection: null,
+      } as const;
     } finally {
       if (readGuard.isLatestRead(read)) {
         setIsLoading(false);
       }
     }
   }, [readGuard]);
+  const refresh = useCallback(async () => {
+    const result = await refreshWithOutcome();
+    return result.connection;
+  }, [refreshWithOutcome]);
 
   const updateConnection = useCallback(
     async (youtubeUrl: string, token: string | null) => {
@@ -66,36 +101,51 @@ export function SharedYouTubeConnectionProvider({
         throw new Error("Your dashboard session is missing. Sign in again.");
       }
 
-      const expectedConnection = getConnectionSnapshot(connection);
-      const response = await fetch("/api/live/youtube", {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ youtubeUrl, expectedConnection }),
-      });
+      let latestConnection = connection;
+      let payload: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const expectedConnection = getConnectionSnapshot(latestConnection);
+        const response = await fetchWithTimeout("/api/live/youtube", {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ youtubeUrl, expectedConnection }),
+        });
 
-      if (response.status === 401) {
-        throw new Error("Your dashboard session has expired. Sign in again.");
-      }
-      if (response.status === 403) {
-        throw new Error("Your account is not permitted to connect this stream.");
-      }
-      if ([400, 409, 422].includes(response.status)) {
-        const payload: unknown = await response.json();
-        if (response.status === 409) {
-          await refresh();
+        if (response.status === 401) {
+          throw new Error("Your dashboard session has expired. Sign in again.");
         }
-        throw new Error(readApiError(payload));
+        if (response.status === 403) {
+          throw new Error("Your account is not permitted to connect this stream.");
+        }
+        payload = await response.json();
+        if (response.status === 409 && attempt === 0) {
+          const recovered = await refresh();
+          latestConnection = recovered ?? latestConnection;
+          if (
+            typeof payload === "object" &&
+            payload !== null &&
+            "connection" in payload &&
+            typeof payload.connection === "object" &&
+            payload.connection !== null
+          ) {
+            const conflictConnection = parseConnectionPayload(payload);
+            if (conflictConnection) latestConnection = conflictConnection;
+          }
+          continue;
+        }
+        if ([400, 409, 422].includes(response.status)) {
+          throw new Error(readApiError(payload, response.status));
+        }
+        if (!response.ok) {
+          throw new Error(
+            `Could not update the shared stream connection (status ${response.status}).`,
+          );
+        }
+        break;
       }
-      if (!response.ok) {
-        throw new Error(
-          `Could not update the shared stream connection (status ${response.status}).`,
-        );
-      }
-
-      const payload: unknown = await response.json();
       const nextConnection = parseConnectionPayload(payload);
       if (!nextConnection) {
         throw new Error("The shared stream service returned no connection.");
@@ -119,7 +169,7 @@ export function SharedYouTubeConnectionProvider({
         throw new Error("Your dashboard session is missing. Sign in again.");
       }
 
-      const response = await fetch("/api/live/youtube/verify", {
+      const response = await fetchWithTimeout("/api/live/youtube/verify", {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -132,7 +182,7 @@ export function SharedYouTubeConnectionProvider({
         }
         if (response.status === 409) {
           const payload: unknown = await response.json();
-          throw new Error(readApiError(payload));
+          throw new Error(readApiError(payload, response.status));
         }
         throw new Error(
           `Could not verify the shared stream connection (status ${response.status}).`,
@@ -163,7 +213,7 @@ export function SharedYouTubeConnectionProvider({
         throw new Error("Your dashboard session is missing. Sign in again.");
       }
       const expectedConnection = getConnectionSnapshot(connection);
-      const response = await fetch("/api/live/youtube", {
+      const response = await fetchWithTimeout("/api/live/youtube", {
         method: "DELETE",
         headers: {
           Authorization: `Bearer ${token}`,
@@ -175,7 +225,7 @@ export function SharedYouTubeConnectionProvider({
         if (response.status === 409) {
           const payload: unknown = await response.json();
           await refresh();
-          throw new Error(readApiError(payload));
+          throw new Error(readApiError(payload, response.status));
         }
         throw new Error(
           response.status === 401
@@ -201,7 +251,7 @@ export function SharedYouTubeConnectionProvider({
         throw new Error("Your dashboard session is missing. Sign in again.");
       }
       const expectedConnection = getConnectionSnapshot(connection);
-      const response = await fetch("/api/live/youtube", {
+      const response = await fetchWithTimeout("/api/live/youtube", {
         method: "PATCH",
         headers: {
           Authorization: `Bearer ${token}`,
@@ -213,7 +263,7 @@ export function SharedYouTubeConnectionProvider({
         if (response.status === 409) {
           const payload: unknown = await response.json();
           await refresh();
-          throw new Error(readApiError(payload));
+          throw new Error(readApiError(payload, response.status));
         }
         throw new Error(
           response.status === 401
@@ -237,18 +287,21 @@ export function SharedYouTubeConnectionProvider({
   );
 
   useEffect(() => {
-    let fallbackPoll: number | null = null;
-    const startFallbackPoll = () => {
-      if (fallbackPoll === null) {
-        fallbackPoll = window.setInterval(() => void refresh(), 10_000);
-      }
-    };
-    const stopFallbackPoll = () => {
-      if (fallbackPoll !== null) {
-        window.clearInterval(fallbackPoll);
-        fallbackPoll = null;
-      }
-    };
+    let fallbackPollTerminal = false;
+    const fallbackPoll = createBackoffPoller(refreshWithOutcome, {
+      baseDelayMs: 10_000,
+      onTerminal: () => {
+        fallbackPollTerminal = true;
+      },
+      onError: (pollError) => {
+        setError(
+          normalizeUserFacingError(
+            pollError,
+            "The shared stream connection could not be read.",
+          ),
+        );
+      },
+    });
     const updates = new EventSource("/api/live/youtube/events");
     const handleUpdate = (event: Event) => {
       try {
@@ -257,7 +310,8 @@ export function SharedYouTubeConnectionProvider({
         );
         const nextConnection = parseConnectionPayload(payload);
         readGuard.noteConnectionUpdate();
-        stopFallbackPoll();
+        fallbackPollTerminal = false;
+        fallbackPoll.stop();
         setConnection((current) =>
           retainVerificationReason(current, nextConnection),
         );
@@ -265,25 +319,28 @@ export function SharedYouTubeConnectionProvider({
         setIsLoading(false);
       } catch (eventError) {
         setError(
-          eventError instanceof Error
-            ? eventError.message
-            : "A shared stream update could not be read.",
+          normalizeUserFacingError(
+            eventError,
+            "A shared stream update could not be read.",
+          ),
         );
       }
     };
     updates.addEventListener("youtube:update", handleUpdate);
     updates.addEventListener("connection", handleUpdate);
     updates.onerror = () => {
-      setError("The shared YouTube connection is reconnecting.");
-      void refresh();
-      startFallbackPoll();
+      if (!fallbackPollTerminal) {
+        fallbackPoll.start();
+      }
     };
+    const stopForegroundRefresh = refreshOnForeground(refreshWithOutcome);
 
     return () => {
       updates.close();
-      stopFallbackPoll();
+      fallbackPoll.stop();
+      stopForegroundRefresh();
     };
-  }, [readGuard, refresh]);
+  }, [readGuard, refreshWithOutcome]);
 
   const value = useMemo(
     () => ({
@@ -368,6 +425,12 @@ function parseConnectionPayload(value: unknown): LiveRoomConnection | null {
     !Number.isNaN(Date.parse(verifiedAt));
   return {
     videoId: connection.videoId,
+    connectionGeneration:
+      "connectionGeneration" in connection &&
+      Number.isSafeInteger(connection.connectionGeneration) &&
+      Number(connection.connectionGeneration) >= 1
+        ? Number(connection.connectionGeneration)
+        : 1,
     status: status === "live" && !isVerifiedLive ? "unverified" : status,
     verifiedAt: isVerifiedLive ? verifiedAt : null,
     updatedAt: connection.updatedAt,
@@ -403,16 +466,32 @@ function parseVerificationPayload(
   };
 }
 
-function readApiError(value: unknown) {
+function readApiError(value: unknown, status: number) {
   if (
     typeof value === "object" &&
     value !== null &&
     "error" in value &&
     typeof value.error === "string"
   ) {
-    return value.error;
+    return normalizeUserFacingError(
+      { message: value.error, status },
+      "The YouTube connection could not be updated. Please try again.",
+    );
   }
   return "The YouTube URL was rejected.";
+}
+
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 5_000);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timeout);
+  }
 }
 
 function getConnectionSnapshot(

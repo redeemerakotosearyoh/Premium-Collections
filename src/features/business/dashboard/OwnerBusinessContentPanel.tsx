@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Button } from "../../../components/ui/Button";
+import { normalizeUserFacingError } from "../../../shared/userFacingError.js";
 import type {
   SharedAnnouncement,
   SharedBusinessSettings,
@@ -84,7 +85,7 @@ export function OwnerBusinessContentPanel({
       setOverlayPosition("top-center");
       setNotice("Announcement saved.");
     } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : "The announcement could not be saved.");
+      setError(normalizeUserFacingError(saveError, "The announcement could not be saved."));
     }
   }
 
@@ -96,7 +97,7 @@ export function OwnerBusinessContentPanel({
       if (editing?.id === id) setEditing(null);
       setNotice("Announcement removed.");
     } catch (deleteError) {
-      setError(deleteError instanceof Error ? deleteError.message : "The announcement could not be removed.");
+      setError(normalizeUserFacingError(deleteError, "The announcement could not be removed."));
     }
   }
 
@@ -108,7 +109,7 @@ export function OwnerBusinessContentPanel({
       await onSaveBusinessSettings(settings);
       setNotice("Business information saved.");
     } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : "Business information could not be saved.");
+      setError(normalizeUserFacingError(saveError, "Business information could not be saved."));
     }
   }
 
@@ -208,7 +209,7 @@ export function OwnerBusinessContentPanel({
                       isPinned: !announcement.isPinned,
                     }).then(() => setNotice(announcement.isPinned ? "Announcement unpinned." : "Announcement pinned."))
                       .catch((saveError: unknown) =>
-                        setError(saveError instanceof Error ? saveError.message : "The announcement could not be updated."),
+                        setError(normalizeUserFacingError(saveError, "The announcement could not be updated.")),
                       )
                   }
                   type="button"

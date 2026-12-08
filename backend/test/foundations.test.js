@@ -9,6 +9,7 @@ import test from "node:test";
 import bcrypt from "bcryptjs";
 import { LiveRoomStore } from "../src/liveRoomStore.js";
 import { PushSubscriptionStore } from "../src/pushSubscriptionStore.js";
+import { SupabaseRestError } from "../src/supabaseRestClient.js";
 import {
   normalizePushNotificationDestination,
   sendDiagnosticPushNotifications,
@@ -46,11 +47,86 @@ const environment = {
   LIVE_ROOM_CONFIG_FILE: resolve(temporaryDirectory, "live-room.json"),
   LIVE_OPERATIONS_FILE: resolve(temporaryDirectory, "live-operations.json"),
   PUSH_SUBSCRIPTIONS_FILE: resolve(temporaryDirectory, "subscriptions.enc"),
+  LOCAL_CUSTOMER_IDENTITIES_FILE: resolve(
+    temporaryDirectory,
+    "customer-identities.json",
+  ),
 };
 const { createApp } = await import("../src/server.js");
 const server = createApp({ env: environment }).listen(0, "127.0.0.1");
 await once(server, "listening");
 const origin = `http://127.0.0.1:${server.address().port}`;
+
+test("Supabase diagnostics remain developer-only while API errors stay generic", async () => {
+  const failingStore = {
+    async getLiveSession() {
+      return {
+        status: "offline",
+        sessionId: null,
+        videoId: null,
+      };
+    },
+    async getYouTubeConnection() {
+      throw new SupabaseRestError(400, {
+        code: "42703",
+        message: "column youtube_readiness_epoch does not exist",
+        details:
+          "Key (customer_email)=(customer@example.invalid) already exists.",
+        hint: "Check the live_room_state schema.",
+        cause: new Error("mocked response body read cause"),
+      });
+    },
+  };
+  const testServer = createApp({
+    env: environment,
+    liveRoomStore: failingStore,
+  }).listen(0, "127.0.0.1");
+  await once(testServer, "listening");
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${testServer.address().port}/api/live-room/session`,
+    );
+    assert.equal(response.status, 500);
+    assert.deepEqual(await response.json(), {
+      error: "The backend request could not be completed.",
+    });
+
+    const unauthorizedHealth = await fetch(
+      `http://127.0.0.1:${testServer.address().port}/api/dev-admin/system/health`,
+    );
+    assert.equal(unauthorizedHealth.status, 401);
+
+    const developerLogin = await login(
+      environment.DEV_ADMIN_USERNAME,
+      testPassword,
+      `http://127.0.0.1:${testServer.address().port}`,
+    );
+    assert.equal(developerLogin.status, 200);
+    const { token } = await developerLogin.json();
+    const healthResponse = await fetch(
+      `http://127.0.0.1:${testServer.address().port}/api/dev-admin/system/health`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    assert.equal(healthResponse.status, 200);
+    const health = await healthResponse.json();
+    const recordedError = health.recentErrors.find(
+      (entry) =>
+        entry.method === "GET" && entry.path === "/api/live-room/session",
+    );
+    assert.deepEqual(recordedError.supabaseError, {
+      httpStatus: 400,
+      code: "42703",
+      message: "column youtube_readiness_epoch does not exist",
+      details: null,
+      hint: "Check the live_room_state schema.",
+      bodyTooLarge: false,
+      causeName: "Error",
+    });
+  } finally {
+    await closeServer(testServer);
+  }
+});
 
 test("SSE subscribers receive updates while their initial snapshot is loading", async () => {
   let releaseSnapshot;
@@ -104,6 +180,10 @@ test("SSE subscribers receive updates while their initial snapshot is loading", 
     );
     assert.equal(eventResponse.status, 200);
     eventReader = eventResponse.body.getReader();
+    const retryChunk = await eventReader.read();
+    const retryDirective = new TextDecoder().decode(retryChunk.value);
+    const retryDelay = Number(retryDirective.match(/retry: (\d+)/)?.[1]);
+    assert.ok(retryDelay >= 8_000 && retryDelay <= 12_000);
     await snapshotStarted;
 
     const updateResponse = await updateYouTubeConnection(
@@ -538,6 +618,7 @@ test("dashboard login rate limits unauthenticated attempts and logs sanitized fa
 
   try {
     const statuses = [];
+    let rateLimitedResponse;
     for (let attempt = 0; attempt < 11; attempt += 1) {
       const response = await fetch(`${testOrigin}/api/dev-auth/login`, {
         method: "POST",
@@ -545,9 +626,17 @@ test("dashboard login rate limits unauthenticated attempts and logs sanitized fa
         body: JSON.stringify({ username: "wrong", password: "wrong" }),
       });
       statuses.push(response.status);
+      if (response.status === 429) {
+        rateLimitedResponse = response;
+      }
     }
     assert.deepEqual(statuses.slice(0, 10), Array(10).fill(401));
     assert.equal(statuses[10], 429);
+    assert.match(rateLimitedResponse.headers.get("retry-after") ?? "", /^\d+$/);
+    assert.equal(
+      (await rateLimitedResponse.json()).retryAfterSeconds,
+      Number(rateLimitedResponse.headers.get("retry-after")),
+    );
     assert.equal(loggedEvents.length, 10);
     assert.ok(
       loggedEvents.every(
@@ -650,6 +739,7 @@ test("developer authentication is separate and protects backend routes", async (
       videoId: "dQw4w9WgXcQ",
       status: "unverified",
       verifiedAt: null,
+      connectionGeneration: 2,
       updatedBy: "developer",
       updatedAt: developerConnection.connection.updatedAt,
     });
@@ -762,6 +852,7 @@ test("developer authentication is separate and protects backend routes", async (
   assert.equal(authorizedPushTest.status, 200);
   assert.deepEqual(await authorizedPushTest.json(), {
     diagnosticTest: true,
+    duplicate: false,
     sent: 0,
     failed: 0,
     removedExpired: 0,
@@ -786,6 +877,7 @@ test("developer authentication is separate and protects backend routes", async (
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         confirm: true,
+        requestId: randomUUID(),
         title: "Daavi is live",
         body: "Join now.",
       }),
@@ -835,6 +927,7 @@ test("developer authentication is separate and protects backend routes", async (
       },
       body: JSON.stringify({
         confirm: true,
+        requestId: randomUUID(),
         title: "Daavi is live",
         body: "Join us for new styles.",
         destination: allowedPushDestination,
@@ -844,6 +937,7 @@ test("developer authentication is separate and protects backend routes", async (
   assert.equal(authorizedBroadcast.status, 200);
   assert.deepEqual(await authorizedBroadcast.json(), {
     broadcast: true,
+    duplicate: false,
     sent: 0,
     failed: 0,
     removedExpired: 0,
@@ -860,12 +954,18 @@ test("developer authentication is separate and protects backend routes", async (
       },
       body: JSON.stringify({
         confirm: true,
+        requestId: randomUUID(),
         title: "Daavi is live",
         body: "Join us for new styles.",
       }),
     },
   );
   assert.equal(rateLimitedBroadcast.status, 429);
+  assert.match(rateLimitedBroadcast.headers.get("retry-after") ?? "", /^\d+$/);
+  assert.equal(
+    (await rateLimitedBroadcast.json()).retryAfterSeconds,
+    Number(rateLimitedBroadcast.headers.get("retry-after")),
+  );
 
   const broadcastAuditState = JSON.parse(
     await readFile(environment.LIVE_OPERATIONS_FILE, "utf8"),
@@ -892,6 +992,7 @@ test("developer authentication is separate and protects backend routes", async (
 });
 
 test("push subscriptions are encrypted at rest and expired endpoints are removed", async () => {
+  const customer = await registerCustomer(origin, "@PushCustomer");
   const subscription = {
     endpoint: "https://fcm.googleapis.com/fcm/send/subscription-token",
     expirationTime: null,
@@ -902,7 +1003,10 @@ test("push subscriptions are encrypted at rest and expired endpoints are removed
   };
   const registerResponse = await fetch(`${origin}/api/push/subscriptions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      Cookie: customer.cookie,
+      "Content-Type": "application/json",
+    },
     body: JSON.stringify({ subscription }),
   });
   assert.equal(registerResponse.status, 201);
@@ -1093,7 +1197,10 @@ test("push subscriptions are encrypted at rest and expired endpoints are removed
   assert.deepEqual(await store.list(), []);
   const removeResponse = await fetch(`${origin}/api/push/subscriptions`, {
     method: "DELETE",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      Cookie: customer.cookie,
+      "Content-Type": "application/json",
+    },
     body: JSON.stringify({ endpoint: subscription.endpoint }),
   });
   assert.equal(removeResponse.status, 200);
@@ -1191,10 +1298,15 @@ test("public push subscription intake rejects internal targets and enforces limi
       temporaryDirectory,
       "push-intake-limits.enc",
     ),
+    LOCAL_CUSTOMER_IDENTITIES_FILE: resolve(
+      temporaryDirectory,
+      "push-intake-customers.json",
+    ),
   };
   const testServer = createApp({ env: testEnv }).listen(0, "127.0.0.1");
   await once(testServer, "listening");
   const testOrigin = `http://127.0.0.1:${testServer.address().port}`;
+  const customer = await registerCustomer(testOrigin, "@PushLimitTester");
   const validKeys = {
     p256dh: Buffer.alloc(65, 1).toString("base64url"),
     auth: Buffer.alloc(16, 2).toString("base64url"),
@@ -1202,7 +1314,10 @@ test("public push subscription intake rejects internal targets and enforces limi
   async function register(subscription) {
     return fetch(`${testOrigin}/api/push/subscriptions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        Cookie: customer.cookie,
+        "Content-Type": "application/json",
+      },
       body: JSON.stringify({ subscription }),
     });
   }
@@ -1254,7 +1369,9 @@ test("public push subscription intake rejects internal targets and enforces limi
     for (let attempt = 0; attempt < 5; attempt += 1) {
       assert.equal((await register(sameDeviceSubscription)).status, 201);
     }
-    assert.equal((await register(sameDeviceSubscription)).status, 429);
+    const sameDeviceRateLimit = await register(sameDeviceSubscription);
+    assert.equal(sameDeviceRateLimit.status, 429);
+    assert.match(sameDeviceRateLimit.headers.get("retry-after") ?? "", /^\d+$/);
 
     const store = new PushSubscriptionStore({
       encryptionKey,
@@ -1568,6 +1685,20 @@ test.after(async () => {
   });
   await rm(temporaryDirectory, { recursive: true, force: true });
 });
+
+async function registerCustomer(apiOrigin, tiktokName) {
+  const response = await fetch(`${apiOrigin}/api/customer/identity`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tiktokName }),
+  });
+  assert.equal(response.status, 201);
+  const payload = await response.json();
+  return {
+    customer: payload.customer,
+    cookie: response.headers.get("set-cookie").split(";")[0],
+  };
+}
 
 async function login(username, password, apiOrigin = origin) {
   return fetch(`${apiOrigin}/api/dev-admin/login`, {

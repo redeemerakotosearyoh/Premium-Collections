@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 import { Heart } from "lucide-react";
 import { useState } from "react";
-import daavisOriginalPhoto from "../../assets/daavis-live-original-circular-photo.png";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
+import daavisOriginalPhoto from "../../assets/daavis-live-original-circular-photo.webp";
 import type { SharedAnnouncement, SharedLiveViewer } from "./useSharedLiveOperations";
 import type { LiveActivitySnapshot } from "./sharedLiveActivity";
 import { SharedLiveActivityOverlay } from "./SharedLiveActivityOverlay";
@@ -26,6 +27,8 @@ type LiveRoomInfoPanelProps = {
   statusMessage?: string | null;
   activitySnapshot?: LiveActivitySnapshot | null;
   onLike?: () => void | Promise<void>;
+  showLikeGuidance?: boolean;
+  onDismissLikeGuidance?: () => void;
 };
 
 export function LiveRoomInfoPanel({
@@ -42,6 +45,8 @@ export function LiveRoomInfoPanel({
   statusMessage,
   activitySnapshot = null,
   onLike,
+  showLikeGuidance = false,
+  onDismissLikeGuidance,
 }: LiveRoomInfoPanelProps) {
   const [likeError, setLikeError] = useState<string | null>(null);
   const [likeBurst, setLikeBurst] = useState(0);
@@ -66,9 +71,7 @@ export function LiveRoomInfoPanel({
         void Promise.resolve(onLike())
           .catch((error: unknown) =>
             setLikeError(
-              error instanceof Error
-                ? error.message
-                : "Your like could not be sent.",
+              normalizeUserFacingError(error, "Your like could not be sent."),
             ),
           );
       }}
@@ -128,7 +131,23 @@ export function LiveRoomInfoPanel({
           </h2>
         </div>
         <div className="live-room-profile__stats">
-          {likeCountControl}
+          <div className="live-like-guidance-anchor">
+            {likeCountControl}
+            {showLikeGuidance && onLike && onDismissLikeGuidance && (
+              <div className="live-like-guidance" role="status">
+                <span>Tap here to like the live!</span>
+                <button
+                  aria-label="Dismiss Like-button hint"
+                  className="live-like-guidance__dismiss"
+                  onClick={onDismissLikeGuidance}
+                  type="button"
+                >
+                  Dismiss
+                </button>
+                <span aria-hidden="true" className="live-like-guidance__arrow" />
+              </div>
+            )}
+          </div>
           <LiveAudiencePanel
             viewerCount={viewerCount}
             viewers={viewers}

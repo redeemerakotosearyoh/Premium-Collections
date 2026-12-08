@@ -2,12 +2,12 @@ import { randomUUID } from "node:crypto";
 import {
   mkdir,
   readFile,
-  rename,
   unlink,
   writeFile,
 } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { renameWithRetry } from "./fileStoreUtils.js";
 
 const currentDirectory = dirname(fileURLToPath(import.meta.url));
 const videoIdPattern = /^[A-Za-z0-9_-]{11}$/;
@@ -33,51 +33,6 @@ export class LiveRoomStore {
   async getLiveSession() {
     const state = await this.#readState();
     return publicSession(state.session);
-  }
-
-  async setLiveSessionPaused(isPaused, updatedBy, updatedByIdentity = updatedBy) {
-    if (
-      typeof isPaused !== "boolean" ||
-      !validRoles.has(updatedBy) ||
-      !isValidActorIdentity(updatedByIdentity)
-    ) {
-      throw new Error("The shared live-session pause update is invalid.");
-    }
-
-    const operation = this.#writeQueue.then(async () => {
-      const state = await this.#readState();
-      const current = state.session;
-      if (current.status !== "live") {
-        throw new Error(
-          "Start the Premium Collections live before changing its pause state.",
-        );
-      }
-      if (current.isPaused === isPaused) {
-        return { session: publicSession(current), changed: false };
-      }
-
-      const now = new Date().toISOString();
-      const session = {
-        ...current,
-        isPaused,
-        updatedAt: now,
-        updatedBy,
-        updatedByIdentity,
-      };
-      state.session = session;
-      state.sessionAudit.push({
-        status: isPaused ? "paused" : "resumed",
-        sessionId: session.sessionId,
-        updatedAt: now,
-        updatedBy,
-        updatedByIdentity,
-      });
-      state.sessionAudit = state.sessionAudit.slice(-500);
-      await this.#writeRecord(state);
-      return { session: publicSession(session), changed: true };
-    });
-    this.#writeQueue = operation.catch(() => undefined);
-    return operation;
   }
 
   async getHistory() {
@@ -120,7 +75,13 @@ export class LiveRoomStore {
       .slice(0, 200);
   }
 
-  async setLiveSession(isLive, updatedBy, videoId, updatedByIdentity = updatedBy) {
+  async setLiveSession(
+    isLive,
+    updatedBy,
+    videoId,
+    updatedByIdentity = updatedBy,
+    connectionGeneration = null,
+  ) {
     if (
       typeof isLive !== "boolean" ||
       !validRoles.has(updatedBy) ||
@@ -133,6 +94,48 @@ export class LiveRoomStore {
     const operation = this.#writeQueue.then(async () => {
       const state = await this.#readState();
       const current = state.session;
+      let readiness = null;
+      if (isLive) {
+        if (
+          !state.connection ||
+          state.connection.videoId !== videoId ||
+          state.connection.status !== "live" ||
+          typeof state.connection.verifiedAt !== "string" ||
+          Date.parse(state.connection.verifiedAt) <
+            Date.now() - 5 * 60_000
+        ) {
+          throw new Error("The YouTube connection is not provider-verified.");
+        }
+        const generation =
+          state.connection.connectionGeneration ??
+          1;
+        if (
+          connectionGeneration !== null &&
+          connectionGeneration !== generation
+        ) {
+          throw new Error("The YouTube connection generation changed.");
+        }
+        readiness = getReadinessRecords(state)
+          .filter(
+            (report) =>
+              report.videoId === videoId &&
+              report.connectionGeneration === generation &&
+              report.status === "playing" &&
+              report.readinessEpoch === current.readinessEpoch &&
+              Date.parse(report.expiresAt) > Date.now() &&
+              (current.status === "live"
+                ? report.sessionId === current.sessionId
+                : report.sessionId === null),
+          )
+          .sort(
+            (left, right) =>
+              Date.parse(right.serverReportedAt) -
+              Date.parse(left.serverReportedAt),
+          )[0] ?? null;
+        if (!readiness) {
+          throw new Error("The YouTube player is not currently playing.");
+        }
+      }
       if (isLive && current.status === "live") {
         return { session: publicSession(current), changed: false };
       }
@@ -146,7 +149,7 @@ export class LiveRoomStore {
             sessionId: randomUUID(),
             videoId,
             status: "live",
-            isPaused: false,
+            readinessEpoch: current.readinessEpoch,
             startedAt: now,
             endedAt: null,
             updatedAt: now,
@@ -156,13 +159,26 @@ export class LiveRoomStore {
         : {
             ...current,
             status: "offline",
-            isPaused: false,
+            readinessEpoch: current.readinessEpoch + 1,
             endedAt: now,
             updatedAt: now,
             updatedBy,
             updatedByIdentity,
           };
+      if (isLive && readiness) {
+        setReadinessRecords(
+          state,
+          getReadinessRecords(state).map((report) =>
+            report.playerInstanceId === readiness.playerInstanceId
+              ? { ...report, sessionId: session.sessionId, updatedAt: now }
+              : report,
+          ),
+        );
+      }
       state.session = session;
+      if (!isLive) {
+        clearReadiness(state);
+      }
       if (isLive) {
         state.history.push({
           id: session.sessionId,
@@ -212,6 +228,8 @@ export class LiveRoomStore {
           session: createOfflineSession(),
           sessionAudit: [],
           history: [],
+          readiness: null,
+          readinessRecords: [],
         };
       }
       throw error;
@@ -234,6 +252,14 @@ export class LiveRoomStore {
         session: createOfflineSession(),
         sessionAudit: [],
         history: [],
+        readiness:
+          record.readiness?.readinessEpoch === undefined
+            ? null
+            : record.readiness,
+        readinessRecords:
+          record.readiness?.readinessEpoch === undefined
+            ? []
+            : [record.readiness],
       };
     }
 
@@ -250,17 +276,35 @@ export class LiveRoomStore {
           !record.sessionAudit.every(isValidSessionAuditRecord))) ||
       (record.history !== undefined &&
         (!Array.isArray(record.history) ||
-          !record.history.every(isValidHistoryRecord)))
+          !record.history.every(isValidHistoryRecord))) ||
+      (record.readinessRecords !== undefined &&
+        (!Array.isArray(record.readinessRecords) ||
+          !record.readinessRecords.every(isValidReadinessRecord))) ||
+      (record.readiness !== undefined &&
+        record.readiness !== null &&
+        !isValidReadinessRecord(record.readiness))
     ) {
       throw new Error("The shared live-room configuration is invalid.");
     }
 
+    const session = record.session
+      ? {
+          ...record.session,
+          readinessEpoch: record.session.readinessEpoch ?? 1,
+        }
+      : createOfflineSession();
     return {
       connection: record.connection,
       audit: record.audit,
-      session: record.session ?? createOfflineSession(),
+      session,
       sessionAudit: record.sessionAudit ?? [],
       history: record.history ?? [],
+      readiness: record.readiness ?? null,
+      readinessRecords:
+        record.readinessRecords ??
+        (record.readiness?.readinessEpoch === undefined
+          ? []
+          : [record.readiness]),
     };
   }
 
@@ -283,9 +327,16 @@ export class LiveRoomStore {
 
     const operation = this.#writeQueue.then(async () => {
       const now = new Date().toISOString();
+      const state = await this.#readState();
+      const previousGeneration =
+        state.connection?.connectionGeneration ??
+        1;
+      const connectionGeneration =
+        previousGeneration + 1;
       const connection = {
         videoId,
         status,
+        connectionGeneration,
         verifiedAt: status === "live" ? now : null,
         ...(status === "live" || status === "not_live" || status === "upcoming"
           ? { verificationSource: "youtube-data-api" }
@@ -295,8 +346,12 @@ export class LiveRoomStore {
         updatedByIdentity,
         action: "youtube.connection.updated",
       };
-      const state = await this.#readState();
       state.connection = connection;
+      clearReadiness(state);
+      state.session = {
+        ...state.session,
+        readinessEpoch: state.session.readinessEpoch + 1,
+      };
       state.audit.push(connection);
       state.audit = state.audit.slice(-500);
       await this.#writeRecord(state);
@@ -348,6 +403,13 @@ export class LiveRoomStore {
         action: `youtube.connection.${status}`,
       };
       state.connection = connection;
+      if (status !== "live") {
+        state.session = {
+          ...state.session,
+          readinessEpoch: state.session.readinessEpoch + 1,
+        };
+        clearReadiness(state);
+      }
       state.audit.push(connection);
       state.audit = state.audit.slice(-500);
       await this.#writeRecord(state);
@@ -377,6 +439,11 @@ export class LiveRoomStore {
         action: "youtube.connection.ended",
       };
       state.connection = connection;
+      clearReadiness(state);
+      state.session = {
+        ...state.session,
+        readinessEpoch: state.session.readinessEpoch + 1,
+      };
       state.audit.push(connection);
       state.audit = state.audit.slice(-500);
       await this.#writeRecord(state);
@@ -406,8 +473,170 @@ export class LiveRoomStore {
         state.audit = state.audit.slice(-500);
       }
       state.connection = null;
+      clearReadiness(state);
+      state.session = {
+        ...state.session,
+        readinessEpoch: state.session.readinessEpoch + 1,
+      };
       await this.#writeRecord(state);
       return null;
+    });
+    this.#writeQueue = operation.catch(() => undefined);
+    return operation;
+  }
+
+  async reportYouTubeReadiness({
+    videoId,
+    connectionGeneration,
+    reporterIdentity,
+    playerInstanceId,
+    readinessEpoch,
+    sequence,
+    status,
+  }) {
+    if (
+      !videoIdPattern.test(videoId ?? "") ||
+      !Number.isSafeInteger(connectionGeneration) ||
+      connectionGeneration < 1 ||
+      typeof playerInstanceId !== "string" ||
+      !sessionIdPattern.test(playerInstanceId) ||
+      !Number.isSafeInteger(readinessEpoch) ||
+      readinessEpoch < 1 ||
+      !Number.isSafeInteger(sequence) ||
+      sequence < 1 ||
+      ![
+        "checking",
+        "ready",
+        "playing",
+        "paused",
+        "buffering",
+        "ended",
+        "unavailable",
+        "error",
+      ].includes(status)
+    ) {
+      throw new Error("The YouTube readiness report is invalid.");
+    }
+
+    const operation = this.#writeQueue.then(async () => {
+      const state = await this.#readState();
+      if (state.session.readinessEpoch !== readinessEpoch) {
+        return { accepted: false, status: "unknown" };
+      }
+      if (
+        !state.connection ||
+        state.connection.videoId !== videoId ||
+        (state.connection.connectionGeneration ?? 1) !==
+          connectionGeneration ||
+        state.connection.status !== "live" ||
+        typeof state.connection.verifiedAt !== "string" ||
+        Date.parse(state.connection.verifiedAt) <
+          Date.now() - 5 * 60_000
+      ) {
+        throw new Error("The YouTube connection changed.");
+      }
+      const previous = state.readiness;
+      if (
+        previous &&
+        previous.videoId === videoId &&
+        previous.connectionGeneration === connectionGeneration &&
+        previous.readinessEpoch === readinessEpoch &&
+        previous.playerInstanceId === playerInstanceId &&
+        previous.sequence >= sequence
+      ) {
+        return { accepted: false, status: previous.status };
+      }
+      if (
+        previous &&
+        previous.playerInstanceId !== playerInstanceId &&
+        Date.parse(previous.expiresAt) > Date.now()
+      ) {
+        return { accepted: false, status: "unknown" };
+      }
+      const now = new Date();
+      state.readiness = {
+        videoId,
+        connectionGeneration,
+        readinessEpoch,
+        sessionId:
+          state.session.status === "live" ? state.session.sessionId : null,
+        reporterIdentity,
+        playerInstanceId,
+        sequence,
+        status,
+        serverReportedAt: now.toISOString(),
+        expiresAt: new Date(now.getTime() + 45_000).toISOString(),
+      };
+      await this.#writeRecord(state);
+      return {
+        accepted: true,
+        status,
+        expiresAt: state.readiness.expiresAt,
+      };
+    });
+    this.#writeQueue = operation.catch(() => undefined);
+    return operation;
+  }
+
+  async getYouTubeReadinessStatus(
+    videoId,
+    connectionGeneration,
+    sessionId = null,
+  ) {
+    const state = await this.#readState();
+    const readiness = state.readiness;
+    const connection = state.connection;
+    if (
+      !readiness ||
+      !connection ||
+      connection.status !== "live" ||
+      typeof connection.verifiedAt !== "string" ||
+      Date.parse(connection.verifiedAt) < Date.now() - 5 * 60_000 ||
+      readiness.videoId !== videoId ||
+      readiness.connectionGeneration !== connectionGeneration ||
+      readiness.readinessEpoch !== state.session.readinessEpoch ||
+      readiness.status !== "playing" ||
+      Date.parse(readiness.expiresAt) <= Date.now() ||
+      (state.session.status === "live"
+        ? !sessionId ||
+          sessionId !== state.session.sessionId ||
+          readiness.sessionId !== state.session.sessionId
+        : sessionId !== null || readiness.sessionId !== null)
+    ) {
+      return "unknown";
+    }
+    return "playing";
+  }
+
+  async invalidateYouTubeReadiness(
+    videoId,
+    connectionGeneration,
+  ) {
+    if (
+      !videoIdPattern.test(videoId ?? "") ||
+      !Number.isSafeInteger(connectionGeneration) ||
+      connectionGeneration < 1
+    ) {
+      throw new Error("The YouTube readiness invalidation is invalid.");
+    }
+    const operation = this.#writeQueue.then(async () => {
+      const state = await this.#readState();
+      const currentConnectionMatches =
+        state.connection?.videoId === videoId &&
+        (state.connection.connectionGeneration ?? 1) === connectionGeneration;
+      const readinessMatches =
+        state.readiness?.videoId === videoId &&
+        state.readiness.connectionGeneration === connectionGeneration;
+      if (currentConnectionMatches || readinessMatches) {
+        if (currentConnectionMatches) {
+          state.session = {
+            ...state.session,
+            readinessEpoch: state.session.readinessEpoch + 1,
+          };
+        }
+        state.readiness = null;
+        await this.#writeRecord(state);
+      }
     });
     this.#writeQueue = operation.catch(() => undefined);
     return operation;
@@ -422,7 +651,7 @@ export class LiveRoomStore {
 
     try {
       await writeFile(temporaryPath, JSON.stringify(record), { mode: 0o600 });
-      await rename(temporaryPath, this.#filePath);
+      await renameWithRetry(temporaryPath, this.#filePath);
     } finally {
       try {
         await unlink(temporaryPath);
@@ -444,6 +673,9 @@ function isValidConnectionRecord(record) {
     validRoles.has(record.updatedBy) &&
     typeof record.updatedAt === "string" &&
     !Number.isNaN(Date.parse(record.updatedAt)) &&
+    (record.connectionGeneration === undefined ||
+      (Number.isSafeInteger(record.connectionGeneration) &&
+        record.connectionGeneration >= 1)) &&
     (record.status === undefined ||
       [
         "live",
@@ -467,12 +699,32 @@ function isValidConnectionRecord(record) {
   );
 }
 
+function getReadinessRecords(state) {
+  if (Array.isArray(state.readinessRecords) && state.readinessRecords.length > 0) {
+    return state.readinessRecords;
+  }
+  return state.readiness ? [state.readiness] : [];
+}
+
+function setReadinessRecords(state, records) {
+  state.readinessRecords = Array.isArray(records) ? records : [];
+  state.readiness =
+    state.readinessRecords.length > 0
+      ? state.readinessRecords[state.readinessRecords.length - 1]
+      : null;
+}
+
+function clearReadiness(state) {
+  state.readiness = null;
+  state.readinessRecords = [];
+}
+
 function createOfflineSession() {
   return {
     sessionId: null,
     videoId: null,
     status: "offline",
-    isPaused: false,
+    readinessEpoch: 1,
     startedAt: null,
     endedAt: null,
     updatedAt: null,
@@ -485,7 +737,10 @@ function isValidSessionRecord(record) {
     typeof record !== "object" ||
     record === null ||
     (record.status !== "live" && record.status !== "offline") ||
-    (record.isPaused !== undefined && typeof record.isPaused !== "boolean")
+    (record.isPaused !== undefined && typeof record.isPaused !== "boolean") ||
+    (record.readinessEpoch !== undefined &&
+      (!Number.isSafeInteger(record.readinessEpoch) ||
+        record.readinessEpoch < 1))
   ) {
     return false;
   }
@@ -513,6 +768,9 @@ function isValidSessionRecord(record) {
         !Number.isNaN(Date.parse(record.endedAt)))) &&
     typeof record.updatedAt === "string" &&
     !Number.isNaN(Date.parse(record.updatedAt)) &&
+    (record.readinessEpoch === undefined ||
+      (Number.isSafeInteger(record.readinessEpoch) &&
+        record.readinessEpoch >= 1)) &&
     validRoles.has(record.updatedBy) &&
     (record.updatedByIdentity === undefined ||
       isValidActorIdentity(record.updatedByIdentity)) &&
@@ -561,13 +819,49 @@ function isValidHistoryRecord(record) {
   );
 }
 
+function isValidReadinessRecord(record) {
+  return (
+    typeof record === "object" &&
+    record !== null &&
+    typeof record.videoId === "string" &&
+    videoIdPattern.test(record.videoId) &&
+    Number.isSafeInteger(record.connectionGeneration) &&
+    record.connectionGeneration >= 1 &&
+    (record.readinessEpoch === undefined ||
+      (Number.isSafeInteger(record.readinessEpoch) &&
+        record.readinessEpoch >= 1)) &&
+    (record.sessionId === null ||
+      (typeof record.sessionId === "string" &&
+        sessionIdPattern.test(record.sessionId))) &&
+    typeof record.playerInstanceId === "string" &&
+    sessionIdPattern.test(record.playerInstanceId) &&
+    Number.isSafeInteger(record.sequence) &&
+    record.sequence >= 1 &&
+    [
+      "checking",
+      "ready",
+      "playing",
+      "paused",
+      "buffering",
+      "ended",
+      "unavailable",
+      "error",
+    ].includes(record.status) &&
+    typeof record.serverReportedAt === "string" &&
+    !Number.isNaN(Date.parse(record.serverReportedAt)) &&
+    typeof record.expiresAt === "string" &&
+    !Number.isNaN(Date.parse(record.expiresAt))
+  );
+}
+
 function publicConnection(connection) {
   const publicValue = { ...connection };
   const verifiedLive =
     connection.status === "live" &&
     connection.verificationSource === "youtube-data-api" &&
     typeof connection.verifiedAt === "string" &&
-    !Number.isNaN(Date.parse(connection.verifiedAt));
+    !Number.isNaN(Date.parse(connection.verifiedAt)) &&
+    Date.parse(connection.verifiedAt) >= Date.now() - 5 * 60_000;
   delete publicValue.verificationSource;
   delete publicValue.updatedByIdentity;
   delete publicValue.action;
@@ -582,7 +876,9 @@ function publicConnection(connection) {
 }
 
 function publicSession(session) {
-  const { updatedByIdentity, ...publicValue } = session;
+  const publicValue = { ...session };
+  delete publicValue.isPaused;
+  delete publicValue.updatedByIdentity;
   return publicValue;
 }
 

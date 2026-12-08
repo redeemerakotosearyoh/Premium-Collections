@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
 import { sendLiveSessionNotifications } from "../src/pushNotifications.js";
 import { PushSubscriptionCipher } from "../src/pushSubscriptionCipher.js";
+import { PushSubscriptionOwnershipError } from "../src/pushSubscriptionStore.js";
 import { SupabasePushSubscriptionStore } from "../src/supabasePushSubscriptionStore.js";
 
 test("Supabase push subscriptions are encrypted, deduplicated, and retained when expired", async () => {
@@ -92,6 +93,82 @@ test("Supabase push subscriptions are encrypted, deduplicated, and retained when
   assert.equal(rows.has(endpointHash), false);
   assert.ok(requests.some(({ init }) =>
     String(init.headers.Prefer ?? "").includes("ignore-duplicates"),
+  ));
+});
+
+test("Supabase subscription writes and deletes are restricted to the owning customer", async () => {
+  const encryptionKey = randomBytes(32).toString("base64");
+  const subscription = createSubscription();
+  const ownerId = randomUUID();
+  const otherCustomerId = randomUUID();
+  const endpointHash = createHash("sha256")
+    .update(subscription.endpoint)
+    .digest("hex");
+  const requests = [];
+  let row = null;
+  const store = new SupabasePushSubscriptionStore({
+    supabaseUrl: "https://project.example.invalid",
+    serviceRoleKey: "server-only-test-key",
+    encryptionKey,
+    fetchImpl: async (input, init) => {
+      const url = new URL(input);
+      requests.push({ method: init.method, url });
+      if (url.pathname.endsWith("/push_subscriptions") && init.method === "GET") {
+        return jsonResponse(
+          row && url.searchParams.get("endpoint_sha256") === `eq.${endpointHash}`
+            ? [{ customer_id: row.customer_id }]
+            : [],
+        );
+      }
+      if (url.pathname.endsWith("/push_subscriptions") && init.method === "POST") {
+        const body = JSON.parse(init.body);
+        assert.equal(body.endpoint_sha256, endpointHash);
+        if (!row) {
+          row = { customer_id: body.customer_id };
+          return jsonResponse([{ customer_id: row.customer_id }]);
+        }
+        return jsonResponse([]);
+      }
+      if (url.pathname.endsWith("/push_subscriptions") && init.method === "PATCH") {
+        const customerFilter = url.searchParams.get("customer_id");
+        if (
+          row &&
+          (customerFilter === "is.null"
+            ? row.customer_id === null
+            : customerFilter === `eq.${row.customer_id}`)
+        ) {
+          row.customer_id = JSON.parse(init.body).customer_id;
+        }
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname.endsWith("/push_subscriptions") && init.method === "DELETE") {
+        const customerFilter = url.searchParams.get("customer_id");
+        if (row && customerFilter === `eq.${row.customer_id}`) {
+          row = null;
+        }
+        return new Response(null, { status: 204 });
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+
+  await store.upsert(subscription, ownerId);
+  assert.equal(await store.hasSubscription(subscription.endpoint, ownerId), true);
+  assert.equal(
+    await store.hasSubscription(subscription.endpoint, otherCustomerId),
+    false,
+  );
+  await assert.rejects(
+    store.upsert(subscription, otherCustomerId),
+    PushSubscriptionOwnershipError,
+  );
+  await store.remove(subscription.endpoint, otherCustomerId);
+  assert.equal(row.customer_id, ownerId);
+  await store.remove(subscription.endpoint, ownerId);
+  assert.equal(row, null);
+  assert.ok(requests.some(({ method, url }) =>
+    method === "DELETE" &&
+    url.searchParams.get("customer_id") === `eq.${ownerId}`,
   ));
 });
 

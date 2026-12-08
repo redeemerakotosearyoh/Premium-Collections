@@ -22,9 +22,10 @@ function youtubeConnection(status, verifiedAt = null) {
 }
 
 test("session start requires a verified live YouTube connection", () => {
+  const now = new Date().toISOString();
   const verifiedLive = youtubeConnection(
     "live",
-    "2026-12-03T10:00:00.000Z",
+    now,
   );
 
   assert.equal(isVerifiedLiveConnection(verifiedLive), true);
@@ -88,7 +89,14 @@ function reaction(id, emoji = "❤️", actorRole = "customer", authorName = "@A
 }
 
 function viewer(displayName, joinedAt, lastSeenAt = joinedAt) {
-  return { rank: 1, displayName, reactionCount: 0, joinedAt, lastSeenAt };
+  return {
+    rank: 1,
+    actorRole: "customer",
+    displayName,
+    likeCount: 0,
+    joinedAt,
+    lastSeenAt,
+  };
 }
 
 function activityEvent(id, type, displayName, requestId) {

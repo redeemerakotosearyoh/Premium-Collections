@@ -1,0 +1,129 @@
+{
+  "manifestVersion": 1,
+  "batchId": "premium-collections-live-repair-20261208",
+  "projectRef": "drqjlayhoxpmvkworyyu",
+  "environment": "production",
+  "status": "production-authorized-pending-safety-gates",
+  "reviewBaseline": {
+    "activeTask": "The exact current ten-file migration set and current SHA-256 hashes were explicitly approved, conditional on all fresh preflight safety gates passing.",
+    "historicalComparison": "Historical checksum differences remain documented below; current hash approval is limited to this exact batch and does not authorize bypassing any preflight gate."
+  },
+  "historicalComparison": {
+    "20261207090000_youtube_readiness_session_epoch.sql": [
+      "08c1875a7960f9a8a535e350f6e2bb261bb0756b5baf21e6a5a3fad1db4ffa60",
+      "786d631b6b385f2ed8c3e62f90680adb1287a47654a45934c94cafb75a288294"
+    ],
+    "20261207130000_cancel_ended_live_session_push.sql": [
+      "137986e2323b0dea44bc3efe5ffc3aebdc39661aaff6f1fa3b9ac426b90a7f1a"
+    ],
+    "20261208090000_live_room_viewer_aggregates.sql": [
+      "a9c060e883cc078905274538841d3b49a049eeadf2925915b47b852165c94b78"
+    ],
+    "20261208100000_live_message_idempotency.sql": [
+      "a64d8f779887b185591b7846728755d40f6fcf9b15a19b8afaf5e643ee0e3442"
+    ],
+    "20261208110000_harden_security_definer_routines.sql": [
+      "6c4852414472a5e585d13a3090283830ffced45d8d2c81ba639f9b15929534ce",
+      "a5af33313016a73cf353f11b2355801e4e06bf5198ae82caa2a11da8702bd4b1"
+    ],
+    "20261208120000_live_room_dashboard_viewer_presence.sql": [
+      "53bbac14f06c4e21c84742928627dc5c6c3609490dcfa8a51922f71b26462ade"
+    ],
+    "20261208130000_live_room_viewer_like_leaderboard.sql": [
+      "25623f724f69d2eeca3f144d5363368e5496e653613d0cf13ff0ca5273a5cc94",
+      "fe35da5bc397084025e8dd43615297467e6211e127e003fd34760d8b33963ddb"
+    ]
+  },
+  "migrations": [
+    {
+      "file": "20261202160000_live_session_pinned_text_position.sql",
+      "sha256": "a5e1e7eec53e16e0788b8f673db180775c85e5d14bdd0f96e484d4c5ad4cc5a7"
+    },
+    {
+      "file": "20261204020000_live_overlay_size_positions_and_timed_mutes.sql",
+      "sha256": "9c17ba80ecedbcf0435e77bd421bd2a45ca5ff729b4449a09afe425327eecd25"
+    },
+    {
+      "file": "20261206090000_durable_youtube_readiness.sql",
+      "sha256": "1a0aab228d11aef113b06cdf9599b9a948b4b017d7383385798b40ae1527ce7e"
+    },
+    {
+      "file": "20261207090000_youtube_readiness_session_epoch.sql",
+      "sha256": "dc0cdce5aa373ceca99bc67eb5a904ef354cda4c8b96c90c054900a945f2d8c3"
+    },
+    {
+      "file": "20261207130000_cancel_ended_live_session_push.sql",
+      "sha256": "af2325ccf31cc09e929b5d2ae7051faff1ba5b78cb488e7e81878b901afade82"
+    },
+    {
+      "file": "20261208090000_live_room_viewer_aggregates.sql",
+      "sha256": "6aff3444e201bba85bc1037652a8d5e0a6fa57d70b6c2555e2e86153f3e49558"
+    },
+    {
+      "file": "20261208100000_live_message_idempotency.sql",
+      "sha256": "c8a85f4a098f254d672b9aef573e970c53909b0b89668fe85d6776adb53ab130"
+    },
+    {
+      "file": "20261208110000_harden_security_definer_routines.sql",
+      "sha256": "5c3c6f33bb4109862b77eef545ae5f27cc904c67fd8ebbf0fa3a43ddd5072650"
+    },
+    {
+      "file": "20261208120000_live_room_dashboard_viewer_presence.sql",
+      "sha256": "53a788d5a5eb9dd71b50150710c5d160101e2eebd01a5be2b98c2daab8af97ac"
+    },
+    {
+      "file": "20261208130000_live_room_viewer_like_leaderboard.sql",
+      "sha256": "031a0f1eea9af4047532aadfebf94d6c699686607507eb085da4e2bdbdfc8413"
+    }
+  ],
+  "supplementalMigrations": [],
+  "deferredMigrations": [
+    {
+      "file": "20261202090000_youtube_upcoming_broadcasts.sql",
+      "reason": "The later approved readiness-session migration replaces the relevant YouTube status constraint and RPC definitions."
+    },
+    {
+      "file": "20261202140000_live_room_viewer_moderation_identity.sql",
+      "reason": "The approved viewer-aggregate migration replaces the viewer-list implementation."
+    },
+    {
+      "file": "20261202150000_live_share_events.sql",
+      "reason": "Share-event logging is unrelated to the confirmed dashboard and playback failures."
+    },
+    {
+      "file": "20261203010000_live_reaction_rose_rpc.sql",
+      "reason": "This adds the rose emoji to reactions; no current failure implicates this optional reaction."
+    },
+    {
+      "file": "20261204010000_shared_live_pause_control.sql",
+      "reason": "The current dashboard exposes start/end controls and no pause/resume actions."
+    },
+    {
+      "file": "20261207100000_remove_live_session_pause_state.sql",
+      "reason": "This drops session_paused; it is destructive and remains excluded without separate approval."
+    },
+    {
+      "file": "20261207120000_push_notification_lifecycle_baseline.sql",
+      "reason": "The required push tables and relations are already present; this baseline is not needed for the selected cancellation repair."
+    },
+    {
+      "file": "20261208140000_page_live_messages_rpc.sql",
+      "reason": "The existing page_live_messages RPC is present and secure in production."
+    },
+    {
+      "file": "20261208150000_database_control_centre.sql",
+      "reason": "The Database Control Centre RPCs and tables are present; this migration also backfills claim history."
+    }
+  ],
+  "checksumApprovalHistory": [
+    {
+      "file": "20261207130000_cancel_ended_live_session_push.sql",
+      "previousSha256": "d3fd71c5ae6c8a4b3dd8eaf6af91dcce201bb3ee9b4059757c117da958875956",
+      "approvedSha256": "af2325ccf31cc09e929b5d2ae7051faff1ba5b78cb488e7e81878b901afade82",
+      "approvedAtUtc": "2026-12-07T13:40:34Z",
+      "approvedBy": "Project owner (explicit approval in Copilot session)",
+      "status": "approved",
+      "scope": "Local checksum reconciliation for this repaired migration only; does not authorize applying migrations or expanding the approved batch."
+    }
+  ]
+}

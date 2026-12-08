@@ -10,7 +10,7 @@ export async function authenticateDemoOwner(
 ): Promise<boolean> {
   sessionStorage.removeItem(sessionStorageKey);
   const controller = new AbortController();
-  const timeout = globalThis.setTimeout(() => controller.abort(), 10_000);
+  const timeout = globalThis.setTimeout(() => controller.abort(), 5_000);
   let response: Response;
   try {
     response = await fetch(getApiUrl("/api/dev-auth/login"), {

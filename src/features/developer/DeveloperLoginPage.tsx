@@ -12,6 +12,7 @@ import { NavigationBackButton } from "../../components/RoleAwareNavigation";
 import { Button } from "../../components/ui/Button";
 import { Input } from "../../components/ui/Input";
 import { authenticateDeveloper } from "./devAdminAuth";
+import { normalizeUserFacingError } from "../../shared/userFacingError.js";
 
 type LoginState = "idle" | "loading" | "invalid" | "error" | "authenticated";
 
@@ -67,9 +68,10 @@ export function DeveloperLoginPage({
     } catch (error) {
       setLoginState("error");
       setMessage(
-        error instanceof Error
-          ? error.message
-          : "Developer sign-in could not be completed.",
+        normalizeUserFacingError(
+          error,
+          "Developer sign-in could not be completed.",
+        ),
       );
     }
   }
