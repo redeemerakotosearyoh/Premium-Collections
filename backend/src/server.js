@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { basename, dirname, resolve, sep } from "node:path";
 import dotenv from "dotenv";
 import express from "express";
+import compression from "compression";
 import {
   constantTimeMatches,
   createSignedSession,
@@ -17,7 +18,9 @@ import { LiveRoomStore } from "./liveRoomStore.js";
 import { SharedLiveOperationsStore } from "./sharedLiveOperationsStore.js";
 import { SupabaseLiveRoomStore } from "./supabaseLiveRoomStore.js";
 import { assertSafeSupabaseProjectReference } from "./supabaseEnvironment.js";
+import { SupabaseRestError } from "./supabaseRestClient.js";
 import { createYouTubeLiveVerifier } from "./youtubeLiveVerifier.js";
+import { createYouTubeReadinessExpiryScheduler } from "./youtubeReadinessExpiryScheduler.js";
 import { extractYouTubeVideoId } from "./youtubeLiveUrl.js";
 import {
   createPushNotificationWorker,
@@ -26,7 +29,10 @@ import {
   sendLiveSessionNotifications,
   sendPushBroadcast,
 } from "./pushNotifications.js";
-import { PushSubscriptionStore } from "./pushSubscriptionStore.js";
+import {
+  PushSubscriptionOwnershipError,
+  PushSubscriptionStore,
+} from "./pushSubscriptionStore.js";
 import { SupabasePushSubscriptionStore } from "./supabasePushSubscriptionStore.js";
 import {
   isSupportedPushEndpoint,
@@ -34,15 +40,96 @@ import {
 } from "./pushEndpointValidation.js";
 
 const currentDirectory = dirname(fileURLToPath(import.meta.url));
-dotenv.config({ path: resolve(currentDirectory, "../.env") });
+dotenv.config({
+  path: resolve(currentDirectory, "../.env"),
+  override: false,
+});
 
 const sessionLifetimeSeconds = 4 * 60 * 60;
+const youtubeProviderVerificationFreshnessMs = 5 * 60_000;
 const pushBroadcastCooldownMs = 60_000;
+const eventStreamRetryBaseMs = 8_000;
+const eventStreamRetryJitterMs = 4_000;
+const viewerPresenceExpiryMs = 45_000;
+const youtubeReadinessLeaseMs = 45_000;
 const businessSubject = "daavis-live-demo-owner";
 const developerSubject = "daavis-live-developer";
 
 function logDashboardAuthEvent(event) {
   console.info("Dashboard authentication event.", JSON.stringify(event));
+}
+
+export function createViewerPresenceExpiryScheduler(
+  onExpiry,
+  {
+    expiryMs = viewerPresenceExpiryMs,
+    now = Date.now,
+    setTimeoutImpl = setTimeout,
+    clearTimeoutImpl = clearTimeout,
+  } = {},
+) {
+  const timers = new Map();
+  const keyFor = (sessionId, customerId) => `${sessionId}:${customerId}`;
+
+  const schedule = (entry) => {
+    const delay = Math.max(0, entry.expiresAt - now());
+    entry.timer = setTimeoutImpl(() => {
+      if (timers.get(entry.key) !== entry) {
+        return;
+      }
+
+      const remaining = entry.expiresAt - now();
+      if (remaining > 0) {
+        schedule(entry);
+        return;
+      }
+
+      timers.delete(entry.key);
+      onExpiry(entry.sessionId, entry.customerId);
+    }, delay);
+    if (entry.timer && typeof entry.timer.unref === "function") {
+      entry.timer.unref();
+    }
+  };
+
+  return {
+    refresh(sessionId, customerId) {
+      const key = keyFor(sessionId, customerId);
+      const current = timers.get(key);
+      if (current) {
+        current.expiresAt = now() + expiryMs;
+        return;
+      }
+
+      const entry = {
+        key,
+        sessionId,
+        customerId,
+        expiresAt: now() + expiryMs,
+        timer: null,
+      };
+      timers.set(key, entry);
+      schedule(entry);
+    },
+    clear(sessionId, customerId) {
+      const key = keyFor(sessionId, customerId);
+      const entry = timers.get(key);
+      if (!entry) {
+        return;
+      }
+      timers.delete(key);
+      clearTimeoutImpl(entry.timer);
+    },
+    clearSession(sessionId) {
+      for (const [key, entry] of timers) {
+        if (entry.sessionId !== sessionId) {
+          continue;
+        }
+        timers.delete(key);
+        clearTimeoutImpl(entry.timer);
+      }
+    },
+  };
 }
 
 export function createApp({
@@ -51,6 +138,8 @@ export function createApp({
   customerIdentityStore: providedCustomerIdentityStore,
   sharedLiveOperationsStore: providedSharedLiveOperationsStore,
   databaseControlCentre: providedDatabaseControlCentre,
+  pushSubscriptionStore: providedPushSubscriptionStore,
+  pushClient,
   startPushDeliveryWorker,
   youtubeLiveVerifier: providedYouTubeLiveVerifier,
   dashboardAuthLogger = logDashboardAuthEvent,
@@ -67,6 +156,9 @@ export function createApp({
     env.SUPABASE_SERVICE_ROLE_KEY,
   );
   const hasSupabaseConfiguration = hasSupabaseUrl && hasSupabaseServiceKey;
+  const localOnly = env.LOCAL_ONLY === "1";
+  const effectiveSupabaseConfiguration =
+    localOnly ? false : hasSupabaseConfiguration;
   const isHostedEnvironment =
     env.NODE_ENV === "production" || env.NODE_ENV === "staging";
   const shouldStartPushDeliveryWorker =
@@ -77,12 +169,55 @@ export function createApp({
   const app = express();
   const liveRoomClients = new Set();
   const liveSessionClients = new Set();
+  let lastPublishedLiveSessionPayload = null;
   const liveOperationsClients = new Set();
+  const viewerPresenceExpiryScheduler =
+    createViewerPresenceExpiryScheduler(() => publishLiveOperations());
+  const youtubeReadinessExpiryScheduler =
+    createYouTubeReadinessExpiryScheduler(
+      async (lease) => {
+        const store = getLiveRoomStore();
+        const [session, connection] = await Promise.all([
+          store.getLiveSession(),
+          store.getYouTubeConnection(),
+        ]);
+        if (
+          session.status !== "live" ||
+          session.videoId !== lease.videoId ||
+          session.readinessEpoch !== lease.readinessEpoch ||
+          connection?.videoId !== lease.videoId ||
+          (connection.connectionGeneration ?? 1) !== lease.connectionGeneration
+        ) {
+          return false;
+        }
+        const readinessStatus = await getYouTubeReadinessStatus(
+          lease.videoId,
+          lease.connectionGeneration,
+          session.sessionId,
+        );
+        if (readinessStatus === "playing" || readinessStatus === "ready") {
+          return true;
+        }
+        publishLiveSession(
+          await getCustomerFacingLiveSession(session, connection),
+        );
+        return false;
+      },
+      {
+        onError: (error) => {
+          console.error(
+            "Could not reconcile expired YouTube readiness.",
+            error instanceof Error ? error.name : "UnknownError",
+          );
+        },
+      },
+    );
   const recentErrors = [];
   const messageRateLimits = new Map();
   const dashboardAuthRateLimits = new Map();
   const cleanupPreviews = new Map();
   const pushBroadcastCooldowns = new Map();
+  const pushBroadcastRequests = new Map();
   const pushSubscriptionRateLimits = new Map();
   const customerFollowRateLimits = new Map();
   const viewerPresenceRateLimits = new Map();
@@ -96,7 +231,7 @@ export function createApp({
     );
     return result;
   };
-  let pushStore;
+  let pushStore = providedPushSubscriptionStore;
   let databaseControlCentre = providedDatabaseControlCentre;
   let liveRoomStore = providedLiveRoomStore;
   let customerIdentityStore = providedCustomerIdentityStore;
@@ -263,6 +398,19 @@ export function createApp({
     }
     next();
   });
+  app.use(
+    compression({
+      threshold: 1024,
+      filter(request, response) {
+        if (
+          response.getHeader("Content-Type")?.toString().includes("text/event-stream")
+        ) {
+          return false;
+        }
+        return compression.filter(request, response);
+      },
+    }),
+  );
   app.use(express.json({ limit: "16kb" }));
   app.use("/api", (_request, response, next) => {
     response.set("Cache-Control", "no-store");
@@ -309,7 +457,15 @@ export function createApp({
 
   app.post("/api/dev-auth/login", async (request, response) => {
     if (!allowDashboardAuthAttempt(dashboardAuthRateLimits, request)) {
-      response.status(429).json({ error: "Too many dashboard login attempts." });
+      respondRateLimited(
+        response,
+        "Too many dashboard login attempts.",
+        getRateLimitRetryAfterSeconds(
+          dashboardAuthRateLimits,
+          request,
+          10,
+        ),
+      );
       return;
     }
     const { username, password } = request.body ?? {};
@@ -345,7 +501,15 @@ export function createApp({
 
   app.post("/api/dev-admin/login", async (request, response) => {
     if (!allowDashboardAuthAttempt(dashboardAuthRateLimits, request)) {
-      response.status(429).json({ error: "Too many dashboard login attempts." });
+      respondRateLimited(
+        response,
+        "Too many dashboard login attempts.",
+        getRateLimitRetryAfterSeconds(
+          dashboardAuthRateLimits,
+          request,
+          10,
+        ),
+      );
       return;
     }
     const { username, password } = request.body ?? {};
@@ -560,6 +724,7 @@ export function createApp({
       liveRoomClients.delete(client);
     });
     response.flushHeaders();
+    response.write(`retry: ${getEventStreamRetryDelayMs()}\n\n`);
 
     const connection = await getLiveRoomStore().getYouTubeConnection();
     if (response.destroyed) {
@@ -583,7 +748,7 @@ export function createApp({
     if (!claims && await rejectBlockedCustomer(response, session, customer)) {
       return;
     }
-    response.json({ session });
+    response.json({ session: await getCustomerFacingLiveSession(session) });
   });
 
   app.get("/api/live-room/session/events", async (request, response) => {
@@ -616,8 +781,9 @@ export function createApp({
       liveSessionClients.delete(client);
     });
     response.flushHeaders();
+    response.write(`retry: ${getEventStreamRetryDelayMs()}\n\n`);
 
-    const initialSession = await getLiveRoomStore().getLiveSession();
+    const initialSession = await getCustomerFacingLiveSession();
     if (response.destroyed) {
       return;
     }
@@ -663,26 +829,43 @@ export function createApp({
         verification,
         true,
       );
-      const operatorConfirmed =
-        request.body?.operatorConfirmed === true &&
-        request.body?.playerReady === true &&
-        request.body?.playerStatus === "playing";
-      const canUseOperatorConfirmation =
-        verification.status === "unavailable" &&
-        ["not-configured", "network", "provider-error", "invalid-response"].includes(
-          verification.reason ?? "",
-        );
-      if (verification.status !== "live" &&
-        !(canUseOperatorConfirmation && operatorConfirmed)) {
+      if (verification.status !== "live") {
+        return {
+          error: getYouTubeSessionStartError(verification),
+          connection: verifiedConnection,
+        };
+      }
+      const verifiedAtMs = Date.parse(verifiedConnection.verifiedAt ?? "");
+      if (
+        !Number.isFinite(verifiedAtMs) ||
+        Date.now() - verifiedAtMs >
+          youtubeProviderVerificationFreshnessMs
+      ) {
         return {
           error:
-            canUseOperatorConfirmation
-              ? "YouTube verification is unavailable. Play the connected preview, confirm it is the correct active broadcast, and start again."
-              : getYouTubeSessionStartError(verification),
+            "The YouTube provider verification has expired. Recheck the live stream before starting.",
           connection: verifiedConnection,
         };
       }
       const currentSession = await store.getLiveSession();
+      const readinessSessionId =
+        currentSession.status === "live" &&
+        currentSession.videoId === connection.videoId
+          ? currentSession.sessionId
+          : null;
+      const readinessStatus =
+        await getYouTubeReadinessStatus(
+          connection.videoId,
+          connection.connectionGeneration ?? 1,
+          readinessSessionId,
+        );
+      if (readinessStatus !== "playing" && readinessStatus !== "ready") {
+        return {
+          error:
+            "The connected YouTube player is not currently playing the saved video. Play the matching preview, wait for readiness to update, then start the Premium Collections session.",
+          connection: verifiedConnection,
+        };
+      }
       if (
         currentSession.status === "live" &&
         currentSession.videoId !== connection.videoId
@@ -697,21 +880,36 @@ export function createApp({
         updatedBy,
         connection.videoId,
         updatedByIdentity,
+        connection.connectionGeneration ?? 1,
       );
-      return { result, connection: verifiedConnection };
+      return {
+        result,
+        connection: verifiedConnection,
+      };
     });
     if (mutation.connection) {
       publishYouTubeConnection(mutation.connection);
       publishLiveOperations();
     }
     if ("error" in mutation) {
-      response.status(409).json({ error: mutation.error });
+      if (mutation.session) {
+        publishLiveSession(
+          await getCustomerFacingLiveSession(mutation.session),
+        );
+        publishLiveOperations();
+      }
+      response
+        .status(mutation.statusCode ?? 409)
+        .json({ error: mutation.error });
       return;
     }
     const { result, connection } = mutation;
+    const customerSession = await getCustomerFacingLiveSession(result.session);
     if (result.changed) {
-      getSharedLiveOperationsStore().clearLiveActivity();
-      publishLiveSession(result.session);
+      if (result.changed) {
+        await getSharedLiveOperationsStore().clearLiveActivity();
+      }
+      publishLiveSession(customerSession);
       publishLiveOperations();
     }
 
@@ -726,6 +924,7 @@ export function createApp({
           vapidPrivateKey: env.VAPID_PRIVATE_KEY,
           vapidPublicKey: env.VAPID_PUBLIC_KEY,
           vapidSubject: env.VAPID_SUBJECT,
+          pushClient,
         });
         notifications = { status: "attempted", ...delivery };
       } catch (error) {
@@ -745,13 +944,131 @@ export function createApp({
     }
 
     response.json({
-      session: result.session,
+      session: customerSession,
       changed: result.changed,
       verification:
-        connection.status === "live"
-          ? "youtube-confirmed"
-          : "operator-confirmed",
+        connection.status === "live" ? "youtube-confirmed" : null,
       notifications,
+    });
+  });
+
+  app.post("/api/live/youtube/player-readiness", async (request, response) => {
+    const claims = getDashboardClaims(request, signingSecret);
+    if (!claims) {
+      response.status(401).json({ error: "Dashboard authentication is required." });
+      return;
+    }
+
+    const videoId = request.body?.videoId;
+    const status = request.body?.status;
+    const connectionGeneration = request.body?.connectionGeneration;
+    const readinessEpoch = request.body?.readinessEpoch;
+    const playerInstanceId = validateUuid(request.body?.playerInstanceId);
+    const sequence = request.body?.sequence;
+    if (
+      typeof videoId !== "string" ||
+      !/^[A-Za-z0-9_-]{11}$/.test(videoId) ||
+      !Number.isSafeInteger(connectionGeneration) ||
+      connectionGeneration < 1 ||
+      !Number.isSafeInteger(readinessEpoch) ||
+      readinessEpoch < 1 ||
+      !playerInstanceId ||
+      !Number.isSafeInteger(sequence) ||
+      sequence < 1 ||
+      ![
+        "checking",
+        "ready",
+        "playing",
+        "paused",
+        "buffering",
+        "ended",
+        "unavailable",
+        "error",
+      ].includes(status)
+    ) {
+      response.status(400).json({ error: "The YouTube playback status is invalid." });
+      return;
+    }
+
+    const mutation = await runLiveStateMutation(async () => {
+      const connection = await getLiveRoomStore().getYouTubeConnection();
+      if (
+        !connection ||
+        connection.videoId !== videoId ||
+        (connectionGeneration !== undefined &&
+          (connection.connectionGeneration ?? 1) !== connectionGeneration)
+      ) {
+        return {
+          statusCode: 202,
+          accepted: false,
+          stale: true,
+          session: await getCustomerFacingLiveSession(undefined, connection),
+        };
+      }
+
+      try {
+        const effectiveConnectionGeneration =
+          connection.connectionGeneration ?? 1;
+        const reported = await getLiveRoomStore().reportYouTubeReadiness({
+          videoId,
+          connectionGeneration: effectiveConnectionGeneration,
+          reporterIdentity: claims.sub,
+          playerInstanceId,
+          readinessEpoch,
+          sequence,
+          status,
+        });
+        if (reported.accepted === true && status === "playing") {
+          const expiryValid =
+            typeof reported.expiresAt === "string" &&
+            Number.isFinite(Date.parse(reported.expiresAt));
+          if (!expiryValid) {
+            console.error(
+              "The YouTube readiness report had no valid lease expiry; using the local lease contract.",
+            );
+          }
+          youtubeReadinessExpiryScheduler.schedule(
+            {
+              videoId,
+              connectionGeneration: effectiveConnectionGeneration,
+              readinessEpoch,
+            },
+            expiryValid
+              ? reported.expiresAt
+              : new Date(
+                  Date.now() + youtubeReadinessLeaseMs - 3_000,
+                ).toISOString(),
+          );
+        }
+        return {
+          accepted: reported.accepted === true,
+          session: await getCustomerFacingLiveSession(undefined, connection),
+        };
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          error.message === "The YouTube connection changed."
+        ) {
+          return {
+            statusCode: 202,
+            accepted: false,
+            stale: true,
+            session: await getCustomerFacingLiveSession(),
+          };
+        }
+        throw error;
+      }
+    });
+    if ("error" in mutation) {
+      response.status(mutation.statusCode ?? 409).json({
+        error: mutation.error,
+      });
+      return;
+    }
+    publishLiveSession(mutation.session);
+    response.status(mutation.statusCode ?? 200).json({
+      accepted: mutation.accepted,
+      session: mutation.session,
     });
   });
 
@@ -783,15 +1100,20 @@ export function createApp({
         return store.setLiveSessionPaused(isPaused, updatedBy, updatedByIdentity);
       });
       if ("error" in mutation) {
-        response.status(409).json({ error: mutation.error });
+        response.status(409).json({
+          error: mutation.error,
+        });
         return;
       }
+      const customerSession = await getCustomerFacingLiveSession(
+        mutation.session,
+      );
       if (mutation.changed) {
-        publishLiveSession(mutation.session);
+        publishLiveSession(customerSession);
         publishLiveOperations();
       }
       response.json({
-        session: mutation.session,
+        session: customerSession,
         changed: mutation.changed,
       });
     },
@@ -805,6 +1127,7 @@ export function createApp({
     }
 
     const updatedBy = getDashboardRole(claims.sub, businessSubject);
+    const currentConnection = await getLiveRoomStore().getYouTubeConnection();
     const result = await runLiveStateMutation(() =>
       getLiveRoomStore().setLiveSession(
         false,
@@ -816,11 +1139,14 @@ export function createApp({
         expectedBusinessUsername,
         developerUsername,
         ),
+        currentConnection?.connectionGeneration ?? 1,
       ),
     );
+    const customerSession = await getCustomerFacingLiveSession(result.session);
     if (result.changed) {
-      getSharedLiveOperationsStore().clearLiveActivity();
-      publishLiveSession(result.session);
+      viewerPresenceExpiryScheduler.clearSession(result.session.sessionId);
+      await getSharedLiveOperationsStore().clearLiveActivity();
+      publishLiveSession(customerSession);
       publishLiveOperations();
       if (hasPushConfiguration(env)) {
         try {
@@ -846,7 +1172,7 @@ export function createApp({
         );
       }
     }
-    response.json({ session: result.session, changed: result.changed });
+    response.json({ session: customerSession, changed: result.changed });
   });
 
   app.put(["/api/live/youtube", "/api/live-room/youtube"], async (request, response) => {
@@ -891,8 +1217,9 @@ export function createApp({
       const currentConnection = await store.getYouTubeConnection();
       if (!matchesConnectionSnapshot(currentConnection, expectedConnection)) {
         return {
+          connection: currentConnection,
           error:
-            "The shared YouTube connection changed in another dashboard. Refresh it and submit again.",
+            "The shared YouTube connection changed. Retrying with the latest connection.",
         };
       }
 
@@ -918,11 +1245,15 @@ export function createApp({
       return { connection, verification };
     });
     if ("error" in mutation) {
-      response.status(409).json({ error: mutation.error });
+      response.status(409).json({
+        error: mutation.error,
+        ...(mutation.connection ? { connection: mutation.connection } : {}),
+      });
       return;
     }
     const { connection, verification } = mutation;
     publishYouTubeConnection(connection);
+    publishLiveSession(await getCustomerFacingLiveSession());
     publishLiveOperations();
     response.json({
       connection,
@@ -970,8 +1301,8 @@ export function createApp({
       return;
     }
     const { connection, verification } = mutation;
-
     publishYouTubeConnection(connection);
+    publishLiveSession(await getCustomerFacingLiveSession());
     publishLiveOperations();
     response.json({
       connection,
@@ -1011,7 +1342,7 @@ export function createApp({
       if (!matchesConnectionSnapshot(currentConnection, expectedConnection)) {
         return {
           error:
-            "The shared YouTube connection changed in another dashboard. Refresh it and try again.",
+            "The shared YouTube connection changed. Retrying with the latest connection.",
         };
       }
       if (!currentConnection) {
@@ -1038,7 +1369,7 @@ export function createApp({
         ) {
           return {
             error:
-              "The shared YouTube connection changed in another dashboard. Refresh it and try again.",
+              "The shared YouTube connection changed. Retrying with the latest connection.",
           };
         }
         throw error;
@@ -1057,6 +1388,7 @@ export function createApp({
     }
 
     publishYouTubeConnection(connection);
+    publishLiveSession(await getCustomerFacingLiveSession());
     publishLiveOperations();
     response.json({ connection });
   });
@@ -1083,7 +1415,7 @@ export function createApp({
       if (!matchesConnectionSnapshot(currentConnection, expectedConnection)) {
         return {
           error:
-            "The shared YouTube connection changed in another dashboard. Refresh it and try again.",
+            "The shared YouTube connection changed. Retrying with the latest connection.",
         };
       }
       const currentSession = await store.getLiveSession();
@@ -1102,7 +1434,7 @@ export function createApp({
           developerUsername,
         ),
       );
-      return {};
+      return { connection: currentConnection };
     });
     if ("error" in mutation) {
       response.status(409).json({ error: mutation.error });
@@ -1133,6 +1465,11 @@ export function createApp({
     if (session.status !== "live") {
       snapshot.viewerCount = 0;
       snapshot.viewers = [];
+    }
+    if (!claims) {
+      snapshot.viewers = snapshot.viewers.filter(
+        (viewer) => viewer.actorRole !== "developer",
+      );
     }
     if (!claims && session.status !== "live") {
       snapshot.sessionOverlays = [];
@@ -1200,16 +1537,171 @@ export function createApp({
     });
   });
 
+  app.post(
+    "/api/live-room/dashboard-viewer/heartbeat",
+    async (request, response) => {
+      const claims = getDashboardClaims(request, signingSecret);
+      if (!claims) {
+        response.status(401).json({
+          error: "Business-owner or developer authentication is required.",
+        });
+        return;
+      }
+
+      const sessionId = validateUuid(request.body?.sessionId);
+      const clientId = validateUuid(request.body?.clientId);
+      if (!sessionId || !clientId) {
+        response.status(400).json({
+          error: "A valid live-session ID and dashboard client ID are required.",
+        });
+        return;
+      }
+
+      const actorRole = getDashboardRole(claims.sub, businessSubject);
+      const actorIdentity = getDashboardIdentity(
+        claims.sub,
+        businessSubject,
+        expectedBusinessUsername,
+        developerUsername,
+      );
+      const displayName = actorIdentity;
+      const session = await getLiveRoomStore().getLiveSession();
+      if (session.status !== "live" || session.sessionId !== sessionId) {
+        response.status(409).json({
+          code: "LIVE_SESSION_NOT_ACTIVE",
+          error: "This dashboard can only join the current live session.",
+        });
+        return;
+      }
+      const rateLimitKey =
+        `dashboard-viewer:${actorRole}:${actorIdentity}:${clientId}`;
+      if (
+        !allowRateLimitedRequest(
+          viewerPresenceRateLimits,
+          request,
+          60,
+          rateLimitKey,
+        )
+      ) {
+        respondRateLimited(
+          response,
+          "The dashboard presence heartbeat rate limit was reached.",
+          getRateLimitRetryAfterSeconds(
+            viewerPresenceRateLimits,
+            request,
+            60,
+            rateLimitKey,
+          ),
+        );
+        return;
+      }
+
+      let presence;
+      try {
+        presence =
+          await getSharedLiveOperationsStore().heartbeatDashboardViewer(
+            sessionId,
+            actorRole,
+            actorIdentity,
+            clientId,
+            displayName,
+          );
+      } catch (error) {
+        if ([401, 403, 404].includes(error?.status)) {
+          console.error(
+            "Dashboard live-room presence could not be stored.",
+            error instanceof Error ? error.name : "UnknownError",
+          );
+          response.status(503).json({
+            code: "DASHBOARD_PRESENCE_UNAVAILABLE",
+            error:
+              "Dashboard viewer counting is temporarily unavailable. The live session is unchanged.",
+          });
+          return;
+        }
+        throw error;
+      }
+      viewerPresenceExpiryScheduler.refresh(
+        sessionId,
+        `${actorRole}:${actorIdentity}`,
+      );
+      if (presence.changed) {
+        publishLiveOperations();
+      }
+      response.json(presence);
+    },
+  );
+
+  app.post(
+    "/api/live-room/dashboard-viewer/leave",
+    async (request, response) => {
+      const claims = getDashboardClaims(request, signingSecret);
+      if (!claims) {
+        response.status(401).json({
+          error: "Business-owner or developer authentication is required.",
+        });
+        return;
+      }
+
+      const sessionId = validateUuid(request.body?.sessionId);
+      const clientId = validateUuid(request.body?.clientId);
+      if (!sessionId || !clientId) {
+        response.status(400).json({
+          error: "A valid live-session ID and dashboard client ID are required.",
+        });
+        return;
+      }
+      const actorRole = getDashboardRole(claims.sub, businessSubject);
+      const actorIdentity = getDashboardIdentity(
+        claims.sub,
+        businessSubject,
+        expectedBusinessUsername,
+        developerUsername,
+      );
+      let presence;
+      try {
+        presence = await getSharedLiveOperationsStore().leaveDashboardViewer(
+          sessionId,
+          actorRole,
+          actorIdentity,
+          clientId,
+        );
+      } catch (error) {
+        if ([401, 403, 404].includes(error?.status)) {
+          console.error(
+            "Dashboard live-room presence could not be removed.",
+            error instanceof Error ? error.name : "UnknownError",
+          );
+          response.status(503).json({
+            code: "DASHBOARD_PRESENCE_UNAVAILABLE",
+            error:
+              "Dashboard viewer presence could not be cleared. Expired presence will be removed automatically.",
+          });
+          return;
+        }
+        throw error;
+      }
+      if (presence.changed) {
+        viewerPresenceExpiryScheduler.clear(
+          sessionId,
+          `${actorRole}:${actorIdentity}`,
+        );
+        publishLiveOperations();
+      }
+      response.status(204).end();
+    },
+  );
+
   app.get("/api/live-room/follow", async (request, response) => {
     const { claims, customer } = await getLiveActor(request);
-    if (!hasSupabaseConfiguration) {
+    if (!effectiveSupabaseConfiguration) {
       response.status(503).json({
         code: "CUSTOMER_FOLLOW_NOT_CONFIGURED",
         error: "Customer follow is unavailable until Supabase is configured.",
       });
       return;
     }
-    const state = await store.getFollowState(
+    const state = await getCustomerIdentityStore().getFollowState(
       claims ? null : customer?.id ?? null,
     );
     response.json(state);
@@ -1223,7 +1715,7 @@ export function createApp({
       });
       return;
     }
-    if (!hasSupabaseConfiguration) {
+    if (!effectiveSupabaseConfiguration) {
       response.status(503).json({
         code: "CUSTOMER_FOLLOW_NOT_CONFIGURED",
         error: "Customer follow is unavailable until Supabase is configured.",
@@ -1242,7 +1734,16 @@ export function createApp({
         `customer-follow:${customer.id}`,
       )
     ) {
-      response.status(429).json({ error: "Please wait before changing your follow state again." });
+      respondRateLimited(
+        response,
+        "Please wait before changing your follow state again.",
+        getRateLimitRetryAfterSeconds(
+          customerFollowRateLimits,
+          request,
+          30,
+          `customer-follow:${customer.id}`,
+        ),
+      );
       return;
     }
     const state = await getCustomerIdentityStore().setFollowing(
@@ -1273,6 +1774,33 @@ export function createApp({
     let moderation;
     let presence;
     try {
+      const hasActivePresence =
+        await getSharedLiveOperationsStore().hasActiveViewerPresence(
+          sessionId,
+          customer.id,
+          clientId,
+        );
+      if (session.isPaused && !hasActivePresence) {
+        response.status(409).json({
+          code: "LIVE_SESSION_PAUSED",
+          error:
+            "The Premium Collections session is paused. New viewers can join when it resumes.",
+        });
+        return;
+      }
+      if (!session.isPaused && !hasActivePresence) {
+        const customerFacingSession =
+          await getCustomerFacingLiveSession(session);
+        if (customerFacingSession.entryVerification !== "youtube-confirmed") {
+          publishLiveSession(customerFacingSession);
+          response.status(409).json({
+            code: "YOUTUBE_STREAM_NOT_READY",
+            error:
+              "The seller's live video is not ready yet. Please wait and try again.",
+          });
+          return;
+        }
+      }
       moderation = await getSharedLiveOperationsStore().getCustomerModeration(
         sessionId,
         customer.id,
@@ -1289,7 +1817,16 @@ export function createApp({
           `viewer-presence:${customer.id}:${clientId}`,
         )
       ) {
-        response.status(429).json({ error: "The live-room heartbeat rate limit was reached." });
+        respondRateLimited(
+          response,
+          "The live-room heartbeat rate limit was reached.",
+          getRateLimitRetryAfterSeconds(
+            viewerPresenceRateLimits,
+            request,
+            60,
+            `viewer-presence:${customer.id}:${clientId}`,
+          ),
+        );
         return;
       }
       presence = await getSharedLiveOperationsStore().heartbeatViewer(
@@ -1298,6 +1835,7 @@ export function createApp({
         clientId,
         customer.tiktokName,
       );
+      viewerPresenceExpiryScheduler.refresh(sessionId, customer.id);
     } catch (error) {
       if ([401, 403, 404].includes(error?.status)) {
         console.error(
@@ -1307,7 +1845,7 @@ export function createApp({
         response.status(503).json({
           code: "VIEWER_PRESENCE_UNAVAILABLE",
           error:
-            "Live-room viewer counting is unavailable. Check backend database readiness and approved viewer-presence schema.",
+            "Live-room viewer counting is temporarily unavailable. You can continue watching while we reconnect.",
         });
         return;
       }
@@ -1337,6 +1875,7 @@ export function createApp({
       clientId,
     );
     if (presence.changed) {
+      viewerPresenceExpiryScheduler.clear(sessionId, customer.id);
       publishLiveOperations();
     }
     response.status(204).end();
@@ -1443,6 +1982,7 @@ export function createApp({
       liveOperationsClients.delete(client);
     });
     response.flushHeaders();
+    response.write(`retry: ${getEventStreamRetryDelayMs()}\n\n`);
     response.write(serializeLiveOperationsEvent());
     client.initializing = false;
   });
@@ -1456,15 +1996,32 @@ export function createApp({
       return;
     }
 
+    const requestedSessionId = validateUuid(request.body?.sessionId);
     const requestId = validateUuid(request.body?.requestId);
-    if (!requestId) {
+    if (!requestedSessionId || !requestId) {
       response.status(400).json({ error: "The live-like request is invalid." });
+      return;
+    }
+    const count =
+      request.body?.count === undefined ? 1 : request.body.count;
+    if (!Number.isInteger(count) || count < 1 || count > 50) {
+      response.status(400).json({ error: "The live-like batch is invalid." });
       return;
     }
 
     const session = await getLiveRoomStore().getLiveSession();
     if (session.status !== "live" || !session.sessionId) {
       response.status(409).json({ error: "Premium Collections is currently offline." });
+      return;
+    }
+    if (session.sessionId !== requestedSessionId) {
+      response.status(409).json({
+        code: "LIVE_SESSION_CHANGED",
+        error: "This like belongs to a different live session.",
+      });
+      return;
+    }
+    if (await rejectUnavailableCustomerInteraction(response, session, claims)) {
       return;
     }
     if (await rejectModeratedCustomer(response, session, customer)) {
@@ -1480,21 +2037,45 @@ export function createApp({
         `live-like:${actorKey}`,
       )
     ) {
-      response.status(429).json({
-        error: "Please wait before sending more likes.",
-      });
+      respondRateLimited(
+        response,
+        "Please wait before sending more likes.",
+        getRateLimitRetryAfterSeconds(
+          liveLikeRateLimits,
+          request,
+          1200,
+          `live-like:${actorKey}`,
+        ),
+      );
       return;
     }
 
+    const actorRole = customer
+      ? "customer"
+      : getDashboardRole(claims.sub, businessSubject);
+    const actorIdentity = customer
+      ? customer.id
+      : getDashboardIdentity(
+          claims.sub,
+          businessSubject,
+          expectedBusinessUsername,
+          developerUsername,
+        );
     const displayName = customer
       ? customer.tiktokName
-      : getDashboardRole(claims.sub, businessSubject) === "developer"
-        ? "Developer"
-        : "Premium Collections";
-    const result = getSharedLiveOperationsStore().recordLiveLike(
+      : actorRole === "developer"
+        ? developerUsername
+        : expectedBusinessUsername;
+    const result = await getSharedLiveOperationsStore().recordLiveLike(
       session.sessionId,
       requestId,
       displayName,
+      count,
+      {
+        actorRole,
+        actorIdentity,
+        customerId: customer?.id ?? null,
+      },
     );
     publishLiveOperations();
     response.json(result);
@@ -1511,10 +2092,21 @@ export function createApp({
       response.status(400).json({ error: "Write a comment of 1 to 280 characters." });
       return;
     }
+    const requestId =
+      request.body?.requestId === undefined
+        ? null
+        : validateUuid(request.body.requestId);
+    if (request.body?.requestId !== undefined && !requestId) {
+      response.status(400).json({ error: "The comment request ID is invalid." });
+      return;
+    }
 
     const session = await getLiveRoomStore().getLiveSession();
     if (session.status !== "live" || !session.sessionId) {
       response.status(409).json({ error: "Premium Collections is currently offline." });
+      return;
+    }
+    if (await rejectUnavailableCustomerInteraction(response, session, claims)) {
       return;
     }
     if (await rejectModeratedCustomer(response, session, customer)) {
@@ -1524,6 +2116,12 @@ export function createApp({
     const actorRole = claims
       ? getDashboardRole(claims.sub, businessSubject)
       : "customer";
+    if (actorRole === "customer" && !requestId) {
+      response.status(400).json({
+        error: "The comment request is invalid. Refresh and try again.",
+      });
+      return;
+    }
     const authorName = claims
       ? actorRole === "developer"
         ? "Developer"
@@ -1535,10 +2133,24 @@ export function createApp({
       });
       return;
     }
-    if (actorRole === "customer" && !allowCustomerMessage(request, customer?.id)) {
-      response.status(429).json({
-        error: "Please wait a moment before sending another comment.",
-      });
+    const isMessageRetry =
+      actorRole === "customer" &&
+      customer?.id &&
+      await getSharedLiveOperationsStore().hasMessageRequest(
+        session.sessionId,
+        customer.id,
+        requestId,
+      );
+    if (
+      actorRole === "customer" &&
+      !isMessageRetry &&
+      !allowCustomerMessage(request, customer?.id)
+    ) {
+      respondRateLimited(
+        response,
+        "Please wait a moment before sending another comment.",
+        getCustomerMessageRetryAfterSeconds(request, customer?.id),
+      );
       return;
     }
 
@@ -1556,6 +2168,7 @@ export function createApp({
           )
         : authorName,
       message,
+      requestId,
     });
     publishLiveOperations();
     response.status(201).json(result);
@@ -1578,6 +2191,9 @@ export function createApp({
       response.status(409).json({ error: "Premium Collections is currently offline." });
       return;
     }
+    if (await rejectUnavailableCustomerInteraction(response, session, claims)) {
+      return;
+    }
     if (await rejectModeratedCustomer(response, session, customer)) {
       return;
     }
@@ -1597,9 +2213,11 @@ export function createApp({
       return;
     }
     if (actorRole === "customer" && !allowCustomerMessage(request, customer?.id)) {
-      response.status(429).json({
-        error: "Please wait a moment before sending another reaction.",
-      });
+      respondRateLimited(
+        response,
+        "Please wait a moment before sending another reaction.",
+        getCustomerMessageRetryAfterSeconds(request, customer?.id),
+      );
       return;
     }
 
@@ -2284,14 +2902,17 @@ export function createApp({
       JSON.stringify(subscription) ?? "",
       "utf8",
     );
-    if (
-      !allowPushSubscriptionWrite(
-        pushSubscriptionRateLimits,
-        request,
-        isValidPushSubscription(subscription) ? subscription.endpoint : null,
-      )
-    ) {
-      response.status(429).json({ error: "Too many push-subscription requests." });
+    const subscriptionLimit = allowPushSubscriptionWrite(
+      pushSubscriptionRateLimits,
+      request,
+      isValidPushSubscription(subscription) ? subscription.endpoint : null,
+    );
+    if (!subscriptionLimit.allowed) {
+      respondRateLimited(
+        response,
+        "Too many push-subscription requests.",
+        subscriptionLimit.retryAfterSeconds,
+      );
       return;
     }
     if (subscriptionSize > 4_096) {
@@ -2304,12 +2925,63 @@ export function createApp({
     }
 
     try {
-      const credential = getCustomerDeviceCredential(request);
-      const customer = credential
-        ? await getCustomerIdentityStore().findByCredential(credential)
-        : null;
-      await getPushStore().upsert(subscription, customer?.id ?? null);
+      const customer = await getAuthenticatedPushCustomer(request);
+      if (!customer) {
+        response.status(401).json({
+          error: "Enter the customer experience before changing notification settings.",
+        });
+        return;
+      }
+      await getPushStore().upsert(subscription, customer.id);
       response.status(201).json({ saved: true });
+    } catch (error) {
+      if (error instanceof PushSubscriptionOwnershipError) {
+        response.status(409).json({
+          error: "This notification setting could not be updated for this customer.",
+        });
+        return;
+      }
+      if (isPushConfigurationError(error)) {
+        response.status(503).json({ error: "Push subscription storage is not configured." });
+        return;
+      }
+      throw error;
+    }
+  });
+
+  app.post("/api/push/subscriptions/check", async (request, response) => {
+    const endpoint = request.body?.endpoint;
+    if (!isSupportedPushEndpoint(endpoint)) {
+      response.status(400).json({ error: "A valid push endpoint is required." });
+      return;
+    }
+    const subscriptionLimit = allowPushSubscriptionWrite(
+      pushSubscriptionRateLimits,
+      request,
+      endpoint,
+    );
+    if (!subscriptionLimit.allowed) {
+      respondRateLimited(
+        response,
+        "Too many push-subscription requests.",
+        subscriptionLimit.retryAfterSeconds,
+      );
+      return;
+    }
+
+    try {
+      const customer = await getAuthenticatedPushCustomer(request);
+      if (!customer) {
+        response.status(401).json({
+          error: "Enter the customer experience before changing notification settings.",
+        });
+        return;
+      }
+      const registered = await getPushStore().hasSubscription(
+        endpoint,
+        customer.id,
+      );
+      response.json({ registered });
     } catch (error) {
       if (isPushConfigurationError(error)) {
         response.status(503).json({ error: "Push subscription storage is not configured." });
@@ -2321,14 +2993,17 @@ export function createApp({
 
   app.delete("/api/push/subscriptions", async (request, response) => {
     const endpoint = request.body?.endpoint;
-    if (
-      !allowPushSubscriptionWrite(
-        pushSubscriptionRateLimits,
-        request,
-        isSupportedPushEndpoint(endpoint) ? endpoint : null,
-      )
-    ) {
-      response.status(429).json({ error: "Too many push-subscription requests." });
+    const subscriptionLimit = allowPushSubscriptionWrite(
+      pushSubscriptionRateLimits,
+      request,
+      isSupportedPushEndpoint(endpoint) ? endpoint : null,
+    );
+    if (!subscriptionLimit.allowed) {
+      respondRateLimited(
+        response,
+        "Too many push-subscription requests.",
+        subscriptionLimit.retryAfterSeconds,
+      );
       return;
     }
     if (!isSupportedPushEndpoint(endpoint)) {
@@ -2337,9 +3012,22 @@ export function createApp({
     }
 
     try {
-      await getPushStore().remove(endpoint);
+      const customer = await getAuthenticatedPushCustomer(request);
+      if (!customer) {
+        response.status(401).json({
+          error: "Enter the customer experience before changing notification settings.",
+        });
+        return;
+      }
+      await getPushStore().remove(endpoint, customer.id);
       response.json({ removed: true });
     } catch (error) {
+      if (error instanceof PushSubscriptionOwnershipError) {
+        response.status(409).json({
+          error: "This notification setting could not be updated for this customer.",
+        });
+        return;
+      }
       if (isPushConfigurationError(error)) {
         response.status(503).json({ error: "Push subscription storage is not configured." });
         return;
@@ -2373,6 +3061,7 @@ export function createApp({
           vapidPrivateKey: env.VAPID_PRIVATE_KEY,
           vapidPublicKey: env.VAPID_PUBLIC_KEY,
           vapidSubject: env.VAPID_SUBJECT,
+          pushClient,
         });
         response.json({ diagnosticTest: true, ...result });
       } catch (error) {
@@ -2420,55 +3109,114 @@ export function createApp({
         });
         return;
       }
+      const requestId = validateUuid(request.body?.requestId);
+      if (!requestId) {
+        response.status(400).json({
+          error: "A valid broadcast request ID is required.",
+        });
+        return;
+      }
+
+      const fingerprint = createHash("sha256")
+        .update(JSON.stringify({ title, body, destination }))
+        .digest("hex");
+      const now = Date.now();
+      for (const [storedRequestId, entry] of pushBroadcastRequests) {
+        if (entry.expiresAt <= now) {
+          pushBroadcastRequests.delete(storedRequestId);
+        }
+      }
+      const existingRequest = pushBroadcastRequests.get(requestId);
+      if (existingRequest) {
+        if (existingRequest.fingerprint !== fingerprint) {
+          response.status(409).json({
+            error: "That broadcast request ID was already used for a different message.",
+          });
+          return;
+        }
+        const outcome = await existingRequest.promise;
+        if (!outcome.ok) {
+          response.status(outcome.status).json({ error: outcome.message });
+          return;
+        }
+        response.json({
+          broadcast: true,
+          ...outcome.result,
+          duplicate: true,
+        });
+        return;
+      }
 
       const cooldownUntil = pushBroadcastCooldowns.get(developerUsername) ?? 0;
-      const now = Date.now();
       if (cooldownUntil > now) {
-        response.status(429).json({
-          error: "Please wait before sending another broadcast.",
-          retryAfterSeconds: Math.ceil((cooldownUntil - now) / 1000),
-        });
+        const retryAfterSeconds = Math.ceil((cooldownUntil - now) / 1000);
+        respondRateLimited(
+          response,
+          "Please wait before sending another broadcast.",
+          retryAfterSeconds,
+        );
         return;
       }
       const nextAllowedAt = now + pushBroadcastCooldownMs;
       pushBroadcastCooldowns.set(developerUsername, nextAllowedAt);
 
-      try {
-        await getSharedLiveOperationsStore().recordAudit(
-          "developer",
-          developerUsername,
-          "push.broadcast.requested",
-          "push-notification",
-          {
-            audience: "all-active-push-subscriptions",
-            title,
+      const promise = (async () => {
+        try {
+          await getSharedLiveOperationsStore().recordAudit(
+            "developer",
+            developerUsername,
+            "push.broadcast.requested",
+            "push-notification",
+            {
+              audience: "all-active-push-subscriptions",
+              requestId,
+              title,
+              body,
+              destination,
+            },
+          );
+          const result = await sendPushBroadcast({
+            appOrigin: env.APP_PUBLIC_ORIGIN,
             body,
             destination,
-          },
-        );
-        const result = await sendPushBroadcast({
-          appOrigin: env.APP_PUBLIC_ORIGIN,
-          body,
-          destination,
-          store: getPushStore(),
-          title,
-          vapidPrivateKey: env.VAPID_PRIVATE_KEY,
-          vapidPublicKey: env.VAPID_PUBLIC_KEY,
-          vapidSubject: env.VAPID_SUBJECT,
-        });
-        response.json({ broadcast: true, ...result });
-      } catch (error) {
-        if (pushBroadcastCooldowns.get(developerUsername) === nextAllowedAt) {
-          pushBroadcastCooldowns.delete(developerUsername);
-        }
-        if (isPushConfigurationError(error)) {
-          response.status(503).json({
-            error: "Push notification delivery is not configured.",
+            store: getPushStore(),
+            title,
+            requestId,
+            vapidPrivateKey: env.VAPID_PRIVATE_KEY,
+            vapidPublicKey: env.VAPID_PUBLIC_KEY,
+            vapidSubject: env.VAPID_SUBJECT,
+            pushClient,
           });
-          return;
+          return { ok: true, result };
+        } catch (error) {
+          return isPushConfigurationError(error)
+            ? {
+                ok: false,
+                status: 503,
+                message: "Push notification delivery is not configured.",
+              }
+            : {
+                ok: false,
+                status: 500,
+                message: "Push notification broadcast could not be completed.",
+              };
         }
-        throw error;
+      })();
+      pushBroadcastRequests.set(requestId, {
+        fingerprint,
+        promise,
+        expiresAt: now + 24 * 60 * 60_000,
+      });
+      while (pushBroadcastRequests.size > 2_000) {
+        const oldestRequestId = pushBroadcastRequests.keys().next().value;
+        pushBroadcastRequests.delete(oldestRequestId);
       }
+      const outcome = await promise;
+      if (!outcome.ok) {
+        response.status(outcome.status).json({ error: outcome.message });
+        return;
+      }
+      response.json({ broadcast: true, duplicate: false, ...outcome.result });
     },
   );
 
@@ -2480,6 +3228,8 @@ export function createApp({
     app.use(
       express.static(resolvedFrontendDistDirectory, {
         index: false,
+        maxAge: "1y",
+        immutable: true,
         setHeaders(response, filePath) {
           const fileName = basename(filePath);
           if (
@@ -2528,6 +3278,9 @@ export function createApp({
       request.path,
       error instanceof Error ? error.name : "UnknownError",
     );
+    if (error instanceof Error && error.stack) {
+      console.error(error.stack);
+    }
     recentErrors.unshift({
       method: request.method,
       path: request.path,
@@ -2539,10 +3292,17 @@ export function createApp({
       next(error);
       return;
     }
+    const publicApiError =
+      !(error instanceof SupabaseRestError) && isApiError(error);
+    const publicStatus = publicApiError
+      ? error.status
+      : error instanceof SupabaseRestError && error.status >= 500
+        ? error.status
+        : 500;
     response
-      .status(isApiError(error) ? error.status : 500)
+      .status(publicStatus)
       .json({
-        error: isApiError(error)
+        error: publicApiError
           ? error.message
           : "The backend request could not be completed.",
       });
@@ -2573,24 +3333,46 @@ export function createApp({
     return pushStore;
   }
 
+  async function getAuthenticatedPushCustomer(request) {
+    const credential = getCustomerDeviceCredential(request);
+    if (!credential) {
+      return null;
+    }
+    const customer = await getCustomerIdentityStore().findByCredential(
+      credential,
+    );
+    return typeof customer?.id === "string" ? customer : null;
+  }
+
   function getDatabaseControlCentre() {
     if (!databaseControlCentre) {
-      databaseControlCentre = new DatabaseControlCentre({
-        supabaseUrl: env.SUPABASE_URL,
-        serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY,
-      });
+      databaseControlCentre = effectiveSupabaseConfiguration
+        ? new DatabaseControlCentre({
+            supabaseUrl: env.SUPABASE_URL,
+            serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY,
+          })
+        : new DatabaseControlCentre();
     }
     return databaseControlCentre;
   }
 
   function getLiveRoomStore() {
     if (!liveRoomStore) {
-      liveRoomStore = hasSupabaseConfiguration
+      liveRoomStore = effectiveSupabaseConfiguration
         ? new SupabaseLiveRoomStore({
             supabaseUrl: env.SUPABASE_URL,
             serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY,
           })
         : new LiveRoomStore(env.LIVE_ROOM_CONFIG_FILE);
+    }
+    if (
+      isHostedEnvironment &&
+      typeof liveRoomStore.persistenceMode === "string" &&
+      liveRoomStore.persistenceMode !== "supabase"
+    ) {
+      throw new Error(
+        "Supabase persistence is required for live-room readiness outside local development.",
+      );
     }
     return liveRoomStore;
   }
@@ -2598,17 +3380,81 @@ export function createApp({
   function getSharedLiveOperationsStore() {
     if (!sharedLiveOperationsStore) {
       sharedLiveOperationsStore = new SharedLiveOperationsStore({
-        supabaseUrl: env.SUPABASE_URL,
-        serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY,
+        ...(effectiveSupabaseConfiguration
+          ? {
+              supabaseUrl: env.SUPABASE_URL,
+              serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY,
+            }
+          : {}),
         filePath: env.LIVE_OPERATIONS_FILE,
       });
     }
     return sharedLiveOperationsStore;
   }
 
+  async function getYouTubeReadinessStatus(
+    videoId,
+    connectionGeneration,
+    sessionId = null,
+  ) {
+    const store = getLiveRoomStore();
+    if (typeof store.getYouTubeReadinessStatus === "function") {
+      return store.getYouTubeReadinessStatus(
+        videoId,
+        connectionGeneration,
+        sessionId,
+      );
+    }
+    return "unknown";
+  }
+
+
+  async function getCustomerFacingLiveSession(
+    sessionOverride,
+    connectionOverride,
+  ) {
+    const store = getLiveRoomStore();
+    const session =
+      sessionOverride ?? (await store.getLiveSession());
+    const connection = connectionOverride ?? (await store.getYouTubeConnection());
+    let playbackStatus = "unknown";
+    if (session.videoId) {
+      playbackStatus =
+        await getYouTubeReadinessStatus(
+          session.videoId,
+          connection?.connectionGeneration ?? 1,
+          session.status === "live" ? session.sessionId : null,
+        );
+    }
+    let entryVerification = null;
+    if (
+      session.status === "live" &&
+      session.sessionId &&
+      session.videoId
+    ) {
+      if (connection?.videoId === session.videoId) {
+        const providerVerified =
+          connection.status === "live" &&
+          typeof connection.verifiedAt === "string" &&
+          !Number.isNaN(Date.parse(connection.verifiedAt)) &&
+          Date.now() - Date.parse(connection.verifiedAt) <=
+            youtubeProviderVerificationFreshnessMs;
+        if (providerVerified && playbackStatus === "playing") {
+          entryVerification = "youtube-confirmed";
+        }
+      }
+    }
+    return {
+      ...session,
+      entryVerification,
+      playbackStatus,
+      playbackReady: entryVerification === "youtube-confirmed",
+    };
+  }
+
   function getCustomerIdentityStore() {
     if (!customerIdentityStore) {
-      customerIdentityStore = hasSupabaseConfiguration
+      customerIdentityStore = effectiveSupabaseConfiguration
         ? new CustomerIdentityStore({
             supabaseUrl: env.SUPABASE_URL,
             serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY,
@@ -2662,6 +3508,10 @@ export function createApp({
 
   function publishLiveSession(session) {
     const payload = serializeLiveSessionEvent(session);
+    if (payload === lastPublishedLiveSessionPayload) {
+      return;
+    }
+    lastPublishedLiveSessionPayload = payload;
     for (const client of liveSessionClients) {
       if (client.response.destroyed) {
         continue;
@@ -2766,6 +3616,21 @@ export function createApp({
     return true;
   }
 
+  async function rejectUnavailableCustomerInteraction(response, session, claims) {
+    if (claims || session.status !== "live") {
+      return false;
+    }
+    if (session.isPaused) {
+      response.status(409).json({
+        code: "LIVE_SESSION_PAUSED",
+        error:
+          "The Premium Collections session is paused. Customer comments, reactions, and likes are temporarily unavailable.",
+      });
+      return true;
+    }
+    return false;
+  }
+
   function allowCustomerMessage(request, customerId) {
     const key = customerId ?? request.ip ?? "unknown-customer";
     const now = Date.now();
@@ -2790,18 +3655,37 @@ export function createApp({
 
   function allowPushSubscriptionWrite(rateLimits, request, endpoint) {
     if (!allowRateLimitedRequest(rateLimits, request, 20)) {
-      return false;
+      return {
+        allowed: false,
+        retryAfterSeconds: getRateLimitRetryAfterSeconds(
+          rateLimits,
+          request,
+          60_000,
+          null,
+        ),
+      };
     }
     if (endpoint === null) {
-      return true;
+      return { allowed: true, retryAfterSeconds: 0 };
     }
     const endpointHash = createHash("sha256").update(endpoint).digest("hex");
-    return allowRateLimitedRequest(
+    const allowed = allowRateLimitedRequest(
       rateLimits,
       request,
       5,
       `push-device:${endpointHash}`,
     );
+    return allowed
+      ? { allowed: true, retryAfterSeconds: 0 }
+      : {
+          allowed: false,
+          retryAfterSeconds: getRateLimitRetryAfterSeconds(
+            rateLimits,
+            request,
+            60_000,
+            `push-device:${endpointHash}`,
+          ),
+        };
   }
 
   function allowDashboardAuthAttempt(rateLimits, request) {
@@ -2836,6 +3720,52 @@ export function createApp({
     return true;
   }
 
+  function getRateLimitRetryAfterSeconds(
+    rateLimits,
+    request,
+    windowMs = 60_000,
+    keyOverride = null,
+  ) {
+    const key =
+      keyOverride ??
+      `ip:${request.ip ?? request.socket.remoteAddress ?? "unknown-client"}`;
+    const timestamps = rateLimits.get(key);
+    const earliest = Array.isArray(timestamps) ? timestamps[0] : null;
+    return Math.max(
+      1,
+      Math.ceil(((earliest ?? Date.now()) + windowMs - Date.now()) / 1000),
+    );
+  }
+
+  function getCustomerMessageRetryAfterSeconds(request, customerId) {
+    const key = customerId ?? request.ip ?? "unknown-customer";
+    const recent = messageRateLimits.get(key);
+    if (!recent) {
+      return 1;
+    }
+
+    const now = Date.now();
+    if (now - recent.lastAt < 800) {
+      return Math.max(
+        1,
+        Math.ceil((recent.lastAt + 800 - now) / 1000),
+      );
+    }
+    const earliest = recent.times[0] ?? now;
+    return Math.max(1, Math.ceil((earliest + 60_000 - now) / 1000));
+  }
+
+  function respondRateLimited(response, error, retryAfterSeconds) {
+    const delaySeconds =
+      Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+        ? Math.max(1, Math.ceil(retryAfterSeconds))
+        : 1;
+    response
+      .set("Retry-After", String(delaySeconds))
+      .status(429)
+      .json({ error, retryAfterSeconds: delaySeconds });
+  }
+
   if (shouldStartPushDeliveryWorker && hasPushConfiguration(env)) {
     const worker = createPushNotificationWorker({
       appOrigin: env.APP_PUBLIC_ORIGIN,
@@ -2843,6 +3773,7 @@ export function createApp({
       vapidPrivateKey: env.VAPID_PRIVATE_KEY,
       vapidPublicKey: env.VAPID_PUBLIC_KEY,
       vapidSubject: env.VAPID_SUBJECT,
+      pushClient,
       onError: (error) => {
         console.error(
           "Push notification worker failed.",
@@ -3016,6 +3947,14 @@ function getDashboardClaims(request, signingSecret) {
 
 function serializeLiveRoomEvent(connection, eventName = "connection") {
   return `event: ${eventName}\ndata: ${JSON.stringify({ connection })}\n\n`;
+}
+
+function getEventStreamRetryDelayMs(random = Math.random) {
+  const randomSample = random();
+  const sample = Number.isFinite(randomSample)
+    ? Math.min(1, Math.max(0, randomSample))
+    : 0.5;
+  return Math.round(eventStreamRetryBaseMs + sample * eventStreamRetryJitterMs);
 }
 
 function serializeLiveSessionEvent(session) {

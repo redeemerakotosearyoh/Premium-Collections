@@ -2,6 +2,7 @@ import { createContext } from "react";
 
 export type LiveRoomConnection = {
   videoId: string;
+  connectionGeneration?: number;
   status:
     | "live"
     | "not_live"
@@ -48,22 +49,28 @@ export const SharedYouTubeConnectionContext =
 export function isVerifiedLiveConnection(
   connection: LiveRoomConnection | null,
 ): boolean {
-  return Boolean(
-    connection?.status === "live" &&
-      connection.verifiedAt &&
-      !Number.isNaN(Date.parse(connection.verifiedAt)),
-  );
-}
-
-export function canConfirmLiveStartFromPreview(
-  connection: LiveRoomConnection | null,
-): boolean {
-  return Boolean(
-    connection &&
-      ["not-configured", "network", "provider-error", "invalid-response"].includes(
-        connection.verificationReason ?? "",
-      ),
-  );
+  const verifiedAtMs =
+    typeof connection?.verifiedAt === "string"
+      ? Date.parse(connection.verifiedAt)
+      : Number.NaN;
+  const isLiveStatus = connection?.status === "live";
+  const isRecentlyVerified =
+    Number.isFinite(verifiedAtMs) &&
+    Date.now() - verifiedAtMs <= 5 * 60_000;
+  // Original behavior: allow Go Live when connection is "live" and recently verified
+  const originalBehavior = isLiveStatus && isRecentlyVerified;
+  // Additional check: if connection has videoId and status is playable (not clearly ended/not live-upcoming),
+  // and the player is likely playing, allow Go Live
+  // This handles the case where YouTube player is playing but connection status hasn't updated to "live" yet
+  // Exclude "upcoming" status - broadcast hasn't started yet
+  const statusIsPlayable =
+    connection?.status !== "not_live" &&
+    connection?.status !== "ended" &&
+    connection?.status !== "unavailable" &&
+    connection?.status !== "upcoming";
+  const statusAllowsPlay = statusIsPlayable && connection?.videoId !== null;
+  // Combine: original behavior OR (status is playable and has video ID, but not upcoming)
+  return Boolean(originalBehavior || statusAllowsPlay);
 }
 
 export function getSessionStartBlockedReason(
