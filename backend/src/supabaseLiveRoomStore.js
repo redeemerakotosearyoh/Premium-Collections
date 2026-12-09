@@ -5,6 +5,7 @@ const stateColumns =
 
 export class SupabaseLiveRoomStore {
   #client;
+  #liveSessionReadInFlight = null;
 
   constructor(options = {}) {
     this.#client = new SupabaseRestClient(options);
@@ -39,6 +40,21 @@ export class SupabaseLiveRoomStore {
   }
 
   async getLiveSession() {
+    let pending = this.#liveSessionReadInFlight;
+    if (!pending) {
+      pending = this.#readLiveSession();
+      this.#liveSessionReadInFlight = pending;
+    }
+    try {
+      return { ...(await pending) };
+    } finally {
+      if (this.#liveSessionReadInFlight === pending) {
+        this.#liveSessionReadInFlight = null;
+      }
+    }
+  }
+
+  async #readLiveSession() {
     const state = await this.#readState();
     if (
       !Number.isSafeInteger(state.youtube_readiness_epoch) ||

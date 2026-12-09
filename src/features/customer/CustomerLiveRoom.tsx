@@ -143,8 +143,6 @@ export function CustomerLiveRoom({
     await operations.sendMessage(message, customer.tiktokName, requestId);
     return true;
   };
-  const addReaction = (emoji: ReactionEmoji) =>
-    operations.sendReaction(emoji, customer.tiktokName).then(() => undefined);
   const isViewerBlocked = Boolean(
     operations.snapshot?.viewerModeration?.isBlocked,
   );
@@ -320,7 +318,6 @@ export function CustomerLiveRoom({
               comments={comments}
               customerName={customer.tiktokName}
               roseCount={operations.snapshot?.roseCount ?? null}
-              onSendReaction={addReaction}
               shareControl={
                 <LiveShareButton
                   videoId={videoId}

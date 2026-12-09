@@ -104,6 +104,10 @@ test("production server binds externally and serves the built application", asyn
   assert.equal(clientRouteResponse.status, 200);
   assert.match(await clientRouteResponse.text(), /Premium Collections/);
 
+  const liveInvitationResponse = await fetch(`${origin}/live`);
+  assert.equal(liveInvitationResponse.status, 200);
+  assert.match(await liveInvitationResponse.text(), /Premium Collections/);
+
   const assetResponse = await fetch(`${origin}/assets/app.123.js`);
   assert.equal(assetResponse.status, 200);
   assert.match(assetResponse.headers.get("cache-control"), /immutable/);

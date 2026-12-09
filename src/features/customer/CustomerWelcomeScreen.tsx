@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { PublicAccessLinks } from "../../components/PublicAccessLinks";
 import { NavigationBackButton } from "../../components/RoleAwareNavigation";
 import daavisOriginalPhoto from "../../assets/daavis-live-original-circular-photo.webp";
+import { LiveContactDetails } from "../live/LiveContactDetails";
 import { CustomerEntryForm } from "./CustomerEntryForm";
 import type { CustomerEntryDetails } from "./types";
 
@@ -82,6 +83,7 @@ export function CustomerWelcomeScreen({
 
   return (
     <div className="customer-welcome-page min-h-[100svh] bg-canvas">
+      <LiveContactDetails className="live-contact-details--welcome" />
       <div className="customer-welcome-shell mx-auto flex min-h-[100svh] w-full min-w-0 max-w-7xl flex-col px-4 sm:px-8">
         <header className="customer-welcome-header">
           {showBackButton ? (

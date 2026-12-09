@@ -29,7 +29,6 @@ function getEntryId(overrides = {}) {
   return getCustomerAutoEntrySessionId({
     session,
     customerId: "customer-1",
-    lastAutoJoinedSessionId: null,
     isCustomerRoute: true,
     shouldShowInstallLanding: false,
     isEditingCustomerName: false,
@@ -97,23 +96,12 @@ test("stable live-room invitations resolve the current verified session", () => 
   );
 });
 
-test("stable live-room invitations remain reusable after leaving", () => {
+test("stable live-room invitations remain reusable after repeated room entry", () => {
   const target = getCustomerNotificationTarget("/live/abcDEF_1234", "");
 
-  assert.equal(
-    getEntryId({
-      notificationTarget: target,
-      lastAutoJoinedSessionId: "session-current",
-    }),
-    null,
-  );
-  assert.equal(
-    getEntryId({
-      notificationTarget: target,
-      lastAutoJoinedSessionId: null,
-    }),
-    "session-current",
-  );
+  const options = { notificationTarget: target };
+  assert.equal(getEntryId(options), "session-current");
+  assert.equal(getEntryId(options), "session-current");
 });
 
 test("the canonical stable room link resolves a future active session", () => {

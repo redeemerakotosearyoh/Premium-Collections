@@ -746,7 +746,7 @@ test("shared session start requires a verified YouTube broadcast and remains ind
   assert.equal(unavailableSession.status, "live");
   assert.equal(unavailableSession.playbackReady, false);
   assert.equal(unavailableSession.entryVerification, null);
-  const blockedNewViewer = await fetch(
+  const viewerDuringPlaybackRecovery = await fetch(
     `${origin}/api/live-room/viewer/heartbeat`,
     {
       method: "POST",
@@ -760,8 +760,7 @@ test("shared session start requires a verified YouTube broadcast and remains ind
       }),
     },
   );
-  assert.equal(blockedNewViewer.status, 409);
-  assert.equal((await blockedNewViewer.json()).code, "YOUTUBE_STREAM_NOT_READY");
+  assert.equal(viewerDuringPlaybackRecovery.status, 200);
   const commentDuringPlaybackRecovery = await fetch(
     `${origin}/api/live-room/messages`,
     {

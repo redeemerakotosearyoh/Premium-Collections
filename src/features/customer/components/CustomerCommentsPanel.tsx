@@ -21,7 +21,6 @@ import {
   REACTION_OPTIONS,
   type LiveComment,
   type LiveReaction,
-  type ReactionEmoji,
 } from "../types";
 
 type CustomerCommentsPanelBaseProps = {
@@ -35,7 +34,6 @@ type CustomerCommentsPanelBaseProps = {
     message: string,
     requestId: string,
   ) => boolean | Promise<boolean>;
-  onSendReaction: (emoji: ReactionEmoji) => void | Promise<void>;
   reactions: LiveReaction[];
   hasOlderComments?: boolean;
   isLoadingOlderComments?: boolean;
@@ -67,7 +65,6 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
     identityLabel = "Joining as",
     previewLabel = "Local preview",
     onSendComment,
-    onSendReaction,
     reactions,
     hasOlderComments = false,
     isLoadingOlderComments = false,
@@ -172,24 +169,12 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
     }
   }
 
-  async function handleSendReaction(emoji: ReactionEmoji) {
-    setActionError(null);
-    setActionNotice(null);
-    try {
-      await onSendReaction(emoji);
-    } catch (error) {
-      setActionError(
-        normalizeUserFacingError(error, "Your reaction could not be sent."),
-      );
-    }
-  }
-
   function showGiftUnavailableNotice() {
     if (noticeTimerRef.current !== null) {
       window.clearTimeout(noticeTimerRef.current);
     }
     setActionError(null);
-    setActionNotice("Sending Gifts to support the live is not available yet.");
+    setActionNotice("Sending gifts to live is not supported yet");
     noticeTimerRef.current = window.setTimeout(() => {
       setActionNotice(null);
       noticeTimerRef.current = null;
@@ -351,7 +336,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
               }
               autoComplete="off"
               className="min-h-11 w-full min-w-0 rounded-pill border border-white/20 bg-white/95 px-4 pr-12 text-sm text-primary placeholder:text-muted focus-visible:border-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
-              dir="auto"
+              dir="ltr"
               id="live-comment-input"
               maxLength={MAX_LIVE_COMMENT_LENGTH}
               disabled={isSending || isInteractionDisabled}
@@ -359,7 +344,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
               ref={commentInputRef}
               onChange={(event) => setMessage(event.target.value)}
               placeholder="Add comment..."
-              style={{ textAlign: "start" }}
+              style={{ textAlign: "left" }}
               type="text"
               value={message}
             />
@@ -388,9 +373,8 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
               <Button
                 aria-label={`Send ${label} reaction`}
                 className="live-action-button live-action-button--rose min-h-10 min-w-10 px-2"
-                disabled={isInteractionDisabled}
                 key={emoji}
-                onClick={() => void handleSendReaction(emoji)}
+                onClick={showGiftUnavailableNotice}
                 title={`Send ${label} reaction`}
                 type="button"
                 variant="secondary"
@@ -401,36 +385,22 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
               </Button>
             );
           })}
-          <div className="relative">
-            <Button
-              aria-label="Gift support is not available yet"
-              className="live-action-button live-action-button--gift min-h-10 min-w-10 px-2"
-              onClick={showGiftUnavailableNotice}
-              title="Gift support is not available yet."
-              type="button"
-              variant="secondary"
-            >
-              <img
-                alt=""
-                className="live-gift-image"
-                height="24"
-                src={giftIcon}
-                width="24"
-              />
-              <span className="live-action-label">Gifts</span>
-            </Button>
-          </div>
           <Button
-            aria-label="Open comments"
-            className="live-action-button live-action-button--comments min-h-10 min-w-10 px-2"
-            disabled={isInteractionDisabled}
-            onClick={() => commentInputRef.current?.focus()}
-            title="Open comments"
+            aria-label="Gift support is not available yet"
+            className="live-action-button live-action-button--gift min-h-10 min-w-10 px-2"
+            onClick={showGiftUnavailableNotice}
+            title="Gift support is not available yet."
             type="button"
             variant="secondary"
           >
-            <MessageCircle aria-hidden="true" size={18} />
-            <span className="live-action-label">Comments</span>
+            <img
+              alt=""
+              className="live-gift-image"
+              height="24"
+              src={giftIcon}
+              width="24"
+            />
+            <span className="live-action-label">Gift</span>
           </Button>
           {shareControl}
         </div>

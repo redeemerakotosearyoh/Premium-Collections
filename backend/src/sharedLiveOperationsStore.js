@@ -18,12 +18,20 @@ const validRoles = new Set(["customer", "business-owner", "developer"]);
 const adminRoles = new Set(["business-owner", "developer"]);
 const liveActivityRetentionMs = 15_000;
 const maxRecentLiveActivityEvents = 100;
+const viewerPresenceTtlMs = 45_000;
+const liveLikeRequestRetentionMs = 5 * 60_000;
+const maxRecentLiveLikeRequests = 10_000;
 const localFileOperationQueues = new Map();
 
 export class SharedLiveOperationsStore {
   #client;
   #filePath;
   #liveActivityEvents = new Map();
+  #viewerPresence = new Map();
+  #dashboardViewerPresence = new Map();
+  #viewerLikeScores = new Map();
+  #viewerLikeBatches = new Map();
+  #snapshotReadsInFlight = new Map();
 
   constructor({
     supabaseUrl,
@@ -74,91 +82,89 @@ export class SharedLiveOperationsStore {
       throw new Error("The live-like batch count is invalid.");
     }
 
-    if (this.isConfigured) {
-      return readLiveLikeResult(
-        await this.#client.request(
-          "POST",
-          "rpc/record_live_room_viewer_likes",
-          {
-            body: {
-              p_session_id: sessionId,
-              p_request_id: requestId,
-              p_actor_role: actorRole,
-              p_actor_identity: actorIdentity.trim(),
-              p_customer_id: customerId,
-              p_display_name: displayName.trim(),
-              p_count: count,
-            },
-          },
+    const identity = actorIdentity.trim();
+    this.#pruneLiveLikeBatches();
+    const batchKey = JSON.stringify([sessionId, requestId]);
+    const existing = this.#viewerLikeBatches.get(batchKey);
+    if (existing) {
+      if (
+        existing.actorRole !== actorRole ||
+        existing.actorIdentity !== identity ||
+        existing.count !== count
+      ) {
+        throw new Error("The live-like request ID was already used.");
+      }
+      return {
+        likeCount: getViewerLikeTotal(
+          [...(this.#viewerLikeScores.get(sessionId)?.values() ?? [])],
+          sessionId,
         ),
-        sessionId,
-        requestId,
-      );
+        activityEvent: existing.activityEvent,
+      };
     }
 
-    return this.#mutate((state) => {
-      const existing = state.viewerLikeBatches.find(
-        (batch) =>
-          batch.sessionId === sessionId && batch.requestId === requestId,
-      );
-      if (existing) {
-        if (
-          existing.actorRole !== actorRole ||
-          existing.actorIdentity !== actorIdentity.trim() ||
-          existing.count !== count
-        ) {
-          throw new Error("The live-like request ID was already used.");
-        }
-        return {
-          likeCount: getViewerLikeTotal(state.viewerLikeScores, sessionId),
-          activityEvent: existing.activityEvent,
-        };
-      }
-
-      const now = new Date().toISOString();
-      const score = state.viewerLikeScores.find(
-        (entry) =>
-          entry.sessionId === sessionId &&
-          entry.actorRole === actorRole &&
-          entry.actorIdentity === actorIdentity.trim(),
-      );
-      if (score) {
-        score.displayName = displayName.trim();
-        score.customerId = customerId;
-        score.likeCount += count;
-        score.lastLikedAt = now;
-      } else {
-        state.viewerLikeScores.push({
-          sessionId,
-          actorRole,
-          actorIdentity: actorIdentity.trim(),
-          customerId,
-          displayName: displayName.trim(),
-          likeCount: count,
-          lastLikedAt: now,
-        });
-      }
-      const activityEvent = this.#appendLiveActivityEvent({
+    let scores = this.#viewerLikeScores.get(sessionId);
+    if (!scores) {
+      scores = new Map();
+      this.#viewerLikeScores.set(sessionId, scores);
+    }
+    const currentTotal = getViewerLikeTotal([...scores.values()], sessionId);
+    if (!Number.isSafeInteger(currentTotal + count)) {
+      throw new Error("The live-like count exceeded the supported range.");
+    }
+    const scoreKey = JSON.stringify([actorRole, identity]);
+    const now = new Date().toISOString();
+    const score = scores.get(scoreKey);
+    if (score) {
+      score.displayName = displayName.trim();
+      score.customerId = customerId;
+      score.likeCount += count;
+      score.lastLikedAt = now;
+    } else {
+      scores.set(scoreKey, {
         sessionId,
-        type: "like",
-        displayName,
-        requestId,
-        id: requestId,
-      });
-      state.viewerLikeBatches.push({
-        sessionId,
-        requestId,
         actorRole,
-        actorIdentity: actorIdentity.trim(),
-        count,
-        activityEvent,
+        actorIdentity: identity,
+        customerId,
+        displayName: displayName.trim(),
+        likeCount: count,
+        lastLikedAt: now,
       });
-      const total = getViewerLikeTotal(state.viewerLikeScores, sessionId);
-      if (!Number.isSafeInteger(total)) {
-        throw new Error("The live-like count exceeded the supported range.");
-      }
-      return { likeCount: total, activityEvent };
+    }
+
+    const activityEvent = this.#appendLiveActivityEvent({
+      sessionId,
+      type: "like",
+      displayName,
+      requestId,
+      id: requestId,
     });
+    this.#viewerLikeBatches.set(batchKey, {
+      actorRole,
+      actorIdentity: identity,
+      count,
+      createdAt: Date.now(),
+      activityEvent,
+    });
+    const total = getViewerLikeTotal([...scores.values()], sessionId);
+    if (!Number.isSafeInteger(total)) {
+      throw new Error("The live-like count exceeded the supported range.");
+    }
+    this.#pruneLiveLikeBatches();
+    return { likeCount: total, activityEvent };
+  }
+
+  #pruneLiveLikeBatches(now = Date.now()) {
+    for (const [key, batch] of this.#viewerLikeBatches) {
+      if (now - batch.createdAt >= liveLikeRequestRetentionMs) {
+        this.#viewerLikeBatches.delete(key);
+      }
+    }
+    while (this.#viewerLikeBatches.size > maxRecentLiveLikeRequests) {
+      this.#viewerLikeBatches.delete(
+        this.#viewerLikeBatches.keys().next().value,
+      );
+    }
   }
 
   recordViewerJoin(sessionId, displayName) {
@@ -173,13 +179,10 @@ export class SharedLiveOperationsStore {
 
   async clearLiveActivity() {
     this.#liveActivityEvents.clear();
-    if (!this.isConfigured) {
-      await this.#mutate((state) => {
-        state.viewerLikeBatches = [];
-        state.viewerLikeScores = [];
-        return true;
-      });
-    }
+    this.#viewerPresence.clear();
+    this.#dashboardViewerPresence.clear();
+    this.#viewerLikeScores.clear();
+    this.#viewerLikeBatches.clear();
   }
 
   #appendLiveActivityEvent({
@@ -222,9 +225,67 @@ export class SharedLiveOperationsStore {
     return activeEvents;
   }
 
+  #getActivePresence(presenceMap, sessionId) {
+    const now = Date.now();
+    const active = [];
+    for (const [key, presence] of presenceMap) {
+      if (now - Date.parse(presence.lastSeenAt) >= viewerPresenceTtlMs) {
+        presenceMap.delete(key);
+      } else if (presence.sessionId === sessionId) {
+        active.push(presence);
+      }
+    }
+    return active;
+  }
+
+  #getViewerCount(sessionId) {
+    return countCurrentViewers(
+      this.#getActivePresence(this.#viewerPresence, sessionId),
+      sessionId,
+      this.#getActivePresence(this.#dashboardViewerPresence, sessionId),
+    );
+  }
+
+  #hasDashboardViewer(sessionId, actorRole, actorIdentity) {
+    return this.#getActivePresence(
+      this.#dashboardViewerPresence,
+      sessionId,
+    ).some(
+      (presence) =>
+        presence.actorRole === actorRole &&
+        presence.actorIdentity === actorIdentity,
+    );
+  }
+
+  #getTemporaryViewerSnapshot(sessionId, isAdmin) {
+    const presence = this.#getActivePresence(this.#viewerPresence, sessionId);
+    const dashboardPresence = this.#getActivePresence(
+      this.#dashboardViewerPresence,
+      sessionId,
+    );
+    const viewerLikeScores = [
+      ...(this.#viewerLikeScores.get(sessionId)?.values() ?? []),
+    ];
+    return {
+      viewerCount: countCurrentViewers(
+        presence,
+        sessionId,
+        dashboardPresence,
+      ),
+      viewers: getCurrentViewerList(
+        presence,
+        viewerLikeScores,
+        sessionId,
+        isAdmin,
+        dashboardPresence,
+      ),
+      likeCount: getViewerLikeTotal(viewerLikeScores, sessionId),
+    };
+  }
+
   async getSnapshot(sessionId, { isAdmin = false } = {}) {
     if (this.isConfigured) {
-      return this.#getSupabaseSnapshot(sessionId, isAdmin);
+      return this.#getCoalescedSupabaseSnapshot(sessionId, isAdmin);
     }
 
     const state = await this.#readState();
@@ -236,31 +297,20 @@ export class SharedLiveOperationsStore {
     const reactions = state.reactions.filter(
       (reaction) => reaction.sessionId === sessionId,
     );
-    const viewerCount = countCurrentViewers(
-      state.viewerPresence,
-      sessionId,
-      state.dashboardViewerPresence,
-    );
-    const viewerLikeScores = state.viewerLikeScores.filter(
-      (score) => score.sessionId === sessionId,
-    );
-    const viewers = getCurrentViewerList(
-      state.viewerPresence,
-      viewerLikeScores,
+    const temporarySnapshot = this.#getTemporaryViewerSnapshot(
       sessionId,
       isAdmin,
-      state.dashboardViewerPresence,
     );
     return {
       persistenceMode: this.persistenceMode,
       messages: messages.slice(-100),
       hasOlderMessages: messages.length > 100,
       reactions: reactions.slice(-100),
-      likeCount: getViewerLikeTotal(viewerLikeScores, sessionId),
+      likeCount: temporarySnapshot.likeCount,
       roseCount: reactions.filter((reaction) => reaction.emoji === "🌹").length,
       activityEvents: this.#readLiveActivityEvents(sessionId),
-      viewerCount,
-      viewers,
+      viewerCount: temporarySnapshot.viewerCount,
+      viewers: temporarySnapshot.viewers,
       followerCount: null,
       claims: isAdmin
         ? state.claims
@@ -305,116 +355,46 @@ export class SharedLiveOperationsStore {
     assertUuid(customerId, "A recognized customer is required.");
     assertUuid(clientId, "A valid live-room client ID is required.");
     assertDisplayName(customerName);
-    if (this.isConfigured) {
-      const result = await this.#client.request(
-        "POST",
-        "rpc/heartbeat_live_room_viewer",
-        {
-          body: {
-            p_session_id: sessionId,
-            p_customer_id: customerId,
-            p_client_id: clientId,
-          },
-        },
-      );
-      return readPresenceResult(result);
-    }
-
-    return this.#mutate((state) => {
-      const before = countCurrentViewers(state.viewerPresence, sessionId);
-      const now = new Date().toISOString();
-      state.viewerPresence = state.viewerPresence.filter(
-        (presence) => Date.now() - Date.parse(presence.lastSeenAt) < 45_000,
-      );
-      const existing = state.viewerPresence.find(
-        (presence) =>
-          presence.sessionId === sessionId &&
-          presence.customerId === customerId &&
-          presence.clientId === clientId,
-      );
-      if (existing) {
-        existing.lastSeenAt = now;
-        existing.customerName = customerName.trim();
-      } else {
-        state.viewerPresence.push({
-          sessionId,
-          customerId,
-          clientId,
-          customerName: customerName.trim(),
-          firstSeenAt: now,
-          lastSeenAt: now,
-        });
-      }
-      const viewerCount = countCurrentViewers(state.viewerPresence, sessionId);
-      return { changed: viewerCount !== before };
+    const before = this.#getViewerCount(sessionId);
+    const now = new Date().toISOString();
+    const presenceKey = JSON.stringify([sessionId, customerId, clientId]);
+    const existing = this.#viewerPresence.get(presenceKey);
+    this.#viewerPresence.set(presenceKey, {
+      sessionId,
+      customerId,
+      clientId,
+      customerName: customerName.trim(),
+      firstSeenAt: existing?.firstSeenAt ?? now,
+      lastSeenAt: now,
     });
+    return { changed: this.#getViewerCount(sessionId) !== before };
   }
 
   async hasActiveViewerPresence(sessionId, customerId, clientId) {
     assertUuid(sessionId, "A valid live-session ID is required.");
     assertUuid(customerId, "A recognized customer is required.");
     assertUuid(clientId, "A valid live-room client ID is required.");
-    const activeSince = new Date(Date.now() - 45_000).toISOString();
-    if (this.isConfigured) {
-      const rows = await this.#client.request("GET", "live_room_viewer_presence", {
-        query: {
-          session_id: `eq.${sessionId}`,
-          customer_id: `eq.${customerId}`,
-          client_id: `eq.${clientId}`,
-          last_seen_at: `gt.${activeSince}`,
-          select: "session_id",
-          limit: "1",
-        },
-      });
-      if (!Array.isArray(rows)) {
-        throw new Error("The live-room viewer presence lookup was invalid.");
-      }
-      return rows.length > 0;
+    const presenceKey = JSON.stringify([sessionId, customerId, clientId]);
+    const presence = this.#viewerPresence.get(presenceKey);
+    if (!presence) {
+      return false;
     }
-
-    const activeSinceMs = Date.parse(activeSince);
-    const state = await this.#readState();
-    return state.viewerPresence.some(
-      (presence) =>
-        presence.sessionId === sessionId &&
-        presence.customerId === customerId &&
-        presence.clientId === clientId &&
-        Date.parse(presence.lastSeenAt) > activeSinceMs,
-    );
+    if (Date.now() - Date.parse(presence.lastSeenAt) >= viewerPresenceTtlMs) {
+      this.#viewerPresence.delete(presenceKey);
+      return false;
+    }
+    return true;
   }
 
   async leaveViewer(sessionId, customerId, clientId) {
     assertUuid(sessionId, "A valid live-session ID is required.");
     assertUuid(customerId, "A recognized customer is required.");
     assertUuid(clientId, "A valid live-room client ID is required.");
-    if (this.isConfigured) {
-      const result = await this.#client.request(
-        "POST",
-        "rpc/leave_live_room_viewer",
-        {
-          body: {
-            p_session_id: sessionId,
-            p_customer_id: customerId,
-            p_client_id: clientId,
-          },
-        },
-      );
-      return readPresenceResult(result);
-    }
-
-    return this.#mutate((state) => {
-      const before = countCurrentViewers(state.viewerPresence, sessionId);
-      state.viewerPresence = state.viewerPresence.filter(
-        (presence) =>
-          !(
-            presence.sessionId === sessionId &&
-            presence.customerId === customerId &&
-            presence.clientId === clientId
-          ),
-      );
-      const viewerCount = countCurrentViewers(state.viewerPresence, sessionId);
-      return { changed: viewerCount !== before };
-    });
+    const before = this.#getViewerCount(sessionId);
+    this.#viewerPresence.delete(
+      JSON.stringify([sessionId, customerId, clientId]),
+    );
+    return { changed: this.#getViewerCount(sessionId) !== before };
   }
 
   async heartbeatDashboardViewer(
@@ -429,59 +409,28 @@ export class SharedLiveOperationsStore {
     assertActorIdentity(actorIdentity);
     assertUuid(clientId, "A valid live-room client ID is required.");
     assertDisplayName(displayName);
-    if (this.isConfigured) {
-      const result = await this.#client.request(
-        "POST",
-        "rpc/heartbeat_live_room_dashboard_viewer",
-        {
-          body: {
-            p_session_id: sessionId,
-            p_actor_role: actorRole,
-            p_actor_identity: actorIdentity.trim(),
-            p_client_id: clientId,
-            p_display_name: displayName.trim(),
-          },
-        },
-      );
-      return readPresenceResult(result);
-    }
-
-    return this.#mutate((state) => {
-      const before = countCurrentDashboardViewers(
-        state.dashboardViewerPresence,
-        sessionId,
-      );
-      const now = new Date().toISOString();
-      state.dashboardViewerPresence = state.dashboardViewerPresence.filter(
-        (presence) => Date.now() - Date.parse(presence.lastSeenAt) < 45_000,
-      );
-      const existing = state.dashboardViewerPresence.find(
-        (presence) =>
-          presence.sessionId === sessionId &&
-          presence.actorRole === actorRole &&
-          presence.actorIdentity === actorIdentity.trim() &&
-          presence.clientId === clientId,
-      );
-      if (existing) {
-        existing.displayName = displayName.trim();
-        existing.lastSeenAt = now;
-      } else {
-        state.dashboardViewerPresence.push({
-          sessionId,
-          actorRole,
-          actorIdentity: actorIdentity.trim(),
-          clientId,
-          displayName: displayName.trim(),
-          joinedAt: now,
-          lastSeenAt: now,
-        });
-      }
-      const after = countCurrentDashboardViewers(
-        state.dashboardViewerPresence,
-        sessionId,
-      );
-      return { changed: after !== before };
+    const identity = actorIdentity.trim();
+    const before = this.#hasDashboardViewer(sessionId, actorRole, identity);
+    const now = new Date().toISOString();
+    const presenceKey = JSON.stringify([
+      sessionId,
+      actorRole,
+      identity,
+      clientId,
+    ]);
+    const existing = this.#dashboardViewerPresence.get(presenceKey);
+    this.#dashboardViewerPresence.set(presenceKey, {
+      sessionId,
+      actorRole,
+      actorIdentity: identity,
+      clientId,
+      displayName: displayName.trim(),
+      joinedAt: existing?.joinedAt ?? now,
+      lastSeenAt: now,
     });
+    return {
+      changed: this.#hasDashboardViewer(sessionId, actorRole, identity) !== before,
+    };
   }
 
   async leaveDashboardViewer(
@@ -494,42 +443,14 @@ export class SharedLiveOperationsStore {
     assertAdminRole(actorRole);
     assertActorIdentity(actorIdentity);
     assertUuid(clientId, "A valid live-room client ID is required.");
-    if (this.isConfigured) {
-      const result = await this.#client.request(
-        "POST",
-        "rpc/leave_live_room_dashboard_viewer",
-        {
-          body: {
-            p_session_id: sessionId,
-            p_actor_role: actorRole,
-            p_actor_identity: actorIdentity.trim(),
-            p_client_id: clientId,
-          },
-        },
-      );
-      return readPresenceResult(result);
-    }
-
-    return this.#mutate((state) => {
-      const before = countCurrentDashboardViewers(
-        state.dashboardViewerPresence,
-        sessionId,
-      );
-      state.dashboardViewerPresence = state.dashboardViewerPresence.filter(
-        (presence) =>
-          !(
-            presence.sessionId === sessionId &&
-            presence.actorRole === actorRole &&
-            presence.actorIdentity === actorIdentity.trim() &&
-            presence.clientId === clientId
-          ),
-      );
-      const after = countCurrentDashboardViewers(
-        state.dashboardViewerPresence,
-        sessionId,
-      );
-      return { changed: after !== before };
-    });
+    const identity = actorIdentity.trim();
+    const before = this.#hasDashboardViewer(sessionId, actorRole, identity);
+    this.#dashboardViewerPresence.delete(
+      JSON.stringify([sessionId, actorRole, identity, clientId]),
+    );
+    return {
+      changed: this.#hasDashboardViewer(sessionId, actorRole, identity) !== before,
+    };
   }
 
   async getMessagePage(
@@ -1531,6 +1452,22 @@ export class SharedLiveOperationsStore {
     });
   }
 
+  async #getCoalescedSupabaseSnapshot(sessionId, isAdmin) {
+    const key = JSON.stringify([sessionId, isAdmin]);
+    let pending = this.#snapshotReadsInFlight.get(key);
+    if (!pending) {
+      pending = this.#getSupabaseSnapshot(sessionId, isAdmin);
+      this.#snapshotReadsInFlight.set(key, pending);
+    }
+    try {
+      return structuredClone(await pending);
+    } finally {
+      if (this.#snapshotReadsInFlight.get(key) === pending) {
+        this.#snapshotReadsInFlight.delete(key);
+      }
+    }
+  }
+
   async #getSupabaseSnapshot(sessionId, isAdmin) {
     const settingsPromise = this.#client.request("GET", "business_settings", {
       query: {
@@ -1616,16 +1553,6 @@ export class SharedLiveOperationsStore {
           includeCount: true,
         })
       : Promise.resolve({ data: [], total: 0 });
-    const viewerCountPromise = sessionId
-      ? this.#client.request("POST", "rpc/get_live_room_summary", {
-          body: { p_session_id: sessionId },
-        })
-      : Promise.resolve({ viewerCount: 0, likeCount: 0 });
-    const viewersPromise = sessionId
-      ? this.#client.request("POST", "rpc/get_live_room_viewers", {
-          body: { p_session_id: sessionId },
-        })
-      : Promise.resolve([]);
     const followStatePromise = this.#client.request(
       "POST",
       "rpc/get_daavi_follow_state",
@@ -1670,8 +1597,6 @@ export class SharedLiveOperationsStore {
       messageRows,
       reactionRows,
       roseCountResult,
-      summaryResult,
-      viewersResult,
       followStateResult,
       claimRows,
       historyRows,
@@ -1684,14 +1609,15 @@ export class SharedLiveOperationsStore {
       messagesPromise,
       reactionsPromise,
       roseCountPromise,
-      viewerCountPromise,
-      viewersPromise,
       followStatePromise,
       claimsPromise,
       historyPromise,
       auditPromise,
     ]);
-    const liveRoomSummary = readLiveRoomSummary(summaryResult);
+    const temporarySnapshot = this.#getTemporaryViewerSnapshot(
+      sessionId,
+      isAdmin,
+    );
     assertRows(settingsRows, "business settings", 1);
     const claims = assertRows(claimRows, "live claims").map(readDbClaim);
     let claimStatusHistoryAvailable = true;
@@ -1741,11 +1667,11 @@ export class SharedLiveOperationsStore {
       reactions: assertRows(reactionRows, "live reactions")
         .map(readDbReaction)
         .reverse(),
-      likeCount: liveRoomSummary.likeCount,
+      likeCount: temporarySnapshot.likeCount,
       roseCount: roseCountResult.total,
       activityEvents: this.#readLiveActivityEvents(sessionId),
-      viewerCount: liveRoomSummary.viewerCount,
-      viewers: readLiveRoomViewers(viewersResult, { includeCustomerIds: isAdmin }),
+      viewerCount: temporarySnapshot.viewerCount,
+      viewers: temporarySnapshot.viewers,
       followerCount: readFollowerCount(followStateResult),
       claims,
       claimStatusHistoryAvailable,
@@ -1793,8 +1719,6 @@ export class SharedLiveOperationsStore {
         !Array.isArray(state.claims) ||
         !Array.isArray(state.messageRequests ?? []) ||
         !Array.isArray(state.claimStatusHistory ?? []) ||
-        (state.viewerPresence !== undefined &&
-          !Array.isArray(state.viewerPresence)) ||
         !Array.isArray(state.announcements) ||
         (state.customerModeration !== undefined &&
           !Array.isArray(state.customerModeration)) ||
@@ -1808,6 +1732,10 @@ export class SharedLiveOperationsStore {
       ) {
         throw new Error("The local live-operations store is invalid.");
       }
+      delete state.viewerPresence;
+      delete state.dashboardViewerPresence;
+      delete state.viewerLikeScores;
+      delete state.viewerLikeBatches;
       const emptyState = createEmptyState();
       return {
         ...emptyState,
@@ -1840,51 +1768,6 @@ export class SharedLiveOperationsStore {
               : "top-center",
         })),
         sessionOverlays: state.sessionOverlays ?? [],
-      viewerPresence: (state.viewerPresence ?? []).filter(
-          (presence) =>
-            presence &&
-            typeof presence.sessionId === "string" &&
-            typeof presence.customerId === "string" &&
-            typeof presence.clientId === "string" &&
-            typeof presence.lastSeenAt === "string" &&
-            !Number.isNaN(Date.parse(presence.lastSeenAt)),
-        ).map((presence) => ({
-          ...presence,
-          customerName:
-            typeof presence.customerName === "string"
-              ? presence.customerName.slice(0, 80)
-              : null,
-          firstSeenAt:
-            typeof presence.firstSeenAt === "string" &&
-            !Number.isNaN(Date.parse(presence.firstSeenAt))
-              ? presence.firstSeenAt
-              : presence.lastSeenAt,
-        })),
-        dashboardViewerPresence: (state.dashboardViewerPresence ?? [])
-          .filter(
-            (presence) =>
-              presence &&
-              typeof presence.sessionId === "string" &&
-              adminRoles.has(presence.actorRole) &&
-              typeof presence.actorIdentity === "string" &&
-              typeof presence.clientId === "string" &&
-              typeof presence.displayName === "string" &&
-              typeof presence.joinedAt === "string" &&
-              !Number.isNaN(Date.parse(presence.joinedAt)) &&
-              typeof presence.lastSeenAt === "string" &&
-              !Number.isNaN(Date.parse(presence.lastSeenAt)),
-          )
-          .map((presence) => ({
-            ...presence,
-            actorIdentity: presence.actorIdentity.slice(0, 120),
-            displayName: presence.displayName.slice(0, 80),
-          })),
-        viewerLikeScores: (state.viewerLikeScores ?? []).map(
-          readLocalViewerLikeScore,
-        ),
-        viewerLikeBatches: (state.viewerLikeBatches ?? []).map(
-          readLocalViewerLikeBatch,
-        ),
         customerModeration: (state.customerModeration ?? []).map(
           readCustomerModeration,
         ),
@@ -1959,10 +1842,6 @@ function createEmptyState() {
     claimStatusHistory: [],
     announcements: [],
     sessionOverlays: [],
-    viewerPresence: [],
-    dashboardViewerPresence: [],
-    viewerLikeScores: [],
-    viewerLikeBatches: [],
     customerModeration: [],
     businessSettings: {
       mobileMoneyNumber: "",
@@ -2083,7 +1962,7 @@ function countCurrentViewers(presence, sessionId, dashboardPresence = []) {
   for (const record of presence) {
     if (
       record.sessionId === sessionId &&
-      now - Date.parse(record.lastSeenAt) < 45_000
+      now - Date.parse(record.lastSeenAt) < viewerPresenceTtlMs
     ) {
       activeCustomers.add(record.customerId);
     }
@@ -2092,7 +1971,7 @@ function countCurrentViewers(presence, sessionId, dashboardPresence = []) {
     (record) =>
       record.sessionId === sessionId &&
       record.actorRole === "business-owner" &&
-      now - Date.parse(record.lastSeenAt) < 45_000,
+      now - Date.parse(record.lastSeenAt) < viewerPresenceTtlMs,
   );
   return activeCustomers.size + Number(activeOwner);
 }
@@ -2101,20 +1980,6 @@ function getViewerLikeTotal(scores, sessionId) {
   return scores
     .filter((score) => score.sessionId === sessionId)
     .reduce((total, score) => total + score.likeCount, 0);
-}
-
-function countCurrentDashboardViewers(presence, sessionId) {
-  const active = new Set();
-  const now = Date.now();
-  for (const record of presence) {
-    if (
-      record.sessionId === sessionId &&
-      now - Date.parse(record.lastSeenAt) < 45_000
-    ) {
-      active.add(`${record.actorRole}:${record.actorIdentity}`);
-    }
-  }
-  return active.size;
 }
 
 function getCurrentViewerList(
@@ -2129,7 +1994,7 @@ function getCurrentViewerList(
   for (const viewer of presence) {
     if (
       viewer.sessionId !== sessionId ||
-      now - Date.parse(viewer.lastSeenAt) >= 45_000 ||
+      now - Date.parse(viewer.lastSeenAt) >= viewerPresenceTtlMs ||
       typeof viewer.customerName !== "string" ||
       !viewer.customerName.trim()
     ) {
@@ -2157,7 +2022,7 @@ function getCurrentViewerList(
   for (const viewer of dashboardPresence) {
     if (
       viewer.sessionId !== sessionId ||
-      now - Date.parse(viewer.lastSeenAt) >= 45_000
+      now - Date.parse(viewer.lastSeenAt) >= viewerPresenceTtlMs
     ) {
       continue;
     }
@@ -2195,8 +2060,7 @@ function getCurrentViewerList(
         right.likeCount - left.likeCount ||
         Date.parse(left.joinedAt) - Date.parse(right.joinedAt) ||
         left.displayName.localeCompare(right.displayName),
-    )
-    .slice(0, 100);
+    );
 
   return ranked.map(
     ({
@@ -2216,171 +2080,6 @@ function getCurrentViewerList(
       ...(includeCustomerIds ? { customerId } : {}),
     }),
   );
-}
-
-function readLiveRoomViewers(value, { includeCustomerIds = false } = {}) {
-  if (!Array.isArray(value)) {
-    throw new Error("Supabase returned an invalid live-room viewer list.");
-  }
-  return value.map((viewer) => {
-    if (
-      !viewer ||
-      !Number.isSafeInteger(viewer.rank) ||
-      viewer.rank < 1 ||
-      typeof viewer.displayName !== "string" ||
-      viewer.displayName.trim().length < 1 ||
-      viewer.displayName.length > 80 ||
-      (viewer.actorRole !== undefined &&
-        !["customer", "business-owner", "developer"].includes(
-          viewer.actorRole,
-        )) ||
-      (viewer.likeCount !== undefined &&
-        (!Number.isSafeInteger(viewer.likeCount) || viewer.likeCount < 0)) ||
-      typeof viewer.joinedAt !== "string" ||
-      typeof viewer.lastSeenAt !== "string" ||
-      Number.isNaN(Date.parse(viewer.joinedAt)) ||
-      Number.isNaN(Date.parse(viewer.lastSeenAt)) ||
-      (includeCustomerIds &&
-        viewer.customerId !== undefined &&
-        viewer.customerId !== null &&
-        (typeof viewer.customerId !== "string" ||
-          !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
-            viewer.customerId,
-          )))
-    ) {
-      throw new Error("Supabase returned an invalid live-room viewer record.");
-    }
-    return {
-      rank: viewer.rank,
-      actorRole: viewer.actorRole ?? "customer",
-      displayName: viewer.displayName.trim(),
-      likeCount: viewer.likeCount ?? 0,
-      joinedAt: viewer.joinedAt,
-      lastSeenAt: viewer.lastSeenAt,
-      ...(includeCustomerIds && typeof viewer.customerId === "string"
-        ? { customerId: viewer.customerId }
-        : {}),
-    };
-  });
-}
-
-function readPresenceResult(value) {
-  if (
-    !value ||
-    typeof value.changed !== "boolean"
-  ) {
-    throw new Error("Supabase returned an invalid live-room presence result.");
-  }
-  return { changed: value.changed };
-}
-
-function readCount(value, label) {
-  const count = typeof value === "number" ? value : value?.count;
-  if (!Number.isSafeInteger(count) || count < 0) {
-    throw new Error(`Supabase returned an invalid ${label}.`);
-  }
-  return count;
-}
-
-function readLocalViewerLikeScore(value) {
-  if (
-    !value ||
-    typeof value !== "object" ||
-    typeof value.sessionId !== "string" ||
-    !validRoles.has(value.actorRole) ||
-    typeof value.actorIdentity !== "string" ||
-    value.actorIdentity.trim().length < 1 ||
-    value.actorIdentity.length > 120 ||
-    !(
-      value.customerId === null ||
-      (typeof value.customerId === "string" &&
-        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
-          value.customerId,
-        ))
-    ) ||
-    typeof value.displayName !== "string" ||
-    value.displayName.trim().length < 1 ||
-    value.displayName.length > 80 ||
-    !Number.isSafeInteger(value.likeCount) ||
-    value.likeCount < 1 ||
-    typeof value.lastLikedAt !== "string" ||
-    Number.isNaN(Date.parse(value.lastLikedAt))
-  ) {
-    throw new Error("The local live-operations like score is invalid.");
-  }
-  return value;
-}
-
-function readLocalViewerLikeBatch(value) {
-  if (
-    !value ||
-    typeof value !== "object" ||
-    typeof value.sessionId !== "string" ||
-    typeof value.requestId !== "string" ||
-    !validRoles.has(value.actorRole) ||
-    typeof value.actorIdentity !== "string" ||
-    value.actorIdentity.trim().length < 1 ||
-    value.actorIdentity.length > 120 ||
-    !Number.isSafeInteger(value.count) ||
-    value.count < 1 ||
-    value.count > 50 ||
-    !value.activityEvent ||
-    typeof value.activityEvent !== "object" ||
-    value.activityEvent.id !== value.requestId ||
-    value.activityEvent.sessionId !== value.sessionId ||
-    value.activityEvent.type !== "like" ||
-    typeof value.activityEvent.displayName !== "string" ||
-    typeof value.activityEvent.createdAt !== "string" ||
-    Number.isNaN(Date.parse(value.activityEvent.createdAt)) ||
-    value.activityEvent.requestId !== value.requestId
-  ) {
-    throw new Error("The local live-operations like batch is invalid.");
-  }
-  return value;
-}
-
-function readLiveRoomSummary(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Supabase returned an invalid live-room summary.");
-  }
-  return {
-    viewerCount: readCount(value.viewerCount, "viewer count"),
-    likeCount: readCount(value.likeCount, "live like count"),
-  };
-}
-
-function readLiveLikeResult(value, sessionId, requestId) {
-  if (
-    !value ||
-    typeof value !== "object" ||
-    Array.isArray(value) ||
-    !Number.isSafeInteger(value.likeCount) ||
-    value.likeCount < 0 ||
-    !Number.isSafeInteger(value.actorLikeCount) ||
-    value.actorLikeCount < 0 ||
-    !value.activityEvent ||
-    typeof value.activityEvent !== "object" ||
-    value.activityEvent.id !== requestId ||
-    value.activityEvent.sessionId !== sessionId ||
-    value.activityEvent.type !== "like" ||
-    typeof value.activityEvent.displayName !== "string" ||
-    typeof value.activityEvent.createdAt !== "string" ||
-    Number.isNaN(Date.parse(value.activityEvent.createdAt)) ||
-    value.activityEvent.requestId !== requestId
-  ) {
-    throw new Error("Supabase returned an invalid live-like batch result.");
-  }
-  return {
-    likeCount: value.likeCount,
-    activityEvent: {
-      id: value.activityEvent.id,
-      sessionId: value.activityEvent.sessionId,
-      type: "like",
-      displayName: value.activityEvent.displayName.trim(),
-      createdAt: value.activityEvent.createdAt,
-      requestId: value.activityEvent.requestId,
-    },
-  };
 }
 
 function readFollowerCount(value) {

@@ -3,7 +3,7 @@
   "name": "Premium Collections",
   "short_name": "Premium Collections",
   "description": "Join Premium Collections live fashion shopping sessions.",
-  "start_url": "/",
+  "start_url": "/live",
   "scope": "/",
   "handle_links": "preferred",
   "launch_handler": {

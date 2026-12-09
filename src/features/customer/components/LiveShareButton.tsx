@@ -9,7 +9,7 @@ import {
   Send,
   X,
 } from "lucide-react";
-import { buildLiveRoomUrl } from "../liveRoomLinks";
+import { buildLiveInvitationUrl } from "../liveRoomLinks";
 import shareReferenceImage from "../../../assets/reference-share-icon.png";
 import { Button } from "../../../components/ui/Button";
 
@@ -23,7 +23,7 @@ export function LiveShareButton({ videoId }: LiveShareButtonProps) {
   const [feedback, setFeedback] = useState("");
   const [isOpen, setIsOpen] = useState(false);
 
-  const liveUrl = videoId ? buildLiveRoomUrl(videoId) : "";
+  const liveUrl = videoId ? buildLiveInvitationUrl() : "";
   const shareMessage = "Join Premium Collections Live Shopping now.";
   const encodedShareText = encodeURIComponent(`${shareMessage} ${liveUrl}`);
   const facebookMessengerUrl = `fb-messenger://share?link=${encodeURIComponent(liveUrl)}`;
@@ -69,6 +69,7 @@ export function LiveShareButton({ videoId }: LiveShareButtonProps) {
           src={shareReferenceImage}
           width="26"
         />
+        <span className="live-action-label">Share</span>
       </Button>
       {isOpen && videoId
         ? createPortal(

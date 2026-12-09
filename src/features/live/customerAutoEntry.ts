@@ -7,7 +7,6 @@ type CustomerAutoEntryOptions = {
   session: SharedLiveSession | null;
   notificationTarget?: CustomerNotificationTarget | null;
   customerId: string | null;
-  lastAutoJoinedSessionId: string | null;
   isCustomerRoute: boolean;
   shouldShowInstallLanding: boolean;
   isEditingCustomerName: boolean;
@@ -77,7 +76,6 @@ export function getCustomerAutoEntrySessionId({
   session,
   notificationTarget = null,
   customerId,
-  lastAutoJoinedSessionId,
   isCustomerRoute,
   shouldShowInstallLanding,
   isEditingCustomerName,
@@ -94,7 +92,6 @@ export function getCustomerAutoEntrySessionId({
     !session ||
     session.status !== "live" ||
     !session.sessionId ||
-    session.sessionId === lastAutoJoinedSessionId ||
     (notificationTarget !== null &&
       (notificationTarget.invalid ||
         (notificationTarget.sessionId !== null &&

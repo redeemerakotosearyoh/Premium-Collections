@@ -6125,7 +6125,8 @@ button.live-room-profile__likes:disabled {
 
 .live-comments-overlay {
   display: flex;
-  max-height: min(48%, 26rem);
+  min-height: 0;
+  max-height: min(65%, 26rem);
   flex: 0 1 auto;
   flex-direction: column;
   gap: 0.4rem;
@@ -6135,7 +6136,7 @@ button.live-room-profile__likes:disabled {
 .live-comments-feed {
   order: 1;
   flex: 0 1 auto;
-  min-height: 2rem;
+  min-height: 0;
   max-height: min(26svh, 10rem);
 }
 
@@ -6193,8 +6194,10 @@ button.live-room-profile__likes:disabled {
   right: auto;
   bottom: auto;
   display: flex;
-  align-items: center;
-  gap: 0.3rem;
+  flex: 0 0 auto;
+  align-items: stretch;
+  flex-direction: column;
+  gap: 0.4rem;
   order: 3;
   width: 100%;
   min-height: 0;
@@ -6203,9 +6206,33 @@ button.live-room-profile__likes:disabled {
 
 .live-interaction-row > .live-comment-composer {
   display: block;
-  flex: 1 1 0;
+  flex: 0 0 auto;
+  order: 0;
+  width: 100%;
+  min-width: 0;
+}
+
+.live-interaction-row > .live-interaction-bar {
+  display: grid;
+  flex: 0 0 auto;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   order: 1;
-  width: auto;
+  width: 100%;
+  max-width: 100%;
+}
+
+.live-interaction-bar > .live-action-button,
+.live-interaction-bar > .live-share-control {
+  width: 100%;
+  min-width: 0;
+}
+
+.live-interaction-bar > .live-share-control {
+  display: block;
+}
+
+.live-interaction-bar > .live-share-control > .live-share-control__button {
+  width: 100%;
   min-width: 0;
 }
 
@@ -6859,6 +6886,124 @@ button.live-room-profile__likes:disabled {
   }
 }
 
+.live-contact-details {
+  position: absolute;
+  z-index: 31;
+  top: calc(env(safe-area-inset-top, 0px) + 3.2rem);
+  right: max(0.65rem, env(safe-area-inset-right, 0px));
+  display: flex;
+  max-width: calc(100% - 1.3rem);
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.22rem;
+  pointer-events: none;
+}
+
+.customer-welcome-page {
+  position: relative;
+}
+
+.live-contact-details--welcome {
+  top: max(4.5rem, calc(env(safe-area-inset-top, 0px) + 1rem));
+  right: max(0.65rem, env(safe-area-inset-right, 0px));
+  z-index: 20;
+}
+
+.live-contact-details__item {
+  display: inline-flex;
+  min-width: 0;
+  min-height: 2rem;
+  align-items: center;
+  gap: 0.3rem;
+  border: 1px solid rgb(255 255 255 / 22%);
+  border-radius: 999px;
+  background: rgb(12 14 16 / 66%);
+  padding: 0.25rem 0.45rem;
+  color: #fff;
+  box-shadow: 0 3px 12px rgb(0 0 0 / 22%);
+  backdrop-filter: blur(8px);
+  font-size: 0.67rem;
+  line-height: 1;
+  text-decoration: none;
+  white-space: nowrap;
+  pointer-events: auto;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 140ms ease;
+}
+
+.live-contact-details__item:hover {
+  border-color: rgb(255 255 255 / 42%);
+  background: rgb(12 14 16 / 82%);
+}
+
+.live-contact-details__item:active {
+  transform: scale(0.98);
+}
+
+.live-contact-details__item:focus-visible {
+  outline: 2px solid #b8e65c;
+  outline-offset: 2px;
+}
+
+.live-contact-details__whatsapp > svg {
+  flex: none;
+  color: #25d366;
+}
+
+.live-contact-details__momo > svg:first-child {
+  flex: none;
+  color: #b8e65c;
+}
+
+.live-contact-details__momo > svg:last-child {
+  flex: none;
+  color: rgb(255 255 255 / 64%);
+}
+
+.live-contact-details__label {
+  color: rgb(255 255 255 / 78%);
+  font-size: 0.6rem;
+  font-weight: 650;
+}
+
+.live-contact-details__number {
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  letter-spacing: 0.015em;
+}
+
+.live-contact-details__status {
+  max-width: min(13rem, calc(100vw - 1.3rem));
+  border: 1px solid rgb(184 230 92 / 34%);
+  border-radius: 999px;
+  background: rgb(12 14 16 / 78%);
+  padding: 0.25rem 0.45rem;
+  color: #e8f5d1;
+  box-shadow: 0 3px 12px rgb(0 0 0 / 20%);
+  backdrop-filter: blur(8px);
+  font-size: 0.62rem;
+  line-height: 1.15;
+  pointer-events: auto;
+}
+
+@media (max-width: 360px) {
+  .live-contact-details {
+    right: max(0.5rem, env(safe-area-inset-right, 0px));
+    gap: 0.18rem;
+  }
+
+  .live-contact-details__item {
+    min-height: 1.9rem;
+    gap: 0.24rem;
+    padding-inline: 0.38rem;
+    font-size: 0.64rem;
+  }
+}
+
 .customer-install-landing {
   --install-landing-yellow: #e4b721;
   position: relative;
@@ -7455,8 +7600,16 @@ button.live-room-profile__likes:disabled {
 }
 
 .live-interaction-bar {
-  column-gap: 0.625rem;
+  column-gap: clamp(0.125rem, 1vw, 0.625rem);
   row-gap: 0.5rem;
+  container-type: inline-size;
+}
+
+@container (max-width: 15rem) {
+  .live-interaction-bar button .live-action-label,
+  .live-share-control__button .live-action-label {
+    display: none;
+  }
 }
 
 .live-like-guidance-anchor {
@@ -7512,4 +7665,86 @@ button.live-room-profile__likes:disabled {
 .live-like-guidance__dismiss:focus-visible {
   outline: 2px solid #171717;
   outline-offset: 2px;
+}
+
+/* Keep the comment composer and live actions together at every viewport size. */
+.live-interaction-row {
+  position: relative;
+  right: auto;
+  bottom: auto;
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 0.3rem;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.live-interaction-row > .live-comment-composer {
+  order: 0;
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+}
+
+.live-interaction-row > .live-interaction-bar {
+  display: flex;
+  order: 1;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  gap: 0.15rem;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  container-type: normal;
+}
+
+.live-interaction-bar > .live-action-button,
+.live-interaction-bar > .live-share-control {
+  flex: 0 0 2.6rem;
+  width: 2.6rem;
+  min-width: 2.6rem;
+}
+
+.live-interaction-bar > .live-action-button {
+  padding-inline: 0.15rem;
+}
+
+.live-interaction-bar > .live-share-control {
+  display: block;
+}
+
+.live-interaction-bar > .live-share-control > .live-share-control__button {
+  width: 100%;
+  min-width: 0;
+}
+
+.live-interaction-row > .live-comment-composer input {
+  min-width: 0;
+}
+
+@media (max-width: 360px) {
+  .live-interaction-row {
+    gap: 0.2rem;
+  }
+
+  .live-interaction-row > .live-interaction-bar {
+    gap: 0.08rem;
+  }
+
+  .live-interaction-bar > .live-action-button,
+  .live-interaction-bar > .live-share-control {
+    flex-basis: 2.1rem;
+    width: 2.1rem;
+    min-width: 2.1rem;
+  }
+
+  .live-interaction-bar button .live-action-label,
+  .live-share-control__button .live-action-label {
+    display: none;
+  }
 }

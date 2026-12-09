@@ -160,6 +160,9 @@ export default function App() {
   const navigate = useCallback((path: string, replace = false) => {
     const destination = new URL(path, window.location.origin);
     const destinationRoute = getRouteKey(destination);
+    if (destinationRoute !== getCurrentRoute()) {
+      setJoinedLiveSessionId(null);
+    }
     setConnectNavigationPending(destination.pathname === "/live/connect");
     if (
       isDeveloperDashboardPath(destination.pathname) &&
@@ -253,6 +256,7 @@ export default function App() {
 
   useEffect(() => {
     const handlePopState = () => {
+      setJoinedLiveSessionId(null);
       const currentRoute = getCurrentRoute();
       const previousIndex = routeHistory.current.lastIndexOf(currentRoute);
       if (previousIndex >= 0) {
@@ -423,12 +427,17 @@ export default function App() {
     isDeveloperLogin || isDeveloperRoot || isDeveloperDashboardRoute;
   const isCustomerRoute =
     !isBusinessRoute && !isDeveloperRoute && !isAdminLiveRoute;
+  const customerNotificationTarget = useMemo(
+    () => getCustomerNotificationTarget(pathname, routeSearch),
+    [pathname, routeSearch],
+  );
   const shouldShowInstallLanding =
     isCustomerRoute &&
-    pathname === "/" &&
     !pwa.isInstalled &&
     !hasContinuedFromInstallLanding &&
-    (!savedCustomerEntry.ok || !savedCustomerEntry.details);
+    (customerNotificationTarget !== null ||
+      (pathname === "/" &&
+        (!savedCustomerEntry.ok || !savedCustomerEntry.details)));
   const currentLiveSession = liveSession.session;
   const activeSessionUsesConnectedVideo =
     canCustomerEnterLiveSession(currentLiveSession);
@@ -462,10 +471,6 @@ export default function App() {
     : customerHasActiveSession || isAdminLiveRoomRoute
       ? "#050505"
       : "#fafaf9";
-  const customerNotificationTarget = useMemo(
-    () => getCustomerNotificationTarget(pathname, routeSearch),
-    [pathname, routeSearch],
-  );
   const customerNotificationIsStale = isCustomerNotificationTargetStale(
     customerNotificationTarget,
     currentLiveSession,
@@ -476,7 +481,6 @@ export default function App() {
     session: currentLiveSession,
     notificationTarget: customerNotificationTarget,
     customerId: customerIdentity?.customerId ?? null,
-    lastAutoJoinedSessionId: null,
     isCustomerRoute,
     shouldShowInstallLanding,
     isEditingCustomerName,
@@ -956,6 +960,8 @@ export default function App() {
   if (shouldShowInstallLanding) {
     return (
       <CustomerInstallLandingPage
+        continueHref={`${pathname}${routeSearch}`}
+        isLiveInvitation={customerNotificationTarget !== null}
         onContinue={() => {
           rememberInstallLandingContinuation();
           setHasContinuedFromInstallLanding(true);
@@ -985,10 +991,15 @@ export default function App() {
       notificationNotice={
         customerNotificationIsStale
           ? "This live invitation is no longer current. Stay here to see when the next session is ready."
-          : null
+          : liveSession.error
       }
       waitingState={
-        isCustomerWaitingForVideo
+        liveSession.error ||
+        currentLiveSession?.playbackStatus === "error" ||
+        currentLiveSession?.playbackStatus === "unavailable" ||
+        currentLiveSession?.playbackStatus === "ended"
+          ? "reconnecting"
+          : isCustomerWaitingForVideo
             ? "connecting"
             : liveSession.isLoading
               ? "searching"
@@ -997,6 +1008,9 @@ export default function App() {
                 ? "ended"
                 : "searching"
       }
+      onRetryLive={() => {
+        void refreshLiveSession();
+      }}
       onJoinLive={() => {
         const sessionId = customerInvitationSessionId;
         if (

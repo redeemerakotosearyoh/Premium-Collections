@@ -7,6 +7,7 @@ import type { SharedAnnouncement, SharedLiveViewer } from "./useSharedLiveOperat
 import type { LiveActivitySnapshot } from "./sharedLiveActivity";
 import { SharedLiveActivityOverlay } from "./SharedLiveActivityOverlay";
 import { LiveAudiencePanel } from "../customer/components/LiveAudiencePanel";
+import { LiveContactDetails } from "./LiveContactDetails";
 import {
   LiveVideoOverlay,
   type LiveVideoOverlayMessage,
@@ -61,6 +62,7 @@ export function LiveRoomInfoPanel({
           notation: "compact",
           maximumFractionDigits: 1,
         }).format(likeCount);
+
   const likeCountControl = onLike ? (
     <button
       aria-label={`Like this live. ${likeCount?.toLocaleString() ?? "Count unavailable"} total likes`}
@@ -160,6 +162,8 @@ export function LiveRoomInfoPanel({
           </div>
         )}
       </header>
+
+      <LiveContactDetails />
 
       {likeError && (
         <p className="live-room-like-error" role="alert">

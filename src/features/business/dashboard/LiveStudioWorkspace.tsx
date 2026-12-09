@@ -560,9 +560,6 @@ function ConnectedLiveStudio({
             customerName="Premium Collections"
             identityLabel="Commenting as"
             roseCount={operations.snapshot?.roseCount ?? null}
-            onSendReaction={(emoji) =>
-              operations.sendReaction(emoji).then(() => undefined)
-            }
             shareControl={
               <LiveShareButton
                 videoId={videoId}

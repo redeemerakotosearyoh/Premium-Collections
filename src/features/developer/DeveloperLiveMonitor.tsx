@@ -937,9 +937,6 @@ function DeveloperLiveStudioWorkspace({
             customerName="Developer"
             identityLabel="Commenting as"
             roseCount={operations.snapshot?.roseCount ?? null}
-            onSendReaction={(emoji) =>
-              operations.sendReaction(emoji).then(() => undefined)
-            }
             shareControl={
               <LiveShareButton
                 videoId={videoId}
@@ -1344,11 +1341,11 @@ function CommentsWorkspace({
           <input
             aria-label="Send a comment to the live room"
             className="min-h-11 min-w-0 flex-1 rounded-control border border-border px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-charcoal/20"
-            dir="auto"
+            dir="ltr"
             maxLength={280}
             onChange={(event) => setMessage(event.target.value)}
             placeholder="Write as Developer"
-            style={{ textAlign: "start" }}
+            style={{ textAlign: "left" }}
             value={message}
           />
           <Button disabled={!message.trim() || isSubmitting || isBusy} type="submit">

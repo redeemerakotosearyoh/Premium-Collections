@@ -1749,7 +1749,9 @@ export function createApp({
   });
 
   app.post("/api/live-room/viewer/heartbeat", async (request, response) => {
-    const { claims, customer } = await getLiveActor(request);
+    const { claims, customer } = await getLiveActor(request, {
+      touchLastSeen: false,
+    });
     if (claims || !customer?.id) {
       response.status(401).json({ error: "Recognized customer identity is required to join the viewer count." });
       return;
@@ -1765,7 +1767,6 @@ export function createApp({
       response.status(409).json({ error: "The Premium Collections live room is no longer active." });
       return;
     }
-    let moderation;
     let presence;
     try {
       const hasActivePresence =
@@ -1775,25 +1776,15 @@ export function createApp({
           clientId,
         );
       if (!hasActivePresence) {
-        const customerFacingSession =
-          await getCustomerFacingLiveSession(session);
-        if (customerFacingSession.entryVerification !== "youtube-confirmed") {
-          publishLiveSession(customerFacingSession);
-          response.status(409).json({
-            code: "YOUTUBE_STREAM_NOT_READY",
-            error:
-              "The seller's live video is not ready yet. Please wait and try again.",
-          });
+          const moderation =
+            await getSharedLiveOperationsStore().getCustomerModeration(
+              sessionId,
+              customer.id,
+            );
+        if (moderation.isBlocked) {
+          response.status(403).json({ error: "This customer is blocked from the live room." });
           return;
         }
-      }
-      moderation = await getSharedLiveOperationsStore().getCustomerModeration(
-        sessionId,
-        customer.id,
-      );
-      if (moderation.isBlocked) {
-        response.status(403).json({ error: "This customer is blocked from the live room." });
-        return;
       }
       if (
         !allowRateLimitedRequest(
@@ -1848,7 +1839,9 @@ export function createApp({
   });
 
   app.post("/api/live-room/viewer/leave", async (request, response) => {
-    const { claims, customer } = await getLiveActor(request);
+    const { claims, customer } = await getLiveActor(request, {
+      touchLastSeen: false,
+    });
     const sessionId = validateUuid(request.body?.sessionId);
     const clientId = validateUuid(request.body?.clientId);
     if (claims || !customer?.id || !sessionId || !clientId) {
@@ -1974,7 +1967,9 @@ export function createApp({
   });
 
   app.post("/api/live-room/likes", async (request, response) => {
-    const { claims, customer } = await getLiveActor(request);
+    const { claims, customer } = await getLiveActor(request, {
+      touchLastSeen: false,
+    });
     if (!claims && !customer?.id) {
       response.status(401).json({
         error: "Recognized customer identity is required to like the live.",
@@ -3564,7 +3559,10 @@ export function createApp({
     }
   }
 
-  async function getLiveActor(request) {
+  async function getLiveActor(
+    request,
+    { touchLastSeen = request.method !== "GET" } = {},
+  ) {
     const claims = getDashboardClaims(request, signingSecret);
     if (claims) {
       return { claims, customer: null };
@@ -3576,7 +3574,7 @@ export function createApp({
     const credential = getCustomerDeviceCredential(request);
     const customer = credential
       ? await identityStore.findByCredential(credential, {
-          touchLastSeen: request.method !== "GET",
+          touchLastSeen,
         })
       : null;
     return { claims: null, customer };

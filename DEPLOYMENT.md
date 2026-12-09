@@ -86,6 +86,12 @@ Additional backend variables:
 - `DEV_BACKEND_URL` configures only the Vite development proxy. It is not a production API setting.
 - Never place service-role keys, database passwords, dashboard credentials, session secrets, private VAPID keys, or encryption keys in root environment files or any `VITE_*` variable.
 
+### Live invitation links and installation
+
+The Owner, Developer, and customer share controls use the stable `https://premium-collections.onrender.com/live` invitation route. That route resolves the current Premium Collections session and only offers entry when the backend confirms the associated YouTube stream is ready; it does not encode a video ID or short-lived session token. The production Render service serves the SPA shell for deep links, and the service worker uses network-first navigation with the cached shell as an offline fallback. Both preserve `/live` as the browser route.
+
+The web app manifest prefers same-origin link handling where the installed browser supports it. This is PWA link capture, not verified Android App Links; this repository has no native Android package or Android asset-links association. On iOS, external links are not configured as Universal Links and may open in Safari rather than the installed web app. The PWA starts at `/live`, and the invitation install screen keeps a **Continue to Live** link to the original route when automatic app launch is unavailable. The configured `APP_PUBLIC_ORIGIN` must match the confirmed production HTTPS origin used by shared links.
+
 ## GitHub review, commit, and push workflow
 
 The intended deployment branch is `main`. Before changing or publishing anything:

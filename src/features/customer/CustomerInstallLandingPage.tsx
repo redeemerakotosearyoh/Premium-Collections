@@ -15,11 +15,15 @@ type InstallationGuide =
 type CustomerInstallLandingPageProps = {
   pwa: PwaInstallController;
   onContinue: () => void;
+  continueHref?: string;
+  isLiveInvitation?: boolean;
 };
 
 export function CustomerInstallLandingPage({
   pwa,
   onContinue,
+  continueHref = "/",
+  isLiveInvitation = false,
 }: CustomerInstallLandingPageProps) {
   const [guide, setGuide] = useState<InstallationGuide>(null);
   const installButtonRef = useRef<HTMLButtonElement>(null);
@@ -97,13 +101,13 @@ export function CustomerInstallLandingPage({
         </button>
         <a
           className="customer-install-landing__continue"
-          href="/"
+          href={continueHref}
           onClick={(event) => {
             event.preventDefault();
             onContinue();
           }}
         >
-          Continue in browser
+          {isLiveInvitation ? "Continue to Live" : "Continue in browser"}
         </a>
       </div>
 

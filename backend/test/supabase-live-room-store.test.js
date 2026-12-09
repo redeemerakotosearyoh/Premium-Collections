@@ -2,6 +2,54 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { SupabaseLiveRoomStore } from "../src/supabaseLiveRoomStore.js";
 
+test("concurrent live-session reads share one Supabase request", async () => {
+  const sessionId = "f3000000-0000-4000-8000-000000000003";
+  const now = "2026-12-01T10:00:00.000Z";
+  const row = {
+    youtube_video_id: "abcdefghijk",
+    youtube_connection_generation: 1,
+    youtube_readiness_epoch: 2,
+    youtube_status: "live",
+    youtube_verified_at: now,
+    youtube_updated_at: now,
+    youtube_updated_by: "business-owner",
+    youtube_updated_by_identity: "demo-owner",
+    session_id: sessionId,
+    session_video_id: "abcdefghijk",
+    session_status: "live",
+    session_started_at: now,
+    session_ended_at: null,
+    session_updated_at: now,
+    session_updated_by: "business-owner",
+    session_updated_by_identity: "demo-owner",
+  };
+  let releaseRequest;
+  const requestGate = new Promise((resolve) => {
+    releaseRequest = resolve;
+  });
+  let requestCount = 0;
+  const store = new SupabaseLiveRoomStore({
+    supabaseUrl: "https://project.example.invalid",
+    serviceRoleKey: "test-server-only-key",
+    fetchImpl: async () => {
+      requestCount += 1;
+      await requestGate;
+      return new Response(JSON.stringify([row]), {
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  const readPromises = Array.from({ length: 200 }, () => store.getLiveSession());
+  assert.equal(requestCount, 1);
+  releaseRequest();
+  const sessions = await Promise.all(readPromises);
+  assert.equal(sessions.length, 200);
+  assert.equal(sessions[0].sessionId, sessionId);
+  sessions[0].status = "ended";
+  assert.equal(sessions[1].status, "live");
+});
+
 test("Supabase saves a link before applying upcoming and unverified results", async () => {
   const requests = [];
   const store = new SupabaseLiveRoomStore({

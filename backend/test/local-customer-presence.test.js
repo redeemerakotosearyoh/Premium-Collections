@@ -251,6 +251,14 @@ test("development customer identities drive live presence and dashboard updates"
       error: "The backend request could not be completed.",
     });
     assert.equal((await getOperationsSnapshot(origin, ownerToken)).viewerCount, 0);
+    const activeSessionAfterCountFailure = await fetch(
+      `${origin}/api/live-room/session`,
+    );
+    assert.equal(activeSessionAfterCountFailure.status, 200);
+    assert.equal(
+      (await activeSessionAfterCountFailure.json()).session.status,
+      "live",
+    );
 
     const firstTabId = randomUUID();
     const secondTabId = randomUUID();
@@ -272,14 +280,10 @@ test("development customer identities drive live presence and dashboard updates"
     ]);
     const firstJoinSnapshot = await getOperationsSnapshot(origin, ownerToken);
     assert.equal(firstJoinSnapshot.viewerCount, 1);
-    const storedPresence = JSON.parse(
+    const localOperationsAfterJoin = JSON.parse(
       await readFile(environment.LIVE_OPERATIONS_FILE, "utf8"),
-    ).viewerPresence;
-    assert.deepEqual(
-      storedPresence.map(({ customerId }) => customerId),
-      [firstCustomer.customer.id],
-      "the customer identity comes from the authenticated credential",
     );
+    assert.equal("viewerPresence" in localOperationsAfterJoin, false);
     assert.deepEqual(
       firstJoinSnapshot.activityEvents
         .filter((event) => event.type === "join")
@@ -371,6 +375,9 @@ test("development customer identities drive live presence and dashboard updates"
       await readFile(environment.LIVE_OPERATIONS_FILE, "utf8"),
     );
     assert.equal(persistedOperations.reactions.length, 0);
+    assert.equal("viewerPresence" in persistedOperations, false);
+    assert.equal("viewerLikeScores" in persistedOperations, false);
+    assert.equal("viewerLikeBatches" in persistedOperations, false);
 
     await sendLeave(origin, firstCustomer.cookie, firstSessionId, firstTabId);
     assert.equal((await getOperationsSnapshot(origin, ownerToken)).viewerCount, 2);
@@ -380,32 +387,135 @@ test("development customer identities drive live presence and dashboard updates"
       readSseEvent(developerStream),
     ]);
     assert.equal((await getOperationsSnapshot(origin, developerToken)).viewerCount, 1);
+    await sendHeartbeat(origin, firstCustomer.cookie, firstSessionId, firstTabId);
+    assert.equal((await getOperationsSnapshot(origin, ownerToken)).viewerCount, 2);
+    await sendLeave(origin, firstCustomer.cookie, firstSessionId, firstTabId);
+    assert.equal((await getOperationsSnapshot(origin, ownerToken)).viewerCount, 1);
 
     const additionalCustomers = await Promise.all(
-      Array.from({ length: 49 }, (_, index) =>
+      Array.from({ length: 199 }, (_, index) =>
         registerCustomer(origin, `@Capacity${index + 1}`),
       ),
     );
     const capacityClientIds = additionalCustomers.map(() => randomUUID());
-    await Promise.all(
-      additionalCustomers.map((customer, index) =>
+    let capacityOffset = 0;
+    for (const batchSize of [2, 7, 15, 25, 50, 100]) {
+      const batch = additionalCustomers.slice(
+        capacityOffset,
+        capacityOffset + batchSize,
+      );
+      await Promise.all(
+        batch.map((customer, index) =>
+          sendHeartbeat(
+            origin,
+            customer.cookie,
+            firstSessionId,
+            capacityClientIds[capacityOffset + index],
+          ),
+        ),
+      );
+      capacityOffset += batchSize;
+      const expectedCount = capacityOffset + 1;
+      const ownerCapacitySnapshot = await getOperationsSnapshot(
+        origin,
+        ownerToken,
+      );
+      const developerCapacitySnapshot = await getOperationsSnapshot(
+        origin,
+        developerToken,
+      );
+      assert.equal(ownerCapacitySnapshot.viewerCount, expectedCount);
+      assert.equal(developerCapacitySnapshot.viewerCount, expectedCount);
+      assert.equal(ownerCapacitySnapshot.viewers.length, expectedCount);
+    }
+    assert.equal(capacityOffset, additionalCustomers.length);
+    const ownerSnapshotForRanking = await getOperationsSnapshot(
+      origin,
+      ownerToken,
+    );
+    assert.deepEqual(
+      ownerSnapshotForRanking.viewers
+        .map(({ displayName }) => displayName)
+        .sort(),
+      [
+        "@SameName",
+        ...Array.from({ length: 199 }, (_, index) => `@Capacity${index + 1}`),
+      ].sort(),
+    );
+
+    const allCustomerCookies = [
+      secondCustomer.cookie,
+      ...additionalCustomers.map(({ cookie }) => cookie),
+    ];
+    const allCustomerClientIds = [
+      otherCustomerTabId,
+      ...capacityClientIds,
+    ];
+    const repeatedHeartbeatStartedAt = performance.now();
+    const repeatedHeartbeats = await Promise.all(
+      allCustomerCookies.map((cookie, index) =>
         sendHeartbeat(
           origin,
-          customer.cookie,
+          cookie,
           firstSessionId,
-          capacityClientIds[index],
+          allCustomerClientIds[index],
         ),
       ),
     );
-
-    const ownerCapacitySnapshot = await getOperationsSnapshot(origin, ownerToken);
-    const developerCapacitySnapshot = await getOperationsSnapshot(
+    const repeatedHeartbeatDurationMs =
+      performance.now() - repeatedHeartbeatStartedAt;
+    assert.equal(repeatedHeartbeats.length, 200);
+    assert.equal((await getOperationsSnapshot(origin, ownerToken)).viewerCount, 200);
+    const reconnectedStream = await openOperationsStream(origin);
+    await readSseEvent(reconnectedStream);
+    const reconnectedViewerSnapshot = await fetch(
+      `${origin}/api/live-room/operations`,
+      { headers: { Cookie: secondCustomer.cookie } },
+    );
+    assert.equal(reconnectedViewerSnapshot.status, 200);
+    assert.equal((await reconnectedViewerSnapshot.json()).viewerCount, 200);
+    await reconnectedStream.cancel();
+    const leaderboardLikeResponses = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        fetch(`${origin}/api/live-room/likes`, {
+          method: "POST",
+          headers: {
+            Cookie: additionalCustomers[0].cookie,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            sessionId: firstSessionId,
+            requestId: randomUUID(),
+          }),
+        }),
+      ),
+    );
+    assert.deepEqual(
+      leaderboardLikeResponses.map(({ status }) => status),
+      [200, 200, 200, 200, 200],
+    );
+    const rankedOwnerSnapshot = await getOperationsSnapshot(origin, ownerToken);
+    const rankedDeveloperSnapshot = await getOperationsSnapshot(
       origin,
       developerToken,
     );
-    assert.equal(ownerCapacitySnapshot.viewerCount, 50);
-    assert.equal(developerCapacitySnapshot.viewerCount, 50);
-    assert.equal(ownerCapacitySnapshot.viewers.length, 50);
+    assert.equal(rankedOwnerSnapshot.viewerCount, 200);
+    assert.equal(rankedOwnerSnapshot.likeCount, 8);
+    assert.equal(rankedOwnerSnapshot.viewers[0].displayName, "@Capacity1");
+    assert.equal(rankedOwnerSnapshot.viewers[0].likeCount, 5);
+    assert.deepEqual(
+      rankedDeveloperSnapshot.viewers.map(({ displayName, likeCount }) => [
+        displayName,
+        likeCount,
+      ]),
+      rankedOwnerSnapshot.viewers.map(({ displayName, likeCount }) => [
+        displayName,
+        likeCount,
+      ]),
+    );
+    console.info(
+      `Presence load: 200 concurrent heartbeats completed in ${repeatedHeartbeatDurationMs.toFixed(1)} ms (local test process).`,
+    );
 
     await Promise.all(
       additionalCustomers.map((customer, index) =>
@@ -521,11 +631,10 @@ test("development customer identities drive live presence and dashboard updates"
       readSseEvent(developerStream),
     ]);
     assert.equal((await getOperationsSnapshot(origin, ownerToken)).viewerCount, 1);
-    assert.deepEqual(
-      JSON.parse(await readFile(environment.LIVE_OPERATIONS_FILE, "utf8"))
-        .dashboardViewerPresence,
-      [],
+    const persistedAfterDashboardLeave = JSON.parse(
+      await readFile(environment.LIVE_OPERATIONS_FILE, "utf8"),
     );
+    assert.equal("dashboardViewerPresence" in persistedAfterDashboardLeave, false);
 
     await operationsStore.createReaction({
       sessionId: firstSessionId,
@@ -536,7 +645,7 @@ test("development customer identities drive live presence and dashboard updates"
     });
     assert.equal(
       (await getOperationsSnapshot(origin, ownerToken)).likeCount,
-      3,
+      8,
     );
 
     await liveRoomStore.setLiveSession(false, "business-owner", "abcdefghijk");

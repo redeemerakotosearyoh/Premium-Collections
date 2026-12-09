@@ -14,6 +14,7 @@ type CustomerSessionHomeProps = {
   waitingState?: "searching" | "preparing" | "connecting" | "reconnecting" | "ended";
   isLiveInvitationReady?: boolean;
   onEditName: () => void;
+  onRetryLive?: () => void;
   onJoinLive?: () => void;
   onBack: () => void;
 };
@@ -25,6 +26,7 @@ export function CustomerSessionHome({
   waitingState = "searching",
   isLiveInvitationReady = false,
   onEditName,
+  onRetryLive,
   onJoinLive,
   onBack,
 }: CustomerSessionHomeProps) {
@@ -140,15 +142,25 @@ export function CustomerSessionHome({
                   CLICK TO JOIN LIVE
                 </button>
               </div>
-            ) : isLiveVideoUnavailable ? (
+            ) : isLiveVideoUnavailable || waitingState === "reconnecting" ? (
               <div
-                className="mx-auto mt-3 max-w-lg rounded-control border border-[#e1dadd] bg-white/80 px-4 py-3 text-sm leading-5 text-[#573b48]"
+                className="mx-auto mt-3 grid max-w-lg gap-3 rounded-control border border-[#e1dadd] bg-white/80 px-4 py-3 text-sm leading-5 text-[#573b48]"
                 role="status"
               >
                 <p>
-                  The seller is preparing the live stream. You can stay here
-                  while Premium Collections connects it automatically.
+                  {waitingState === "reconnecting"
+                    ? "The live stream needs another connection check. Retry to refresh its verified playback status."
+                    : "The live stream is getting ready. Stay here while Premium Collections verifies playback."}
                 </p>
+                {onRetryLive && (
+                  <button
+                    className="mx-auto inline-flex min-h-10 items-center justify-center rounded-full border border-[#573b48]/20 px-4 text-xs font-bold tracking-[0.08em] text-[#573b48] transition-colors hover:bg-[#f0e2e7] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#573b48]/30"
+                    onClick={onRetryLive}
+                    type="button"
+                  >
+                    CHECK CONNECTION
+                  </button>
+                )}
               </div>
             ) : null}
             {notificationNotice && (

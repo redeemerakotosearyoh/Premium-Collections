@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { normalizeUserFacingError } from "../../../shared/userFacingError.js";
 
 const presenceIntervalMs = 15_000;
+const presenceIntervalJitterMs = 5_000;
 
 export function useLiveRoomPresence({
   customerId,
@@ -58,7 +59,7 @@ export function useLiveRoomPresence({
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ sessionId, clientId }),
-          signal: AbortSignal.timeout(5_000),
+          signal: AbortSignal.timeout(20_000),
         });
         if (!response.ok) {
           throw new Error(await readPresenceError(response));
@@ -88,7 +89,10 @@ export function useLiveRoomPresence({
     };
 
     void heartbeat();
-    const timer = window.setInterval(() => void heartbeat(), presenceIntervalMs);
+    const timer = window.setInterval(
+      () => void heartbeat(),
+      presenceIntervalMs + Math.floor(Math.random() * presenceIntervalJitterMs),
+    );
     const handleVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         void heartbeat();
