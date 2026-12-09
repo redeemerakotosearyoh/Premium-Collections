@@ -4550,6 +4550,7 @@ button.live-room-profile__likes:disabled {
 .live-comment-entry__message {
   display: block;
   font-weight: 450;
+  white-space: pre-wrap;
 }
 
 .live-comment-entry__meta {

@@ -287,10 +287,10 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
                 <li className="live-comment-entry" key={comment.id}>
                   <div className="min-w-0 flex-1">
                     <p className="live-comment-entry__copy">
-                      <span className="live-comment-entry__name">
+                      <span className="live-comment-entry__name" dir="auto">
                         {comment.tiktokName}
                       </span>
-                      <span className="live-comment-entry__message">
+                      <span className="live-comment-entry__message" dir="auto">
                         {comment.message}
                       </span>
                     </p>
@@ -351,6 +351,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
               }
               autoComplete="off"
               className="min-h-11 w-full min-w-0 rounded-pill border border-white/20 bg-white/95 px-4 pr-12 text-sm text-primary placeholder:text-muted focus-visible:border-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+              dir="auto"
               id="live-comment-input"
               maxLength={MAX_LIVE_COMMENT_LENGTH}
               disabled={isSending || isInteractionDisabled}
@@ -358,6 +359,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
               ref={commentInputRef}
               onChange={(event) => setMessage(event.target.value)}
               placeholder="Add comment..."
+              style={{ textAlign: "start" }}
               type="text"
               value={message}
             />

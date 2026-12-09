@@ -2073,7 +2073,9 @@ export function createApp({
       response.status(401).json({ error: "Customer recognition is required to comment." });
       return;
     }
-    const message = validateText(request.body?.message, 280);
+    const message = validateText(request.body?.message, 280, false, {
+      preserveWhitespace: true,
+    });
     if (!message) {
       response.status(400).json({ error: "Write a comment of 1 to 280 characters." });
       return;
@@ -3926,14 +3928,15 @@ function validateCursorDate(value) {
   return value;
 }
 
-function validateText(value, maxLength, allowEmpty = false) {
+function validateText(value, maxLength, allowEmpty = false, options = {}) {
   if (typeof value !== "string") {
     return null;
   }
-  const text = value.trim();
+  const { preserveWhitespace = false } = options;
+  const text = preserveWhitespace ? value : value.trim();
   if (
     text.length > maxLength ||
-    (!allowEmpty && !text) ||
+    (!allowEmpty && !value.trim()) ||
     /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)
   ) {
     return null;

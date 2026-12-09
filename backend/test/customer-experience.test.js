@@ -1429,16 +1429,31 @@ test("developer operations share comments, W claims, announcements, settings, an
   assert.equal(missingRequestId.status, 400);
   assert.equal(typeof (await readSseEvent(operationsReader)).updatedAt, "string");
 
+  const exactCommentText =
+    "  MY NAME | Hello bro | Premium Collections | I love this live | Jackson123 | My name is Daavi!  ";
   const secondComment = await fetch(`${origin}/api/live-room/messages`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${developerToken}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ message: "We are sharing the same live room." }),
+    body: JSON.stringify({ message: exactCommentText }),
   });
   assert.equal(secondComment.status, 201);
+  const secondCommentPayload = await secondComment.json();
+  assert.equal(secondCommentPayload.message.message, exactCommentText);
   assert.equal(typeof (await readSseEvent(operationsReader)).updatedAt, "string");
+  const synchronizedCommentSnapshot = await (
+    await fetch(`${origin}/api/live-room/operations`, {
+      headers: { Cookie: customerCookie.split(";")[0] },
+    })
+  ).json();
+  assert.equal(
+    synchronizedCommentSnapshot.messages.find(
+      (message) => message.id === secondCommentPayload.message.id,
+    )?.message,
+    exactCommentText,
+  );
 
   await new Promise((resolveDelay) => setTimeout(resolveDelay, 810));
   const liveLike = await fetch(`${origin}/api/live-room/reactions`, {
