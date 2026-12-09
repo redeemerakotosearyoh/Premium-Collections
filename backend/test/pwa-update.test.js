@@ -256,8 +256,8 @@ test("push events show the supplied same-origin live invitation details", async 
       title: "We're live on Premium Collections!",
       options: {
         body: "Tap to join the live shopping session.",
-        icon: "/icons/daavis-live-192.png",
-        badge: "/icons/daavis-live-192.png",
+        icon: "/icons/daavis-live-christmas-192.png",
+        badge: "/icons/daavis-live-christmas-192.png",
         tag: "daavis-live-session-42",
         renotify: false,
         data: {

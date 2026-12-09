@@ -4,14 +4,14 @@ const CACHE_NAME = `${CACHE_PREFIX}${BUILD_ID}`;
 const PRECACHE_URLS = [
   "/",
   "/manifest.webmanifest",
-  "/icons/daavis-live-192.png",
-  "/assets/daavis-live-512.webp",
-  "/icons/daavis-live-maskable-192.png",
-  "/icons/daavis-live-maskable-512.png",
-  "/icons/apple-touch-icon.png",
-  "/icons/favicon-32.png",
-  "/icons/favicon-16.png",
-  "/icons/favicon.ico",
+  "/icons/daavis-live-christmas-192.png",
+  "/icons/daavis-live-christmas-512.png",
+  "/icons/daavis-live-maskable-christmas-192.png",
+  "/icons/daavis-live-maskable-christmas-512.png",
+  "/icons/apple-touch-christmas.png",
+  "/icons/favicon-christmas-32.png",
+  "/icons/favicon-christmas-16.png",
+  "/icons/favicon-christmas.ico",
 ];
 let updateActivationRequested = false;
 
@@ -110,10 +110,10 @@ self.addEventListener("push", (event) => {
           body: typeof payload.body === "string" ? payload.body : "",
           icon: typeof payload.icon === "string"
             ? payload.icon
-            : "/icons/daavis-live-192.png",
+            : "/icons/daavis-live-christmas-192.png",
           badge: typeof payload.badge === "string"
             ? payload.badge
-            : "/icons/daavis-live-192.png",
+            : "/icons/daavis-live-christmas-192.png",
           tag: typeof payload.tag === "string"
             ? payload.tag
             : `daavis-live-${sessionId || "notification"}`,

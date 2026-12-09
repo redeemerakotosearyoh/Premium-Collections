@@ -152,7 +152,7 @@ export function BusinessOwnerLoginPage({
               alt=""
               className="size-10 rounded-xl object-cover"
               height={192}
-              src="/icons/daavis-live-192.png"
+              src="/icons/daavis-live-christmas-192.png"
               width={192}
             />
             <span className="font-heading text-base font-bold tracking-tight text-primary sm:text-lg">

@@ -193,8 +193,8 @@ export async function processPendingPushNotificationDeliveries({
             notificationNumber === 0
               ? notificationBody
               : "Daavi is still live. Tap to join Premium Collections.",
-          icon: "/icons/daavis-live-192.png",
-          badge: "/icons/daavis-live-192.png",
+          icon: "/icons/daavis-live-christmas-192.png",
+          badge: "/icons/daavis-live-christmas-192.png",
           tag: `daavis-live-${delivery.sessionId}-${notificationNumber}`,
           data: {
             sessionId: delivery.sessionId,
@@ -353,8 +353,8 @@ async function sendPushToAllSubscriptions({
   const payload = JSON.stringify({
     title: safeTitle,
     body: safeBody,
-    icon: "/icons/daavis-live-192.png",
-    badge: "/icons/daavis-live-192.png",
+    icon: "/icons/daavis-live-christmas-192.png",
+    badge: "/icons/daavis-live-christmas-192.png",
     tag: `${tagPrefix}-${requestId}`,
     data: { url: notificationUrl },
   });

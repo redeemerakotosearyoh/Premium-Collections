@@ -128,7 +128,7 @@ export function PwaInstallBanner({ pwa }: PwaInstallBannerProps) {
           aria-hidden="true"
           className="pwa-install-banner__icon"
           height={192}
-          src="/icons/daavis-live-192.png"
+          src="/icons/daavis-live-christmas-192.png"
           width={192}
         />
         <div className="pwa-install-banner__copy">
