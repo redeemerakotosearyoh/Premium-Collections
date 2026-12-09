@@ -7,7 +7,6 @@ type InstallationGuide =
   | "manual"
   | "secure"
   | "offline"
-  | "installing"
   | "accepted"
   | "cancelled"
   | "failed"
@@ -87,24 +86,22 @@ export function CustomerInstallLandingPage({
       setRequestedGuide("offline");
       return;
     }
-    if (pwa.hasNativePrompt) {
-      setRequestedGuide("installing");
-      setShowInstallProgress(true);
-      const result = await pwa.install();
-      if (result === "accepted") {
-        setRequestedGuide("accepted");
-        setShowInstallProgress(true);
-        installProgressTimerRef.current = window.setTimeout(() => {
-          setShowInstallProgress(false);
-          installProgressTimerRef.current = null;
-        }, 20_000);
-      } else {
-        setRequestedGuide(result);
-        setShowInstallProgress(false);
-      }
+    const result = await pwa.install();
+    if (result === "unavailable") {
+      setRequestedGuide("manual");
       return;
     }
-    setRequestedGuide("manual");
+    if (result === "accepted") {
+      setRequestedGuide("accepted");
+      setShowInstallProgress(true);
+      installProgressTimerRef.current = window.setTimeout(() => {
+        setShowInstallProgress(false);
+        installProgressTimerRef.current = null;
+      }, 20_000);
+    } else {
+      setRequestedGuide(result);
+      setShowInstallProgress(false);
+    }
   };
 
   const closeGuide = () => {
@@ -181,9 +178,7 @@ export function CustomerInstallLandingPage({
               >
                 {guide === "installed"
                   ? "App installed"
-                  : guide === "installing"
-                    ? "Installing Premium Collections"
-                    : guide === "ios"
+                  : guide === "ios"
                   ? "Add to Home Screen"
                   : guide === "accepted"
                     ? "Installation requested"
@@ -258,13 +253,11 @@ export function CustomerInstallLandingPage({
               </p>
             )}
 
-            {(guide === "installing" ||
-              (guide === "accepted" && showInstallProgress)) && (
+            {guide === "accepted" && showInstallProgress && (
               <div className="customer-install-guide__progress-copy">
                 <p className="customer-install-guide__copy" role="status">
-                  {guide === "installing"
-                    ? "Waiting for your browser to finish the installation prompt…"
-                    : "Finishing installation. Your browser does not provide an exact download percentage."}
+                  Finishing installation. Your browser does not provide an exact
+                  download percentage.
                 </p>
                 <div
                   aria-label="App installation in progress"
@@ -297,8 +290,8 @@ export function CustomerInstallLandingPage({
 
             {guide === "cancelled" && (
               <p className="customer-install-guide__copy">
-                Installation was cancelled. You can try again or follow your
-                browser&apos;s manual installation steps.
+                Installation was cancelled. You can try again whenever
+                you&apos;re ready.
               </p>
             )}
 

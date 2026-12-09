@@ -9,13 +9,34 @@ type InstallStatus =
   | "cancelled"
   | "installed"
   | "failed";
-type InstallResult = "accepted" | "cancelled" | "failed" | "installed";
+type InstallResult =
+  | "accepted"
+  | "cancelled"
+  | "failed"
+  | "installed"
+  | "unavailable";
 type ConnectionStatus = "online" | "offline" | "reconnected";
 
 type InstallPromptEvent = Event & {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
 };
+const INSTALL_PROMPT_AVAILABLE_EVENT =
+  "premium-collections:install-prompt-available";
+const APP_INSTALLED_EVENT = "premium-collections:app-installed";
+let deferredInstallPrompt: InstallPromptEvent | null = null;
+
+if (typeof window !== "undefined") {
+  window.addEventListener("beforeinstallprompt", (event) => {
+    event.preventDefault();
+    deferredInstallPrompt = event as InstallPromptEvent;
+    window.dispatchEvent(new Event(INSTALL_PROMPT_AVAILABLE_EVENT));
+  });
+  window.addEventListener("appinstalled", () => {
+    deferredInstallPrompt = null;
+    window.dispatchEvent(new Event(APP_INSTALLED_EVENT));
+  });
+}
 
 function isStandaloneLaunch() {
   if (typeof window === "undefined") {
@@ -60,14 +81,15 @@ function getDeviceDetails(): { platform: DevicePlatform; browser: BrowserName } 
 
 export function usePwaInstall() {
   const [isInstalled, setIsInstalled] = useState(isStandaloneLaunch);
-  const [hasNativePrompt, setHasNativePrompt] = useState(false);
+  const [hasNativePrompt, setHasNativePrompt] = useState(
+    () => deferredInstallPrompt !== null,
+  );
   const [installStatus, setInstallStatus] = useState<InstallStatus>(() =>
     isStandaloneLaunch() ? "installed" : "ready",
   );
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>(
     () => (navigator.onLine ? "online" : "offline"),
   );
-  const promptEvent = useRef<InstallPromptEvent | null>(null);
   const reconnectTimer = useRef<number | null>(null);
   const installationConfirmed = useRef(isStandaloneLaunch());
   const device = getDeviceDetails();
@@ -83,14 +105,11 @@ export function usePwaInstall() {
       }
     };
 
-    const handleBeforeInstallPrompt = (event: Event) => {
-      event.preventDefault();
-      promptEvent.current = event as InstallPromptEvent;
-      setHasNativePrompt(true);
+    const handleInstallPromptAvailable = () => {
+      setHasNativePrompt(deferredInstallPrompt !== null);
     };
 
     const handleAppInstalled = () => {
-      promptEvent.current = null;
       setHasNativePrompt(false);
       installationConfirmed.current = true;
       setIsInstalled(true);
@@ -117,8 +136,11 @@ export function usePwaInstall() {
       }, 3500);
     };
 
-    window.addEventListener("beforeinstallprompt", handleBeforeInstallPrompt);
-    window.addEventListener("appinstalled", handleAppInstalled);
+    window.addEventListener(
+      INSTALL_PROMPT_AVAILABLE_EVENT,
+      handleInstallPromptAvailable,
+    );
+    window.addEventListener(APP_INSTALLED_EVENT, handleAppInstalled);
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
     if (typeof displayMode.addEventListener === "function") {
@@ -126,14 +148,15 @@ export function usePwaInstall() {
     } else {
       displayMode.addListener(syncInstalledMode);
     }
+    handleInstallPromptAvailable();
     syncInstalledMode();
 
     return () => {
       window.removeEventListener(
-        "beforeinstallprompt",
-        handleBeforeInstallPrompt,
+        INSTALL_PROMPT_AVAILABLE_EVENT,
+        handleInstallPromptAvailable,
       );
-      window.removeEventListener("appinstalled", handleAppInstalled);
+      window.removeEventListener(APP_INSTALLED_EVENT, handleAppInstalled);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
       if (typeof displayMode.removeEventListener === "function") {
@@ -148,18 +171,17 @@ export function usePwaInstall() {
   }, []);
 
   const install = useCallback(async (): Promise<InstallResult> => {
-    const prompt = promptEvent.current;
+    const prompt = deferredInstallPrompt;
     if (!prompt) {
-      setInstallStatus("failed");
-      return "failed";
+      return "unavailable";
     }
 
+    deferredInstallPrompt = null;
+    setHasNativePrompt(false);
     setInstallStatus("installing");
     try {
       await prompt.prompt();
       const choice = await prompt.userChoice;
-      promptEvent.current = null;
-      setHasNativePrompt(false);
       if (installationConfirmed.current || isStandaloneLaunch()) {
         installationConfirmed.current = true;
         setIsInstalled(true);
@@ -172,8 +194,6 @@ export function usePwaInstall() {
       return result;
     } catch (error) {
       console.error("The browser installation prompt failed.", error);
-      promptEvent.current = null;
-      setHasNativePrompt(false);
       setInstallStatus("failed");
       return "failed";
     }
