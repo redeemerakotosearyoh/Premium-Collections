@@ -25,7 +25,9 @@ $approvedBatch = @(
   "20261208100000_live_message_idempotency.sql",
   "20261208110000_harden_security_definer_routines.sql",
   "20261208120000_live_room_dashboard_viewer_presence.sql",
-  "20261208130000_live_room_viewer_like_leaderboard.sql"
+  "20261208130000_live_room_viewer_like_leaderboard.sql",
+  "20261208160000_push_notification_reminders.sql",
+  "20261208170000_clear_comments_on_session_end.sql"
 )
 $supplementalMigrations = @()
 $deferredMigrations = @(
@@ -773,7 +775,7 @@ try {
     $batch = $approvedBatch
     $expectedPendingVersions = $approvedVersions
     $satisfiedSupplementalVersions = $supplementalVersions
-    $report.batchSelection = "ten_approved_migrations_only; secure_pagination_rpc_present"
+    $report.batchSelection = "twelve_approved_migrations_only; secure_pagination_rpc_present"
   } else {
     if ($supplementalMigrations.Count -eq 0) {
       throw "The secure pagination RPC is missing and its migration is not authorized in this batch."
@@ -872,9 +874,12 @@ try {
     "public.live_room_state",
     "public.live_session_history",
     "public.live_messages",
+    "public.live_claims",
+    "public.audit_logs",
     "public.customer_identities",
     "public.live_room_viewer_presence",
     "public.live_reactions",
+    "public.push_subscriptions",
     "public.push_session_notifications",
     "public.push_notification_runs",
     "public.push_notification_deliveries"
@@ -1033,7 +1038,8 @@ try {
     "record_live_room_viewer_likes",
     "create_live_message",
     "page_live_messages",
-    "cancel_push_notification_run"
+    "cancel_push_notification_run",
+    "claim_push_notification_deliveries_with_reminders"
   )
   $missingSchemaTables = @($report.productionSchemaVerification.missingTables)
   $missingSchemaRpcs = @($report.productionSchemaVerification.missingRpcs)

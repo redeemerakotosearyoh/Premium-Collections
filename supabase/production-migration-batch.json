@@ -1,5 +1,5 @@
 {
-  "batchId": "premium-collections-live-repair-20261208",
+  "batchId": "premium-collections-live-experience-20261209",
   "projectRef": "drqjlayhoxpmvkworyyu",
   "environment": "production",
   "status": "authorized-pending-preflight-safety-gates",
@@ -13,10 +13,12 @@
     "20261208100000_live_message_idempotency.sql",
     "20261208110000_harden_security_definer_routines.sql",
     "20261208120000_live_room_dashboard_viewer_presence.sql",
-    "20261208130000_live_room_viewer_like_leaderboard.sql"
+    "20261208130000_live_room_viewer_like_leaderboard.sql",
+    "20261208160000_push_notification_reminders.sql",
+    "20261208170000_clear_comments_on_session_end.sql"
   ],
   "supplementalRequiredMigrations": [],
-  "authorization": "The current task explicitly approves this exact ten-file batch, conditional on fresh migration history and checksum matching, verified backup/restore, dependency checks, and exact dry-run. Only the nine versions listed as deferred may remain pending; no other migrations are authorized.",
+  "authorization": "The project owner explicitly approved this exact twelve-file batch, conditional on fresh migration history and checksum matching, verified backup/restore, dependency checks, production schema verification, and exact dry-run. Only the nine versions listed as deferred may remain pending; no other migrations are authorized.",
   "deferredMigrations": [
     {
       "file": "20261202090000_youtube_upcoming_broadcasts.sql",
@@ -73,7 +75,11 @@
     "preservesLiveSessionHistory": true,
     "backfillViewerAggregates": true,
     "invalidatesAndClearsReadinessRows": true,
-    "cancelsEligiblePushDeliveriesForEndedSessions": true
+    "cancelsEligiblePushDeliveriesForEndedSessions": true,
+    "schedulesPushRemindersAfterSuccessfulInitialDelivery": true,
+    "cancelsRemindersAfterSessionEndOrInitialDeliveryFailure": true,
+    "softRemovesEndedSessionComments": true,
+    "preservesPurchaseClaimsWhenCommentsAreSoftRemoved": true
   },
   "rollback": "Restore the verified database backup/snapshot. The batch is additive; do not reverse with destructive SQL."
 }

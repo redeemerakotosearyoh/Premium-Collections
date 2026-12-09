@@ -1,11 +1,11 @@
 {
   "manifestVersion": 1,
-  "batchId": "premium-collections-live-repair-20261208",
+  "batchId": "premium-collections-live-experience-20261209",
   "projectRef": "drqjlayhoxpmvkworyyu",
   "environment": "production",
   "status": "production-authorized-pending-safety-gates",
   "reviewBaseline": {
-    "activeTask": "The exact current ten-file migration set and current SHA-256 hashes were explicitly approved, conditional on all fresh preflight safety gates passing.",
+    "activeTask": "The exact current twelve-file migration set and current SHA-256 hashes were explicitly approved by the project owner, conditional on all fresh preflight safety gates passing.",
     "historicalComparison": "Historical checksum differences remain documented below; current hash approval is limited to this exact batch and does not authorize bypassing any preflight gate."
   },
   "historicalComparison": {
@@ -74,6 +74,14 @@
     {
       "file": "20261208130000_live_room_viewer_like_leaderboard.sql",
       "sha256": "031a0f1eea9af4047532aadfebf94d6c699686607507eb085da4e2bdbdfc8413"
+    },
+    {
+      "file": "20261208160000_push_notification_reminders.sql",
+      "sha256": "c5d010bcf2cfe1237e349a159d56cb6ad5fbb637607d5a605f9c61d4cabb8b9a"
+    },
+    {
+      "file": "20261208170000_clear_comments_on_session_end.sql",
+      "sha256": "1d65e03fe080179e5a3aec1b4f6c33d762158b583361761a45796cc13eb7fbef"
     }
   ],
   "supplementalMigrations": [],
@@ -124,6 +132,22 @@
       "approvedBy": "Project owner (explicit approval in Copilot session)",
       "status": "approved",
       "scope": "Local checksum reconciliation for this repaired migration only; does not authorize applying migrations or expanding the approved batch."
+    },
+    {
+      "file": "20261208160000_push_notification_reminders.sql",
+      "approvedSha256": "c5d010bcf2cfe1237e349a159d56cb6ad5fbb637607d5a605f9c61d4cabb8b9a",
+      "approvedAtUtc": "2026-12-09T19:46:24Z",
+      "approvedBy": "Project owner (explicit authorization in Copilot session)",
+      "status": "approved",
+      "scope": "Production migration authorization conditional on every fresh preflight safety gate passing; does not authorize bypassing the backup, restore, dependency, schema, dry-run, or local confirmation gates."
+    },
+    {
+      "file": "20261208170000_clear_comments_on_session_end.sql",
+      "approvedSha256": "1d65e03fe080179e5a3aec1b4f6c33d762158b583361761a45796cc13eb7fbef",
+      "approvedAtUtc": "2026-12-09T19:46:24Z",
+      "approvedBy": "Project owner (explicit authorization in Copilot session)",
+      "status": "approved",
+      "scope": "Production migration authorization conditional on every fresh preflight safety gate passing; does not authorize bypassing the backup, restore, dependency, schema, dry-run, or local confirmation gates."
     }
   ]
 }
