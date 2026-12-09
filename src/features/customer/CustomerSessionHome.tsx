@@ -105,7 +105,7 @@ export function CustomerSessionHome({
                       {waitingState === "preparing"
                         ? "OWNER PREPARING"
                         : waitingState === "connecting"
-                          ? "CONNECTING LIVE"
+                          ? "CONNECTING TO LIVE…"
                           : waitingState === "reconnecting"
                             ? "RECONNECTING"
                             : waitingState === "ended"
@@ -126,7 +126,15 @@ export function CustomerSessionHome({
             >
               {isLiveInvitationReady
                 ? "Daavi is live now."
-                : "Daavi is not currently live."}
+                : waitingState === "connecting"
+                  ? "Connecting to Daavi’s live stream."
+                  : waitingState === "preparing"
+                    ? "Daavi is getting ready to go live."
+                    : waitingState === "reconnecting"
+                      ? "Reconnecting to Daavi’s live stream."
+                      : waitingState === "ended"
+                        ? "This live session has ended."
+                        : "Daavi is not currently live."}
             </h1>
             {isLiveInvitationReady ? (
               <div className="mx-auto mt-4 grid max-w-lg gap-3">

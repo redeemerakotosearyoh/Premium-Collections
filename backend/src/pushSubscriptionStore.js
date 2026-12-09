@@ -174,10 +174,13 @@ export class PushSubscriptionStore {
     });
   }
 
-  async enqueueNotificationRun(sessionId, videoId) {
+  async enqueueNotificationRun(sessionId, videoId, now = Date.now()) {
     assertDurableSessionId(sessionId);
     if (typeof videoId !== "string" || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
       throw new Error("The live-session video ID is invalid.");
+    }
+    if (!Number.isSafeInteger(now) || now < 0) {
+      throw new Error("The push notification schedule time is invalid.");
     }
     return this.#mutate((state) => {
       const current = state.notificationRuns.find(
@@ -196,35 +199,38 @@ export class PushSubscriptionStore {
       const subscriptions = state.subscriptions.filter((subscription) =>
         isValidPushSubscription(subscription),
       );
-      const now = new Date().toISOString();
+      const timestamp = new Date(now).toISOString();
       const run = {
         sessionId,
         videoId,
         status: subscriptions.length === 0 ? "completed" : "pending",
         totalDeliveries: subscriptions.length,
-        createdAt: now,
-        updatedAt: now,
-        completedAt: subscriptions.length === 0 ? now : null,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        completedAt: subscriptions.length === 0 ? timestamp : null,
       };
       state.notificationRuns.push(run);
       for (const subscription of subscriptions) {
-        state.notificationDeliveries.push({
-          id: randomUUID(),
-          sessionId,
-          endpointSha256: hashEndpoint(subscription.endpoint),
-          status: "pending",
-          attemptCount: 0,
-          maxAttempts: 5,
-          lastAttemptAt: null,
-          nextRetryAt: now,
-          leaseToken: null,
-          leaseExpiresAt: null,
-          deliveredAt: null,
-          completedAt: null,
-          lastFailureCode: null,
-          createdAt: now,
-          updatedAt: now,
-        });
+        for (const notificationNumber of [0, 1, 2]) {
+          state.notificationDeliveries.push({
+            id: randomUUID(),
+            sessionId,
+            endpointSha256: hashEndpoint(subscription.endpoint),
+            notificationNumber,
+            status: notificationNumber === 0 ? "pending" : "scheduled",
+            attemptCount: 0,
+            maxAttempts: 5,
+            lastAttemptAt: null,
+            nextRetryAt: timestamp,
+            leaseToken: null,
+            leaseExpiresAt: null,
+            deliveredAt: null,
+            completedAt: null,
+            lastFailureCode: null,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          });
+        }
       }
       return {
         sessionId,
@@ -243,7 +249,7 @@ export class PushSubscriptionStore {
       for (const delivery of state.notificationDeliveries) {
         if (
           delivery.sessionId === sessionId &&
-          ["pending", "processing", "retryable_failure"].includes(
+          ["pending", "processing", "retryable_failure", "scheduled"].includes(
             delivery.status,
           )
         ) {
@@ -324,7 +330,8 @@ export class PushSubscriptionStore {
           delivery.status === "processing" &&
           Date.parse(delivery.leaseExpiresAt) <= now;
         const eligible =
-          delivery.status === "pending" ||
+          (delivery.status === "pending" &&
+            Date.parse(delivery.nextRetryAt) <= now) ||
           (delivery.status === "retryable_failure" &&
             Date.parse(delivery.nextRetryAt) <= now) ||
           leaseExpired;
@@ -353,6 +360,7 @@ export class PushSubscriptionStore {
           videoId: state.notificationRuns.find(
             (run) => run.sessionId === delivery.sessionId,
           )?.videoId,
+          notificationNumber: delivery.notificationNumber ?? 0,
           endpointSha256: delivery.endpointSha256,
           attemptCount: delivery.attemptCount,
           leaseToken: delivery.leaseToken,
@@ -417,6 +425,38 @@ export class PushSubscriptionStore {
       delivery.leaseToken = null;
       delivery.leaseExpiresAt = null;
       delivery.updatedAt = timestamp;
+      if (delivery.notificationNumber === 0 && nextStatus === "delivered") {
+        const reminderDelays = new Map([
+          [1, 30 * 60_000],
+          [2, 90 * 60_000],
+        ]);
+        for (const reminder of state.notificationDeliveries) {
+          const delay = reminderDelays.get(reminder.notificationNumber);
+          if (
+            reminder.sessionId === delivery.sessionId &&
+            reminder.endpointSha256 === delivery.endpointSha256 &&
+            delay &&
+            reminder.status === "scheduled"
+          ) {
+            reminder.status = "pending";
+            reminder.nextRetryAt = new Date(now + delay).toISOString();
+            reminder.updatedAt = timestamp;
+          }
+        }
+      } else if (
+        delivery.notificationNumber === 0 &&
+        ["expired", "permanently_failed"].includes(nextStatus)
+      ) {
+        for (const reminder of state.notificationDeliveries) {
+          if (
+            reminder.sessionId === delivery.sessionId &&
+            reminder.endpointSha256 === delivery.endpointSha256 &&
+            reminder.status === "scheduled"
+          ) {
+            setTerminalDelivery(reminder, "cancelled", null, timestamp);
+          }
+        }
+      }
       if (nextStatus === "expired") {
         const endpointHash = delivery.endpointSha256;
         if (!state.expiredEndpointHashes.includes(endpointHash)) {
@@ -497,6 +537,9 @@ export class PushSubscriptionStore {
     }
     state.notificationRuns ??= [];
     state.notificationDeliveries ??= [];
+    for (const delivery of state.notificationDeliveries) {
+      delivery.notificationNumber ??= 0;
+    }
     state.expiredEndpointHashes ??= [];
     state.subscriptionOwners ??= {};
     if (
@@ -597,7 +640,9 @@ function summarizeDeliveries(state) {
     .sort()
     .at(-1) ?? null;
   return {
-    pendingDeliveries: deliveries.filter((delivery) => delivery.status === "pending").length,
+    pendingDeliveries: deliveries.filter((delivery) =>
+      ["pending", "scheduled"].includes(delivery.status),
+    ).length,
     processingDeliveries: deliveries.filter((delivery) => delivery.status === "processing").length,
     deliveredNotifications: deliveries.filter((delivery) => delivery.status === "delivered").length,
     failedDeliveries: deliveries.filter((delivery) => delivery.status === "permanently_failed").length,

@@ -45,18 +45,16 @@ export function SharedLiveSessionProvider({
   const refreshPromiseRef = useRef<Promise<LiveSessionRefreshResult> | null>(
     null,
   );
-  const customerWaitingRef = useRef(false);
   const eventStreamFailedRef = useRef(false);
   const fallbackPollTerminalRef = useRef(false);
   const fallbackPollRef = useRef<BackoffPoller | null>(null);
 
   const setCustomerWaitingForLive = useCallback((waiting: boolean) => {
-    customerWaitingRef.current = waiting;
-    if (waiting || eventStreamFailedRef.current) {
+    if (eventStreamFailedRef.current) {
       if (!fallbackPollTerminalRef.current) {
         fallbackPollRef.current?.start();
       }
-    } else {
+    } else if (!waiting) {
       fallbackPollRef.current?.stop();
     }
   }, []);
@@ -222,11 +220,7 @@ export function SharedLiveSessionProvider({
         readGuard.noteConnectionUpdate();
         eventStreamFailedRef.current = false;
         fallbackPollTerminalRef.current = false;
-        if (customerWaitingRef.current) {
-          fallbackPoll.start();
-        } else {
-          fallbackPoll.stop();
-        }
+        fallbackPoll.stop();
         setSession(nextSession);
         setError(null);
         setIsLoading(false);
@@ -247,10 +241,7 @@ export function SharedLiveSessionProvider({
     };
     const stopForegroundRefresh = refreshOnForeground(refreshWithOutcome);
 
-    if (
-      (customerWaitingRef.current || eventStreamFailedRef.current) &&
-      !fallbackPollTerminalRef.current
-    ) {
+    if (eventStreamFailedRef.current && !fallbackPollTerminalRef.current) {
       fallbackPoll.start();
     }
 

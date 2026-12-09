@@ -88,6 +88,7 @@ const requiredRpcs = [
   "get_push_notification_delivery_summary",
   "enqueue_push_notification_run",
   "claim_push_notification_deliveries",
+  "claim_push_notification_deliveries_with_reminders",
   "complete_push_notification_delivery",
   "cancel_push_notification_run",
 ];

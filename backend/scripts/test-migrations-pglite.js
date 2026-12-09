@@ -27,6 +27,8 @@ const failures = [];
 const pushCancellationRegressionTests = [];
 const pushBaselineRegressionTests = [];
 const readinessEpochUpgradeAssertions = [];
+const pushReminderRegressionTests = [];
+const endedCommentRegressionTests = [];
 
 for (const name of names) {
   const sql = await readFile(resolve(migrationDirectory, name), "utf8");
@@ -145,6 +147,243 @@ for (const name of names) {
         "session-end trigger completes cancellation; RPC signature and grants verified",
       );
     }
+    if (name === "20261208160000_push_notification_reminders.sql") {
+      await db.exec(`
+        insert into public.push_subscriptions (
+          id, endpoint_sha256, encrypted_subscription
+        ) values (
+          '00000000-0000-4000-8000-000000000031',
+          repeat('f', 64),
+          'fixture-encrypted-reminder-subscription'
+        );
+
+        insert into public.live_session_history (
+          id, video_id, started_at, started_by, started_by_identity
+        ) values (
+          '00000000-0000-4000-8000-000000000032',
+          'abcdefghijk',
+          now(),
+          'business-owner',
+          'push-reminder-test'
+        );
+      `);
+      const deliveries = await db.query(`
+        select notification_number, status
+        from public.push_notification_deliveries
+        where session_id = '00000000-0000-4000-8000-000000000032'
+        order by notification_number
+      `);
+      if (
+        deliveries.rows.length !== 3 ||
+        deliveries.rows[0]?.notification_number !== 0 ||
+        deliveries.rows[0]?.status !== "pending" ||
+        deliveries.rows[1]?.status !== "scheduled" ||
+        deliveries.rows[2]?.status !== "scheduled"
+      ) {
+        throw new Error("Session start did not enqueue one initial notice and two scheduled reminders");
+      }
+
+      const initialClaims = await db.query(`
+        select notification_number, delivery_id, lease_token
+        from public.claim_push_notification_deliveries_with_reminders(
+          '00000000-0000-4000-8000-000000000032',
+          10,
+          30
+        )
+      `);
+      if (
+        initialClaims.rows.length !== 1 ||
+        initialClaims.rows[0]?.notification_number !== 0
+      ) {
+        throw new Error("Only the initial session notification should be immediately claimable");
+      }
+      await db.query(
+        `select public.complete_push_notification_delivery($1, $2, 'delivered', null, 15)`,
+        [
+          initialClaims.rows[0].delivery_id,
+          initialClaims.rows[0].lease_token,
+        ],
+      );
+      const schedule = await db.query(`
+        select reminder.notification_number,
+               extract(epoch from (
+                 reminder.next_retry_at - initial.delivered_at
+               ))::integer as delay_seconds
+        from public.push_notification_deliveries as reminder
+        join public.push_notification_deliveries as initial
+          on initial.session_id = reminder.session_id
+         and initial.endpoint_sha256 = reminder.endpoint_sha256
+         and initial.notification_number = 0
+        where reminder.session_id = '00000000-0000-4000-8000-000000000032'
+          and reminder.notification_number in (1, 2)
+        order by reminder.notification_number
+      `);
+      if (
+        Number(schedule.rows[0]?.delay_seconds) !== 1800 ||
+        Number(schedule.rows[1]?.delay_seconds) !== 5400
+      ) {
+        throw new Error(
+          `The two reminders were not scheduled 30 and 90 minutes after successful delivery: ${JSON.stringify(schedule.rows)}`,
+        );
+      }
+      const earlyClaims = await db.query(`
+        select notification_number
+        from public.claim_push_notification_deliveries_with_reminders(
+          '00000000-0000-4000-8000-000000000032',
+          10,
+          30
+        )
+      `);
+      if (earlyClaims.rows.length !== 0) {
+        throw new Error("A reminder was claimable before its scheduled time");
+      }
+      await db.exec(`
+        update public.push_notification_deliveries
+        set next_retry_at = now() - interval '1 second'
+        where session_id = '00000000-0000-4000-8000-000000000032'
+          and notification_number = 1;
+      `);
+      const reminderClaims = await db.query(`
+        select notification_number
+        from public.claim_push_notification_deliveries_with_reminders(
+          '00000000-0000-4000-8000-000000000032',
+          10,
+          30
+        )
+      `);
+      if (
+        reminderClaims.rows.length !== 1 ||
+        reminderClaims.rows[0]?.notification_number !== 1
+      ) {
+        throw new Error("The first reminder was not claimable when due");
+      }
+      await db.exec(`
+        update public.live_session_history
+        set ended_at = now(),
+            ended_by = 'business-owner',
+            ended_by_identity = 'push-reminder-test'
+        where id = '00000000-0000-4000-8000-000000000032';
+      `);
+      const cancelledReminders = await db.query(`
+        select count(*)::integer as count
+        from public.push_notification_deliveries
+        where session_id = '00000000-0000-4000-8000-000000000032'
+          and notification_number in (1, 2)
+          and status = 'cancelled'
+      `);
+      if (Number(cancelledReminders.rows[0]?.count) !== 2) {
+        throw new Error("Ending the session did not cancel its scheduled reminders");
+      }
+
+      await db.exec(`
+        insert into public.live_session_history (
+          id, video_id, started_at, started_by, started_by_identity
+        ) values (
+          '00000000-0000-4000-8000-000000000033',
+          'abcdefghijk',
+          now(),
+          'business-owner',
+          'push-reminder-failure-test'
+        );
+      `);
+      const failedInitialClaims = await db.query(`
+        select delivery_id, lease_token
+        from public.claim_push_notification_deliveries_with_reminders(
+          '00000000-0000-4000-8000-000000000033',
+          10,
+          30
+        )
+      `);
+      if (failedInitialClaims.rows.length !== 1) {
+        throw new Error("The initial notification was not claimable for a new session");
+      }
+      await db.query(
+        `select public.complete_push_notification_delivery($1, $2, 'expired', 'subscription_expired', 1)`,
+        [
+          failedInitialClaims.rows[0].delivery_id,
+          failedInitialClaims.rows[0].lease_token,
+        ],
+      );
+      const failedInitialReminders = await db.query(`
+        select count(*)::integer as count
+        from public.push_notification_deliveries
+        where session_id = '00000000-0000-4000-8000-000000000033'
+          and notification_number in (1, 2)
+          and status = 'cancelled'
+      `);
+      if (Number(failedInitialReminders.rows[0]?.count) !== 2) {
+        throw new Error("A terminally failed initial notification did not cancel its reminders");
+      }
+      pushReminderRegressionTests.push(
+        "initial notice and deduplicated reminder rows are queued per subscription",
+        "reminders are delayed by exactly 30 and 90 minutes after initial delivery",
+        "due-time claims and session-end cancellation preserve delivery history",
+        "terminal failure of the initial notification cancels its reminders",
+      );
+    }
+    if (name === "20261208170000_clear_comments_on_session_end.sql") {
+      await db.exec(`
+        insert into public.live_session_history (
+          id, video_id, started_at, started_by, started_by_identity
+        ) values (
+          '00000000-0000-4000-8000-000000000041',
+          'abcdefghijk',
+          now(),
+          'business-owner',
+          'comment-clear-test'
+        );
+        insert into public.live_messages (
+          id, session_id, author_name, actor_role, message
+        ) values (
+          '00000000-0000-4000-8000-000000000042',
+          '00000000-0000-4000-8000-000000000041',
+          '@Aster',
+          'customer',
+          'Keep the linked claim'
+        );
+        insert into public.live_claims (
+          message_id, session_id, tiktok_name, status, updated_by
+        ) values (
+          '00000000-0000-4000-8000-000000000042',
+          '00000000-0000-4000-8000-000000000041',
+          '@Aster',
+          'new',
+          'customer'
+        );
+        update public.live_session_history
+        set ended_at = now(),
+            ended_by = 'business-owner',
+            ended_by_identity = 'comment-clear-test'
+        where id = '00000000-0000-4000-8000-000000000041';
+      `);
+      const clearedMessage = await db.query(`
+        select removed_at is not null as removed,
+               removed_by,
+               (select count(*)::integer
+                from public.live_claims
+                where message_id = live_messages.id) as linked_claims
+        from public.live_messages
+        where id = '00000000-0000-4000-8000-000000000042'
+      `);
+      const clearAudit = await db.query(`
+        select details->>'clearedComments' as cleared_comments
+        from public.audit_logs
+        where action = 'live-session.comments-cleared'
+          and resource_id = '00000000-0000-4000-8000-000000000041'
+      `);
+      if (
+        clearedMessage.rows[0]?.removed !== true ||
+        clearedMessage.rows[0]?.removed_by !== "business-owner" ||
+        Number(clearedMessage.rows[0]?.linked_claims) !== 1 ||
+        clearAudit.rows[0]?.cleared_comments !== "1"
+      ) {
+        throw new Error("Session end did not hide comments, preserve linked claims, and record an audit entry");
+      }
+      endedCommentRegressionTests.push(
+        "session-end clearing soft-removes comments and retains purchase claims",
+        "the clearing action is recorded in the administrative audit log",
+      );
+    }
     applied.push(name);
   } catch (error) {
     failures.push({
@@ -240,6 +479,7 @@ const requiredColumns = {
     "expires_at",
     "updated_at",
   ],
+  push_notification_deliveries: ["notification_number"],
 };
 const columnResults = {};
 for (const [table, columns] of Object.entries(requiredColumns)) {
@@ -266,9 +506,11 @@ const rpcNames = [
   "heartbeat_live_room_dashboard_viewer",
   "leave_live_room_dashboard_viewer",
   "cancel_push_notification_run",
+  "clear_live_session_comments_on_end",
   "enqueue_push_notification_run",
   "enqueue_push_notification_run_on_session_start",
   "claim_push_notification_deliveries",
+  "claim_push_notification_deliveries_with_reminders",
   "complete_push_notification_delivery",
   "get_push_notification_delivery_summary",
   "heartbeat_live_room_viewer",
@@ -309,6 +551,8 @@ const requiredRpcSignatures = [
   "public.enqueue_push_notification_run(uuid)",
   "public.enqueue_push_notification_run_on_session_start()",
   "public.claim_push_notification_deliveries(uuid,integer,integer)",
+  "public.claim_push_notification_deliveries_with_reminders(uuid,integer,integer)",
+  "public.clear_live_session_comments_on_end()",
   "public.complete_push_notification_delivery(uuid,uuid,text,text,integer)",
   "public.get_push_notification_delivery_summary()",
   "public.cancel_push_notification_run(uuid)",
@@ -378,6 +622,8 @@ for (const signature of requiredRpcSignatures) {
 
 const singleSignatureRpcNames = [
   "cancel_push_notification_run",
+  "claim_push_notification_deliveries_with_reminders",
+  "clear_live_session_comments_on_end",
   "clear_live_room_youtube",
   "get_live_room_summary",
   "get_live_room_youtube_readiness",
@@ -428,6 +674,8 @@ const restrictedRpcSignatures = [
   "public.get_daavi_database_overview()",
   "public.get_daavi_database_diagnostics()",
   "public.cancel_push_notification_run(uuid)",
+  "public.claim_push_notification_deliveries_with_reminders(uuid,integer,integer)",
+  "public.clear_live_session_comments_on_end()",
   "public.clear_live_room_youtube(text,text)",
   "public.get_live_room_summary(uuid)",
   "public.get_live_room_youtube_readiness(text,bigint,uuid)",
@@ -880,6 +1128,8 @@ console.log(
       applied,
       pushBaselineRegressionTests,
       pushCancellationRegressionTests,
+      pushReminderRegressionTests,
+      endedCommentRegressionTests,
       readinessEpochUpgradeAssertions,
       readinessLifecycleAssertions,
       failureCount: failures.length,

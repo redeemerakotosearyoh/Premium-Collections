@@ -1137,22 +1137,39 @@ export function createApp({
       ),
     );
     const customerSession = await getCustomerFacingLiveSession(result.session);
+    const endedSessionId =
+      result.session.status === "offline" ? result.session.sessionId : null;
+    const operationsStore = getSharedLiveOperationsStore();
+    if (
+      endedSessionId &&
+      operationsStore.persistenceMode === "local-json"
+    ) {
+      await operationsStore.clearSessionComments(
+        endedSessionId,
+        updatedBy,
+        getDashboardIdentity(
+          claims.sub,
+          businessSubject,
+          expectedBusinessUsername,
+          developerUsername,
+        ),
+      );
+    }
+    if (endedSessionId && hasPushConfiguration(env)) {
+      try {
+        await getPushStore().cancelNotificationRun(endedSessionId);
+      } catch (error) {
+        console.error(
+          "Could not cancel queued push notifications for the ended session.",
+          error instanceof Error ? error.name : "UnknownError",
+        );
+      }
+    }
     if (result.changed) {
       viewerPresenceExpiryScheduler.clearSession(result.session.sessionId);
       await getSharedLiveOperationsStore().clearLiveActivity();
       publishLiveSession(customerSession);
       publishLiveOperations();
-      if (hasPushConfiguration(env)) {
-        try {
-          await getPushStore().cancelNotificationRun(result.session.sessionId);
-        } catch (error) {
-          console.error(
-            "Could not cancel queued push notifications for the ended session.",
-            error instanceof Error ? error.name : "UnknownError",
-          );
-        }
-      }
-      const operationsStore = getSharedLiveOperationsStore();
       if (operationsStore.persistenceMode === "local-json") {
         await operationsStore.deactivateSessionOverlays(
           result.session.sessionId,
@@ -1457,6 +1474,8 @@ export function createApp({
       { isAdmin: Boolean(claims) },
     );
     if (session.status !== "live") {
+      snapshot.messages = [];
+      snapshot.hasOlderMessages = false;
       snapshot.viewerCount = 0;
       snapshot.viewers = [];
     }

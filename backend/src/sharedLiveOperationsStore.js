@@ -762,6 +762,41 @@ export class SharedLiveOperationsStore {
     });
   }
 
+  async clearSessionComments(sessionId, actorRole, actorIdentity) {
+    assertAdminRole(actorRole);
+    assertActorIdentity(actorIdentity);
+    assertUuid(sessionId, "A valid live-session ID is required.");
+    if (this.isConfigured) {
+      throw new Error(
+        "Session comments are cleared by the database when a live session ends.",
+      );
+    }
+
+    return this.#mutate((state) => {
+      const timestamp = new Date().toISOString();
+      let clearedMessages = 0;
+      for (const message of state.messages) {
+        if (message.sessionId === sessionId && message.removedAt === null) {
+          message.removedAt = timestamp;
+          message.removedBy = actorRole;
+          clearedMessages += 1;
+        }
+      }
+      if (clearedMessages > 0) {
+        addAudit(
+          state,
+          actorRole,
+          actorIdentity,
+          "live-session.comments-cleared",
+          "live-session",
+          sessionId,
+          { clearedMessages },
+        );
+      }
+      return { sessionId, clearedMessages };
+    });
+  }
+
   async updateClaim(claimId, update) {
     assertAdminRole(update.actorRole);
     assertActorIdentity(update.actorIdentity);

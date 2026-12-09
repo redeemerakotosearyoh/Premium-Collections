@@ -112,7 +112,13 @@ export async function sendLiveSessionNotifications({
 
   const resolvedVideoId =
     videoId ?? (sessionIdPattern.test(sessionId) ? sessionId : null);
-  createLiveRoomUrl(appUrl, sessionId, resolvedVideoId);
+  if (
+    typeof resolvedVideoId !== "string" ||
+    !sessionIdPattern.test(resolvedVideoId)
+  ) {
+    throw new Error("The notification requires a valid YouTube video ID.");
+  }
+  createLiveRoomUrl(appUrl);
   pushClient.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey);
   const run = await store.enqueueNotificationRun(sessionId, resolvedVideoId);
   const result = await processPendingPushNotificationDeliveries({
@@ -176,23 +182,23 @@ export async function processPendingPushNotificationDeliveries({
     claimed.map(async (delivery) => {
       let outcome;
       let failureCode = null;
+      const notificationNumber = delivery.notificationNumber ?? 0;
       if (!isSupportedPushEndpoint(delivery.subscription?.endpoint)) {
         outcome = "expired";
         failureCode = "invalid_subscription";
       } else {
         const payload = JSON.stringify({
           title: notificationTitle,
-          body: notificationBody,
+          body:
+            notificationNumber === 0
+              ? notificationBody
+              : "Daavi is still live. Tap to join Premium Collections.",
           icon: "/icons/daavis-live-192.png",
           badge: "/icons/daavis-live-192.png",
-          tag: `daavis-live-${delivery.sessionId}`,
+          tag: `daavis-live-${delivery.sessionId}-${notificationNumber}`,
           data: {
             sessionId: delivery.sessionId,
-            url: createLiveRoomUrl(
-              appUrl,
-              delivery.sessionId,
-              delivery.videoId,
-            ),
+            url: createLiveRoomUrl(appUrl),
           },
         });
         try {
@@ -201,7 +207,10 @@ export async function processPendingPushNotificationDeliveries({
             payload,
             {
               ...pushRequestOptions,
-              topic: createDeliveryTopic(delivery.sessionId),
+              topic: createDeliveryTopic(
+                delivery.sessionId,
+                notificationNumber,
+              ),
             },
           );
           outcome = "delivered";
@@ -537,21 +546,15 @@ function getRetryDelaySeconds(attemptCount) {
   return Math.min(maxRetryDelaySeconds, 15 * 2 ** exponent);
 }
 
-function createDeliveryTopic(sessionId) {
+function createDeliveryTopic(sessionId, notificationNumber = 0) {
   return createHash("sha256")
-    .update(sessionId)
+    .update(`${sessionId}:${notificationNumber}`)
     .digest("base64url")
     .slice(0, 32);
 }
 
-function createLiveRoomUrl(appUrl, sessionId, videoId) {
-  const resolvedVideoId = videoId ?? sessionId;
-  if (!sessionIdPattern.test(resolvedVideoId)) {
-    throw new Error("The notification requires a valid YouTube video ID.");
-  }
-  const url = new URL(`/live/${resolvedVideoId}`, appUrl);
-  url.searchParams.set("sessionId", sessionId);
-  return url.toString();
+function createLiveRoomUrl(appUrl) {
+  return new URL("/live", appUrl).toString();
 }
 
 export function getNotificationPayload() {

@@ -227,7 +227,7 @@ export class SupabasePushSubscriptionStore {
     assertClaimOptions(limit, leaseSeconds);
     const rows = await this.#client.request(
       "POST",
-      "rpc/claim_push_notification_deliveries",
+      "rpc/claim_push_notification_deliveries_with_reminders",
       {
         body: {
           p_session_id: sessionId,
@@ -256,6 +256,9 @@ export class SupabasePushSubscriptionStore {
         !Number.isInteger(row.attempt_count) ||
         row.attempt_count < 1 ||
         row.attempt_count > 5 ||
+        !Number.isInteger(row.notification_number) ||
+        row.notification_number < 0 ||
+        row.notification_number > 2 ||
         typeof row.lease_token !== "string" ||
         !uuidPattern.test(row.lease_token)
       ) {
@@ -270,6 +273,7 @@ export class SupabasePushSubscriptionStore {
         deliveryId: row.delivery_id,
         sessionId: row.session_id,
         videoId: row.video_id,
+        notificationNumber: row.notification_number,
         endpointSha256: row.endpoint_sha256,
         attemptCount: row.attempt_count,
         leaseToken: row.lease_token,

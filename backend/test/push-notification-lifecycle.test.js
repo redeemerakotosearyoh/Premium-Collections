@@ -40,6 +40,7 @@ test("one session delivers to each intended customer device only once", async (t
       title: notification.title,
       body: notification.body,
       tag: notification.tag,
+      url: notification.data.url,
       topic: options.topic,
     });
   });
@@ -70,10 +71,111 @@ test("one session delivers to each intended customer device only once", async (t
   assert.equal(delivered.length, 2);
   assert.equal(delivered[0].title, "We're live on Premium Collections!");
   assert.equal(delivered[0].body, "Tap to join the live shopping session.");
+  assert.equal(delivered[0].url, `${appOrigin}/live`);
   assert.equal(new Set(delivered.map((entry) => entry.endpoint)).size, 2);
   assert.equal(new Set(delivered.map((entry) => entry.tag)).size, 1);
   assert.equal(new Set(delivered.map((entry) => entry.topic)).size, 1);
   assert.equal((await store.getDeliverySummary()).deliveredNotifications, 2);
+});
+
+test("live reminders use the selected schedule, stable destination, and stop at session end", async (t) => {
+  const store = await createStore(t);
+  const subscription = createSubscription("scheduled-reminders");
+  await store.upsert(subscription);
+  const sessionId = randomUUID();
+  const startedAt = Date.now();
+  await store.enqueueNotificationRun(sessionId, "dQw4w9WgXcQ", startedAt);
+  const [initial] = await store.claimNotificationDeliveries({
+    sessionId,
+    now: startedAt,
+  });
+  assert.equal(initial.notificationNumber, 0);
+  await store.completeNotificationDelivery({
+    deliveryId: initial.deliveryId,
+    leaseToken: initial.leaseToken,
+    outcome: "delivered",
+    now: startedAt,
+  });
+
+  assert.equal((await store.getDeliverySummary()).pendingDeliveries, 2);
+  assert.deepEqual(
+    await store.claimNotificationDeliveries({
+      sessionId,
+      now: startedAt + 30 * 60_000 - 1,
+    }),
+    [],
+  );
+
+  const sent = [];
+  const reminderTime = startedAt + 30 * 60_000;
+  const reminderStore = {
+    claimNotificationDeliveries(options) {
+      return store.claimNotificationDeliveries({
+        ...options,
+        now: reminderTime,
+      });
+    },
+    completeNotificationDelivery(options) {
+      return store.completeNotificationDelivery({
+        ...options,
+        now: reminderTime,
+      });
+    },
+  };
+  const result = await processPendingPushNotificationDeliveries({
+    ...vapidOptions,
+    sessionId,
+    store: reminderStore,
+    pushClient: createPushClient(async (_subscription, payload, options) => {
+      sent.push({ payload: JSON.parse(payload), topic: options.topic });
+    }),
+  });
+
+  assert.equal(result.sent, 1);
+  assert.equal(sent[0].payload.body, "Daavi is still live. Tap to join Premium Collections.");
+  assert.equal(sent[0].payload.tag, `daavis-live-${sessionId}-1`);
+  assert.equal(sent[0].payload.data.url, `${appOrigin}/live`);
+  assert.equal(sent[0].topic.length, 32);
+  assert.deepEqual(await store.cancelNotificationRun(sessionId), {
+    sessionId,
+    cancelledDeliveries: 1,
+  });
+  assert.deepEqual(
+    await store.claimNotificationDeliveries({
+      sessionId,
+      now: startedAt + 90 * 60_000,
+    }),
+    [],
+  );
+  assert.equal((await store.getDeliverySummary()).pendingDeliveries, 0);
+});
+
+test("failed initial live notifications cancel their scheduled reminders", async (t) => {
+  const store = await createStore(t);
+  await store.upsert(createSubscription("failed-initial-notification"));
+  const sessionId = randomUUID();
+  const startedAt = Date.now();
+  await store.enqueueNotificationRun(sessionId, "dQw4w9WgXcQ", startedAt);
+  const [initial] = await store.claimNotificationDeliveries({
+    sessionId,
+    now: startedAt,
+  });
+  await store.completeNotificationDelivery({
+    deliveryId: initial.deliveryId,
+    leaseToken: initial.leaseToken,
+    outcome: "expired",
+    failureCode: "subscription_expired",
+    now: startedAt,
+  });
+
+  assert.equal((await store.getDeliverySummary()).pendingDeliveries, 0);
+  assert.deepEqual(
+    await store.claimNotificationDeliveries({
+      sessionId,
+      now: startedAt + 90 * 60_000,
+    }),
+    [],
+  );
 });
 
 test("customer subscriptions are owner-scoped and can be paged without duplicates", async (t) => {
@@ -305,7 +407,7 @@ test("a claimed delivery is recovered after a worker crash and old leases are fe
   await store.upsert(subscription);
   const sessionId = randomUUID();
   const now = Date.now();
-  await store.enqueueNotificationRun(sessionId, "dQw4w9WgXcQ");
+  await store.enqueueNotificationRun(sessionId, "dQw4w9WgXcQ", now);
   const [abandoned] = await store.claimNotificationDeliveries({
     sessionId,
     now,
@@ -460,7 +562,7 @@ test("retry backoff delays claims and the configured attempt limit is terminal",
   await store.upsert(createSubscription("retry-limit"));
   const sessionId = randomUUID();
   const start = Date.now();
-  await store.enqueueNotificationRun(sessionId, "dQw4w9WgXcQ");
+  await store.enqueueNotificationRun(sessionId, "dQw4w9WgXcQ", start);
   let now = start;
 
   for (let attempt = 1; attempt <= 5; attempt += 1) {

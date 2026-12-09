@@ -1153,6 +1153,20 @@ test("shared session start requires a verified YouTube broadcast and remains ind
     assert.equal("isPaused" in ended.session, false);
     assert.equal(ended.session.updatedBy, "developer");
     assert.equal((await readSseEvent(reader)).session.status, "offline");
+    for (const headers of [
+      { Cookie: streamCustomerCookie },
+      { Authorization: `Bearer ${ownerToken}` },
+      { Authorization: `Bearer ${developerToken}` },
+    ]) {
+      const endedSnapshotResponse = await fetch(
+        `${origin}/api/live-room/operations`,
+        { headers },
+      );
+      assert.equal(endedSnapshotResponse.status, 200);
+      const endedSnapshot = await endedSnapshotResponse.json();
+      assert.deepEqual(endedSnapshot.messages, []);
+      assert.equal(endedSnapshot.hasOlderMessages, false);
+    }
 
     const endedCustomerComment = await fetch(
       `${origin}/api/live-room/messages`,

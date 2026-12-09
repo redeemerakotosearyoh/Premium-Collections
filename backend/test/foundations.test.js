@@ -1242,7 +1242,7 @@ test("ending a session cancels its retryable push deliveries", async () => {
   assert.ok(retryingDelivery);
   assert.deepEqual(await store.cancelNotificationRun(sessionId), {
     sessionId,
-    cancelledDeliveries: 1,
+    cancelledDeliveries: 3,
   });
   assert.deepEqual(
     await store.claimNotificationDeliveries({ sessionId, limit: 1 }),

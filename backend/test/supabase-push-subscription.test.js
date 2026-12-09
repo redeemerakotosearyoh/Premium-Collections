@@ -305,7 +305,11 @@ test("Supabase delivery RPCs claim encrypted subscriptions and fence completion 
           status: "pending",
         });
       }
-      if (url.pathname.endsWith("/rpc/claim_push_notification_deliveries")) {
+      if (
+        url.pathname.endsWith(
+          "/rpc/claim_push_notification_deliveries_with_reminders",
+        )
+      ) {
         return jsonResponse([
           {
             delivery_id: deliveryId,
@@ -317,6 +321,7 @@ test("Supabase delivery RPCs claim encrypted subscriptions and fence completion 
               .digest("hex"),
             encrypted_subscription: cipher.encrypt(subscription),
             attempt_count: 1,
+            notification_number: 0,
             lease_token: leaseToken,
           },
         ]);
@@ -351,6 +356,7 @@ test("Supabase delivery RPCs claim encrypted subscriptions and fence completion 
   });
   assert.deepEqual(delivery.subscription, subscription);
   assert.equal(delivery.videoId, "dQw4w9WgXcQ");
+  assert.equal(delivery.notificationNumber, 0);
   assert.equal(
     JSON.stringify(calls).includes(subscription.endpoint),
     false,
@@ -376,7 +382,9 @@ test("Supabase delivery RPCs claim encrypted subscriptions and fence completion 
     { p_session_id: sessionId },
   );
   assert.equal(
-    calls.find(({ path }) => path.endsWith("/rpc/claim_push_notification_deliveries"))
+    calls.find(({ path }) =>
+      path.endsWith("/rpc/claim_push_notification_deliveries_with_reminders"),
+    )
       .body.p_lease_seconds,
     90,
   );
