@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Copy, MessageCircle, Smartphone } from "lucide-react";
 
-const WHATSAPP_DISPLAY_NUMBER = "05534376660";
-const WHATSAPP_CHAT_NUMBER = "233553436660";
+const WHATSAPP_DISPLAY_NUMBER = "0553437660";
+const WHATSAPP_CHAT_NUMBER = "233553437660";
 const MOMO_NUMBER = "0242187026";
 
 type LiveContactDetailsProps = {
