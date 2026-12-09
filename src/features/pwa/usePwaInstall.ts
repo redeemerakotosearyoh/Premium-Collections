@@ -9,7 +9,7 @@ type InstallStatus =
   | "cancelled"
   | "installed"
   | "failed";
-type InstallResult = "accepted" | "cancelled" | "failed";
+type InstallResult = "accepted" | "cancelled" | "failed" | "installed";
 type ConnectionStatus = "online" | "offline" | "reconnected";
 
 type InstallPromptEvent = Event & {
@@ -69,6 +69,7 @@ export function usePwaInstall() {
   );
   const promptEvent = useRef<InstallPromptEvent | null>(null);
   const reconnectTimer = useRef<number | null>(null);
+  const installationConfirmed = useRef(isStandaloneLaunch());
   const device = getDeviceDetails();
 
   useLayoutEffect(() => {
@@ -77,6 +78,7 @@ export function usePwaInstall() {
       const installed = isStandaloneLaunch();
       setIsInstalled(installed);
       if (installed) {
+        installationConfirmed.current = true;
         setInstallStatus("installed");
       }
     };
@@ -90,6 +92,7 @@ export function usePwaInstall() {
     const handleAppInstalled = () => {
       promptEvent.current = null;
       setHasNativePrompt(false);
+      installationConfirmed.current = true;
       setIsInstalled(true);
       setInstallStatus("installed");
     };
@@ -157,6 +160,12 @@ export function usePwaInstall() {
       const choice = await prompt.userChoice;
       promptEvent.current = null;
       setHasNativePrompt(false);
+      if (installationConfirmed.current || isStandaloneLaunch()) {
+        installationConfirmed.current = true;
+        setIsInstalled(true);
+        setInstallStatus("installed");
+        return "installed";
+      }
       const result =
         choice.outcome === "accepted" ? "accepted" : "cancelled";
       setInstallStatus(result);

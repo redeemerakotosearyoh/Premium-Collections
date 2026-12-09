@@ -78,7 +78,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
   const [isSending, setIsSending] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
-  const [isComposerOpen, setIsComposerOpen] = useState(false);
+  const [isComposerFocused, setIsComposerFocused] = useState(false);
   const hasCommentText = Boolean(message.trim());
   const noticeTimerRef = useRef<number | null>(null);
   const pendingCommentRequestIdsRef = useRef(new Map<string, string>());
@@ -100,12 +100,6 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
     },
     [],
   );
-
-  useEffect(() => {
-    if (isComposerOpen) {
-      commentInputRef.current?.focus();
-    }
-  }, [isComposerOpen]);
 
   useLayoutEffect(() => {
     const container = commentsContainerRef.current;
@@ -161,7 +155,8 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
       const sent = await onSendComment(message, requestId);
       if (sent) {
         setMessage("");
-        setIsComposerOpen(false);
+        setIsComposerFocused(false);
+        commentInputRef.current?.blur();
         pendingCommentRequestIdsRef.current.delete(message);
       } else {
         setActionError("Your comment could not be sent. Your draft was kept.");
@@ -190,8 +185,9 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
   function closeComposer() {
     if (isSending) return;
     setMessage("");
-    setIsComposerOpen(false);
+    setIsComposerFocused(false);
     setActionError(null);
+    commentInputRef.current?.blur();
   }
 
   return (
@@ -300,76 +296,80 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
               ? "Comments and reactions are muted for this live session."
               : interactionHint)}
         </p>
-        {isComposerOpen && (
-          <form
-            className="live-comment-composer live-comment-composer--expanded grid min-w-0 grid-cols-1 gap-1.5"
-            onSubmit={handleSubmit}
-          >
-            {showClaimHint && (
-              <p className="sr-only" id="live-comment-claim-hint">
-                Type W to claim a garment.
-              </p>
-            )}
-            <label className="sr-only" htmlFor="live-comment-input">
-              Write a comment
-            </label>
-            <div className="live-comment-composer__field relative w-full min-w-0">
-              <input
-                aria-describedby={
-                  showClaimHint
-                    ? "live-comment-claim-hint live-comment-interaction-hint"
-                    : "live-comment-interaction-hint"
-                }
-                autoComplete="off"
-                className="min-h-11 w-full min-w-0 rounded-pill border border-white/20 bg-white/95 px-4 pr-12 text-sm text-primary placeholder:text-muted focus-visible:border-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
-                dir="ltr"
-                id="live-comment-input"
-                maxLength={MAX_LIVE_COMMENT_LENGTH}
-                disabled={isSending || isInteractionDisabled}
-                enterKeyHint="send"
-                ref={commentInputRef}
-                onChange={(event) => setMessage(event.target.value)}
-                placeholder="Add comment..."
-                style={{ textAlign: "left" }}
-                type="text"
-                value={message}
-              />
-              <Button
-                aria-label={hasCommentText ? "Send comment" : "Close comment composer"}
-                disabled={
-                  hasCommentText
-                    ? !message.trim() || isSending || isInteractionDisabled
-                    : isSending
-                }
-                onClick={hasCommentText ? undefined : closeComposer}
-                type={hasCommentText ? "submit" : "button"}
-                className="live-comment-composer__send absolute right-1 top-1/2 grid size-9 min-h-9 min-w-9 -translate-y-1/2 place-items-center rounded-full p-0 font-semibold"
-                variant="secondary"
-              >
-                {hasCommentText ? (
-                  <Send aria-hidden="true" size={18} strokeWidth={2.2} />
-                ) : (
-                  <X aria-hidden="true" size={18} strokeWidth={2.2} />
-                )}
-                <span className="sr-only">
-                  {hasCommentText ? "Send" : "Close"}
-                </span>
-              </Button>
-            </div>
-          </form>
-        )}
-        <div className="live-interaction-bar live-reaction-controls relative flex min-w-0 flex-wrap items-center justify-end gap-1.5">
-          {!isComposerOpen && (
+        <form
+          className={`live-comment-composer grid min-w-0 grid-cols-1 gap-1.5${isComposerFocused ? " live-comment-composer--expanded" : ""}`}
+          onSubmit={handleSubmit}
+        >
+          {showClaimHint && (
+            <p className="sr-only" id="live-comment-claim-hint">
+              Type W to claim a garment.
+            </p>
+          )}
+          <label className="sr-only" htmlFor="live-comment-input">
+            Write a comment
+          </label>
+          <div className="live-comment-composer__field relative w-full min-w-0">
+            <input
+              aria-describedby={
+                showClaimHint
+                  ? "live-comment-claim-hint live-comment-interaction-hint"
+                  : "live-comment-interaction-hint"
+              }
+              autoComplete="off"
+              className="min-h-11 w-full min-w-0 rounded-pill border border-white/20 bg-white/95 px-4 pr-12 text-sm text-primary placeholder:text-muted focus-visible:border-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+              dir="ltr"
+              id="live-comment-input"
+              maxLength={MAX_LIVE_COMMENT_LENGTH}
+              disabled={isSending || isInteractionDisabled}
+              enterKeyHint="send"
+              ref={commentInputRef}
+              onChange={(event) => setMessage(event.target.value)}
+              onFocus={() => setIsComposerFocused(true)}
+              onBlur={() => setIsComposerFocused(false)}
+              placeholder="Add comment..."
+              style={{ textAlign: "left" }}
+              type="text"
+              value={message}
+            />
             <Button
-              className="live-action-button live-comment-open min-h-10 min-w-10 px-2"
-              onClick={() => setIsComposerOpen(true)}
-              type="button"
+              aria-label={
+                isComposerFocused && !hasCommentText
+                  ? "Close comment composer"
+                  : "Send comment"
+              }
+              disabled={
+                isComposerFocused && !hasCommentText
+                  ? isSending
+                  : !message.trim() || isSending || isInteractionDisabled
+              }
+              onMouseDown={(event) => {
+                if (isComposerFocused && !hasCommentText) {
+                  event.preventDefault();
+                }
+              }}
+              onClick={
+                isComposerFocused && !hasCommentText
+                  ? closeComposer
+                  : undefined
+              }
+              type={
+                isComposerFocused && !hasCommentText ? "button" : "submit"
+              }
+              className="live-comment-composer__send absolute right-1 top-1/2 grid size-9 min-h-9 min-w-9 -translate-y-1/2 place-items-center rounded-full p-0 font-semibold"
               variant="secondary"
             >
-              <MessageCircle aria-hidden="true" size={20} />
-              <span className="live-action-label">Comment</span>
+              {isComposerFocused && !hasCommentText ? (
+                <X aria-hidden="true" size={18} strokeWidth={2.2} />
+              ) : (
+                <Send aria-hidden="true" size={18} strokeWidth={2.2} />
+              )}
+              <span className="sr-only">
+                {isComposerFocused && !hasCommentText ? "Close" : "Send"}
+              </span>
             </Button>
-          )}
+          </div>
+        </form>
+        <div className="live-interaction-bar live-reaction-controls relative flex min-w-0 flex-wrap items-center justify-end gap-1.5">
           {REACTION_OPTIONS.filter(({ emoji }) => emoji === "🌹").map(({ emoji, label }) => {
             const count =
               emoji === "🌹" && roseCount !== null

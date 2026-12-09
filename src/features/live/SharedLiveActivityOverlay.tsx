@@ -146,9 +146,11 @@ export function SharedLiveActivityOverlay({
             : item.emoji === "🌹"
               ? "sent a rose"
               : "reacted";
+        const likeClass =
+          item.kind === "like" ? "shared-live-activity__reaction--like" : "";
         return (
           <div
-            className={`shared-live-activity__reaction shared-live-activity__reaction--${item.lane}`}
+            className={`shared-live-activity__reaction ${likeClass} shared-live-activity__reaction--${item.lane}`}
             key={item.id}
             onAnimationEnd={(event) => {
               if (event.target === event.currentTarget) dismiss(item.id);

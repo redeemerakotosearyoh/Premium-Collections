@@ -1,5 +1,6 @@
 import { Check, Copy, Pin } from "lucide-react";
 import { useState } from "react";
+import mtnMomoLogo from "../../../assets/mtn-momo-logo.png";
 
 export type LiveVideoOverlayMessage = {
   id: string;
@@ -71,19 +72,28 @@ export function LiveVideoOverlay({ overlay }: LiveVideoOverlayProps) {
       </div>
       {mobileMoneyNumber && (
         <button
-          aria-label="Copy Mobile Money number"
+          aria-label="Copy MTN MoMo number"
           className="live-video-overlay__copy"
           onClick={() => void copyMobileMoneyNumber()}
           type="button"
         >
+          <img
+            alt=""
+            className="live-video-overlay__momo-logo"
+            height={20}
+            src={mtnMomoLogo}
+            width={20}
+          />
+          {copyStatus === "Mobile Money number copied." ? (
+            <span>Number copied</span>
+          ) : (
+            <span>Copy MoMo number</span>
+          )}
           {copyStatus === "Mobile Money number copied." ? (
             <Check aria-hidden="true" size={14} />
           ) : (
             <Copy aria-hidden="true" size={14} />
           )}
-          {copyStatus === "Mobile Money number copied."
-            ? "Number copied"
-            : "Copy MoMo number"}
         </button>
       )}
       {copyStatus && (

@@ -112,6 +112,7 @@ export default function App() {
     hasContinuedFromInstallLanding,
     setHasContinuedFromInstallLanding,
   ] = useState(readInstallLandingPreference);
+  const [installLandingAttempted, setInstallLandingAttempted] = useState(false);
   const [isCustomerBootstrapLoading, setIsCustomerBootstrapLoading] =
     useState(true);
   const [customerIdentityNotice, setCustomerIdentityNotice] =
@@ -433,7 +434,7 @@ export default function App() {
   );
   const shouldShowInstallLanding =
     isCustomerRoute &&
-    !pwa.isInstalled &&
+    (!pwa.isInstalled || installLandingAttempted) &&
     !hasContinuedFromInstallLanding &&
     (customerNotificationTarget !== null ||
       (pathname === "/" &&
@@ -962,8 +963,10 @@ export default function App() {
       <CustomerInstallLandingPage
         continueHref={`${pathname}${routeSearch}`}
         isLiveInvitation={customerNotificationTarget !== null}
+        onInstallAttemptStarted={() => setInstallLandingAttempted(true)}
         onContinue={() => {
           rememberInstallLandingContinuation();
+          setInstallLandingAttempted(false);
           setHasContinuedFromInstallLanding(true);
         }}
         pwa={pwa}

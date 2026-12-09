@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Copy, MessageCircle, Smartphone } from "lucide-react";
+import { ArrowUpRight, Check, Copy } from "lucide-react";
+import mtnMomoLogo from "../../assets/mtn-momo-logo.png";
+import whatsappGlyph from "../../assets/whatsapp-glyph-green.svg";
 
 const WHATSAPP_DISPLAY_NUMBER = "0553437660";
 const WHATSAPP_CHAT_NUMBER = "233553437660";
@@ -85,21 +87,39 @@ export function LiveContactDetails({
         href={`https://wa.me/${WHATSAPP_CHAT_NUMBER}`}
         rel="noopener noreferrer"
         target="_blank"
+        title="Open WhatsApp chat in a new tab"
       >
-        <MessageCircle aria-hidden="true" size={15} />
+        <img
+          alt=""
+          className="live-contact-details__brand-logo live-contact-details__brand-logo--whatsapp"
+          height={20}
+          src={whatsappGlyph}
+          width={20}
+        />
         <span className="live-contact-details__label">WhatsApp</span>
         <span className="live-contact-details__number">
           {WHATSAPP_DISPLAY_NUMBER}
         </span>
+        <ArrowUpRight
+          aria-hidden="true"
+          className="live-contact-details__open-icon"
+          size={13}
+        />
       </a>
       <button
-        aria-label={`Copy MoMo number ${MOMO_NUMBER}`}
+        aria-label={`Copy MTN MoMo number ${MOMO_NUMBER}`}
         className="live-contact-details__item live-contact-details__momo"
         onClick={() => void handleCopyMomoNumber()}
-        title="Copy MoMo number"
+        title="Copy MTN MoMo number"
         type="button"
       >
-        <Smartphone aria-hidden="true" size={15} />
+        <img
+          alt=""
+          className="live-contact-details__brand-logo live-contact-details__brand-logo--momo"
+          height={22}
+          src={mtnMomoLogo}
+          width={22}
+        />
         <span className="live-contact-details__label">MoMo</span>
         <span className="live-contact-details__number">{MOMO_NUMBER}</span>
         {copyStatus === "MoMo number copied!" ? (

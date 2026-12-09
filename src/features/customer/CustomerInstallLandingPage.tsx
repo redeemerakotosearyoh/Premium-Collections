@@ -7,14 +7,17 @@ type InstallationGuide =
   | "manual"
   | "secure"
   | "offline"
+  | "installing"
   | "accepted"
   | "cancelled"
   | "failed"
+  | "installed"
   | null;
 
 type CustomerInstallLandingPageProps = {
   pwa: PwaInstallController;
   onContinue: () => void;
+  onInstallAttemptStarted: () => void;
   continueHref?: string;
   isLiveInvitation?: boolean;
 };
@@ -22,12 +25,21 @@ type CustomerInstallLandingPageProps = {
 export function CustomerInstallLandingPage({
   pwa,
   onContinue,
+  onInstallAttemptStarted,
   continueHref = "/",
   isLiveInvitation = false,
 }: CustomerInstallLandingPageProps) {
-  const [guide, setGuide] = useState<InstallationGuide>(null);
+  const [requestedGuide, setRequestedGuide] =
+    useState<InstallationGuide>(null);
+  const [showInstallProgress, setShowInstallProgress] = useState(false);
+  const [isGuideDismissed, setIsGuideDismissed] = useState(false);
   const installButtonRef = useRef<HTMLButtonElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const installProgressTimerRef = useRef<number | null>(null);
+  const guide =
+    pwa.installStatus === "installed" && !isGuideDismissed
+      ? "installed"
+      : requestedGuide;
 
   useEffect(() => {
     if (!guide) {
@@ -37,7 +49,13 @@ export function CustomerInstallLandingPage({
     closeButtonRef.current?.focus();
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        setGuide(null);
+        setRequestedGuide(null);
+        setIsGuideDismissed(true);
+        setShowInstallProgress(false);
+        if (installProgressTimerRef.current !== null) {
+          window.clearTimeout(installProgressTimerRef.current);
+          installProgressTimerRef.current = null;
+        }
         installButtonRef.current?.focus();
       }
     };
@@ -45,28 +63,57 @@ export function CustomerInstallLandingPage({
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [guide]);
 
+  useEffect(
+    () => () => {
+      if (installProgressTimerRef.current !== null) {
+        window.clearTimeout(installProgressTimerRef.current);
+      }
+    },
+    [],
+  );
+
   const handleInstall = async () => {
+    onInstallAttemptStarted();
+    setIsGuideDismissed(false);
     if (pwa.platform === "ios") {
-      setGuide("ios");
+      setRequestedGuide("ios");
       return;
     }
     if (!pwa.secureContext) {
-      setGuide("secure");
+      setRequestedGuide("secure");
       return;
     }
     if (pwa.connectionStatus === "offline") {
-      setGuide("offline");
+      setRequestedGuide("offline");
       return;
     }
     if (pwa.hasNativePrompt) {
-      setGuide(await pwa.install());
+      setRequestedGuide("installing");
+      setShowInstallProgress(true);
+      const result = await pwa.install();
+      if (result === "accepted") {
+        setRequestedGuide("accepted");
+        setShowInstallProgress(true);
+        installProgressTimerRef.current = window.setTimeout(() => {
+          setShowInstallProgress(false);
+          installProgressTimerRef.current = null;
+        }, 20_000);
+      } else {
+        setRequestedGuide(result);
+        setShowInstallProgress(false);
+      }
       return;
     }
-    setGuide("manual");
+    setRequestedGuide("manual");
   };
 
   const closeGuide = () => {
-    setGuide(null);
+    setRequestedGuide(null);
+    setIsGuideDismissed(true);
+    if (installProgressTimerRef.current !== null) {
+      window.clearTimeout(installProgressTimerRef.current);
+      installProgressTimerRef.current = null;
+    }
     installButtonRef.current?.focus();
   };
 
@@ -85,7 +132,7 @@ export function CustomerInstallLandingPage({
         <button
           aria-busy={pwa.installStatus === "installing"}
           className="customer-install-landing__install"
-          disabled={pwa.installStatus === "installing"}
+          disabled={pwa.installStatus === "installing" || pwa.isInstalled}
           onClick={handleInstall}
           ref={installButtonRef}
           type="button"
@@ -97,7 +144,7 @@ export function CustomerInstallLandingPage({
               size={17}
             />
           )}
-          Install App
+          {pwa.isInstalled ? "Installed" : "Install App"}
         </button>
         <a
           className="customer-install-landing__continue"
@@ -132,7 +179,11 @@ export function CustomerInstallLandingPage({
                 className="customer-install-guide__title"
                 id="customer-install-guide-title"
               >
-                {guide === "ios"
+                {guide === "installed"
+                  ? "App installed"
+                  : guide === "installing"
+                    ? "Installing Premium Collections"
+                    : guide === "ios"
                   ? "Add to Home Screen"
                   : guide === "accepted"
                     ? "Installation requested"
@@ -207,10 +258,40 @@ export function CustomerInstallLandingPage({
               </p>
             )}
 
-            {guide === "accepted" && (
-              <p aria-live="polite" className="customer-install-guide__copy">
-                Your browser accepted the request. Installation is not confirmed
-                until the browser finishes and reports that the app is installed.
+            {(guide === "installing" ||
+              (guide === "accepted" && showInstallProgress)) && (
+              <div className="customer-install-guide__progress-copy">
+                <p className="customer-install-guide__copy" role="status">
+                  {guide === "installing"
+                    ? "Waiting for your browser to finish the installation prompt…"
+                    : "Finishing installation. Your browser does not provide an exact download percentage."}
+                </p>
+                <div
+                  aria-label="App installation in progress"
+                  className="customer-install-guide__progress"
+                  role="progressbar"
+                >
+                  <span />
+                </div>
+              </div>
+            )}
+
+            {guide === "accepted" && !showInstallProgress && (
+              <p className="customer-install-guide__copy" role="status">
+                Your browser accepted the request but has not confirmed that
+                installation finished. Check your phone&apos;s home screen or
+                app drawer. If the app is not there, try the install steps
+                again.
+              </p>
+            )}
+
+            {guide === "installed" && (
+              <p className="customer-install-guide__copy" role="status">
+                Premium Collections is installed. Check your phone&apos;s home
+                screen or app drawer for its icon
+                {isLiveInvitation
+                  ? ", then open it to continue to the live invitation."
+                  : ", then open it to continue."}
               </p>
             )}
 

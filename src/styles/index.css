@@ -962,6 +962,10 @@ button:disabled {
   animation: live-activity-reaction-rise 2.35s ease-out forwards;
 }
 
+.shared-live-activity__reaction--like {
+  animation-name: live-activity-like-rise;
+}
+
 .shared-live-activity__reaction--0 {
   right: 0.7rem;
 }
@@ -1013,6 +1017,23 @@ button:disabled {
   }
   78% {
     opacity: 0.95;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-0.8rem, -6.5rem, 0) scale(1.08);
+  }
+}
+
+@keyframes live-activity-like-rise {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 1rem, 0) scale(0.72);
+  }
+  18% {
+    opacity: 0.5;
+  }
+  78% {
+    opacity: 0.45;
   }
   100% {
     opacity: 0;
@@ -1281,6 +1302,33 @@ button:disabled {
 .customer-offline-notification {
   animation: customer-offline-message-enter 620ms
     cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.customer-live-join-button {
+  animation: customer-live-join-glow 2.2s ease-in-out infinite;
+}
+
+@keyframes customer-live-join-glow {
+  0%,
+  100% {
+    box-shadow:
+      0 0.5rem 1.5rem rgb(80 100 35 / 20%),
+      0 0 0 0 rgb(184 230 92 / 0%);
+    filter: brightness(1);
+  }
+
+  50% {
+    box-shadow:
+      0 0.65rem 1.9rem rgb(80 100 35 / 34%),
+      0 0 0 0.4rem rgb(184 230 92 / 18%);
+    filter: brightness(1.05);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .customer-live-join-button {
+    animation: none;
+  }
 }
 
 .customer-offline-status-indicator {
@@ -4508,12 +4556,18 @@ button.live-room-profile__likes:disabled {
   max-width: min(92%, 29rem);
   align-items: flex-start;
   gap: 0.3rem;
-  border: 0;
-  border-radius: 0.45rem;
-  background: transparent;
-  padding: 0.12rem 0.18rem;
-  box-shadow: none;
-  backdrop-filter: none;
+  border: 1px solid rgb(255 255 255 / 14%);
+  border-radius: 0.85rem;
+  background: linear-gradient(
+    135deg,
+    rgb(255 255 255 / 9%),
+    rgb(255 255 255 / 3%)
+  );
+  padding: 0.42rem 0.58rem;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 7%),
+    0 0.5rem 1.25rem rgb(0 0 0 / 12%);
+  backdrop-filter: blur(10px);
   animation: live-comment-enter 180ms ease-out both;
 }
 
@@ -4521,12 +4575,13 @@ button.live-room-profile__likes:disabled {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 0.18rem;
+  gap: 0.24rem;
   margin: 0;
   overflow-wrap: anywhere;
   color: rgb(255 255 255 / 95%);
-  font-size: 0.86rem;
-  line-height: 1.22rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  line-height: 1.3rem;
   text-shadow: 0 1px 4px rgb(0 0 0 / 98%), 0 0 10px rgb(0 0 0 / 75%);
 }
 
@@ -4534,22 +4589,26 @@ button.live-room-profile__likes:disabled {
   display: inline-flex;
   max-width: 100%;
   align-items: center;
-  border: 1px solid rgb(255 255 255 / 24%);
+  border: 1px solid rgb(184 230 92 / 50%);
   border-radius: 999px;
-  background: rgb(255 255 255 / 11%);
-  padding: 0.1rem 0.5rem;
-  color: #fff;
-  font-size: 0.7rem;
-  font-weight: 750;
-  letter-spacing: 0.005em;
-  line-height: 1rem;
+  background: linear-gradient(
+    110deg,
+    rgb(184 230 92 / 18%),
+    rgb(255 255 255 / 6%)
+  );
+  padding: 0.12rem 0.55rem;
+  color: #e7f7bd;
+  font-size: 0.72rem;
+  font-weight: 850;
+  letter-spacing: 0.035em;
+  line-height: 1.05rem;
   overflow-wrap: anywhere;
   backdrop-filter: blur(8px);
 }
 
 .live-comment-entry__message {
   display: block;
-  font-weight: 450;
+  font-weight: 650;
   white-space: pre-wrap;
 }
 
@@ -5207,6 +5266,13 @@ button.live-room-profile__likes:disabled {
 .live-share-option__icon--whatsapp {
   background: #e1f7e9;
   color: #16834a;
+}
+
+.live-share-option__brand-logo {
+  display: block;
+  width: 1.65rem;
+  height: 1.65rem;
+  object-fit: contain;
 }
 
 .live-share-option__icon--facebook {
@@ -6903,26 +6969,20 @@ button.live-room-profile__likes:disabled {
   position: relative;
 }
 
-.live-contact-details--welcome {
-  top: max(4.5rem, calc(env(safe-area-inset-top, 0px) + 1rem));
-  right: max(0.65rem, env(safe-area-inset-right, 0px));
-  z-index: 20;
-}
-
 .live-contact-details__item {
   display: inline-flex;
   min-width: 0;
-  min-height: 2rem;
+  min-height: 1.8rem;
   align-items: center;
-  gap: 0.3rem;
-  border: 1px solid rgb(255 255 255 / 22%);
+  gap: 0.25rem;
+  border: 1px solid rgb(255 255 255 / 18%);
   border-radius: 999px;
-  background: rgb(12 14 16 / 66%);
-  padding: 0.25rem 0.45rem;
+  background: rgb(12 14 16 / 42%);
+  padding: 0.2rem 0.4rem;
   color: #fff;
-  box-shadow: 0 3px 12px rgb(0 0 0 / 22%);
-  backdrop-filter: blur(8px);
-  font-size: 0.67rem;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 18%);
+  backdrop-filter: blur(6px);
+  font-size: 0.63rem;
   line-height: 1;
   text-decoration: none;
   white-space: nowrap;
@@ -6936,7 +6996,12 @@ button.live-room-profile__likes:disabled {
 
 .live-contact-details__item:hover {
   border-color: rgb(255 255 255 / 42%);
-  background: rgb(12 14 16 / 82%);
+  background: rgb(12 14 16 / 68%);
+}
+
+.live-contact-details__whatsapp:hover {
+  border-color: rgb(37 211 102 / 70%);
+  background: rgb(37 211 102 / 15%);
 }
 
 .live-contact-details__item:active {
@@ -6948,14 +7013,34 @@ button.live-room-profile__likes:disabled {
   outline-offset: 2px;
 }
 
-.live-contact-details__whatsapp > svg {
+.live-contact-details__brand-logo {
+  display: block;
   flex: none;
-  color: #25d366;
+  object-fit: contain;
 }
 
-.live-contact-details__momo > svg:first-child {
+.live-contact-details__brand-logo--whatsapp {
+  width: 1.125rem;
+  height: 1.125rem;
+}
+
+.live-contact-details__brand-logo--momo {
+  width: 1.2rem;
+  height: 1.2rem;
+}
+
+.live-contact-details__open-icon {
   flex: none;
-  color: #b8e65c;
+  color: #25d366;
+  opacity: 0.8;
+  transition:
+    opacity 140ms ease,
+    transform 140ms ease;
+}
+
+.live-contact-details__whatsapp:hover .live-contact-details__open-icon {
+  opacity: 1;
+  transform: translate(1px, -1px);
 }
 
 .live-contact-details__momo > svg:last-child {
@@ -7183,6 +7268,44 @@ button.live-room-profile__likes:disabled {
   border-radius: 0.875rem;
   color: #58430b;
   background: #fff7db;
+}
+
+.customer-install-guide__progress-copy {
+  margin-top: 0.25rem;
+}
+
+.customer-install-guide__progress {
+  height: 0.5rem;
+  margin-top: 0.8rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgb(23 23 23 / 12%);
+}
+
+.customer-install-guide__progress span {
+  display: block;
+  width: 36%;
+  height: 100%;
+  border-radius: inherit;
+  background: #b8e65c;
+  animation: customer-install-progress-sweep 1.15s ease-in-out infinite alternate;
+}
+
+@keyframes customer-install-progress-sweep {
+  from {
+    transform: translateX(-120%);
+  }
+
+  to {
+    transform: translateX(320%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .customer-install-guide__progress span {
+    width: 100%;
+    animation: none;
+  }
 }
 
 .customer-install-guide__steps {
@@ -7478,6 +7601,13 @@ button.live-room-profile__likes:disabled {
   position: fixed;
   z-index: 1400;
   inset: 0;
+  display: grid;
+  place-items: center;
+  padding:
+    max(0.75rem, env(safe-area-inset-top, 0px))
+    max(0.75rem, env(safe-area-inset-right, 0px))
+    max(0.75rem, env(safe-area-inset-bottom, 0px))
+    max(0.75rem, env(safe-area-inset-left, 0px));
   isolation: isolate;
 }
 
@@ -7488,29 +7618,34 @@ button.live-room-profile__likes:disabled {
   height: 100%;
   border: 0;
   padding: 0;
-  background: rgb(0 0 0 / 58%);
+  background: rgb(0 0 0 / 18%);
+  backdrop-filter: blur(1px);
   cursor: default;
 }
 
 .live-control-drawer__panel {
-  position: absolute;
-  inset-block: 0;
-  inset-inline-end: 0;
+  position: relative;
   display: flex;
-  width: min(28rem, 100vw);
+  width: min(24rem, 100%);
   max-width: 100%;
   min-width: 0;
+  max-height: min(36rem, calc(100vh - 2rem));
+  max-height: min(
+    36rem,
+    calc(
+      100dvh - env(safe-area-inset-top, 0px) -
+        env(safe-area-inset-bottom, 0px) - 2rem
+    )
+  );
+  min-height: 0;
   flex-direction: column;
   overflow: hidden;
-  padding:
-    env(safe-area-inset-top, 0px)
-    env(safe-area-inset-right, 0px)
-    env(safe-area-inset-bottom, 0px)
-    env(safe-area-inset-left, 0px);
-  border-left: 1px solid rgb(255 255 255 / 14%);
+  border: 1px solid rgb(255 255 255 / 20%);
+  border-radius: 1.125rem;
   color: #fff;
-  background: #171717;
-  box-shadow: -1rem 0 3rem rgb(0 0 0 / 32%);
+  background: rgb(23 23 23 / 54%);
+  box-shadow: 0 1.5rem 4rem rgb(0 0 0 / 34%);
+  backdrop-filter: blur(18px) saturate(120%);
   animation: live-control-drawer-enter 180ms ease-out both;
 }
 
@@ -7521,8 +7656,7 @@ button.live-room-profile__likes:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
-  padding: 0.75rem max(1rem, env(safe-area-inset-right, 0px))
-    0.75rem max(1rem, env(safe-area-inset-left, 0px));
+  padding: 0.75rem 1rem;
   border-bottom: 1px solid rgb(255 255 255 / 12%);
 }
 
@@ -7554,9 +7688,7 @@ button.live-room-profile__likes:disabled {
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 1rem max(1rem, env(safe-area-inset-right, 0px))
-    max(1rem, env(safe-area-inset-bottom, 0px))
-    max(1rem, env(safe-area-inset-left, 0px));
+  padding: 1rem;
 }
 
 .live-toolbar-panel {
@@ -7579,12 +7711,12 @@ button.live-room-profile__likes:disabled {
 
 @keyframes live-control-drawer-enter {
   from {
-    transform: translateX(1rem);
-    opacity: 0.65;
+    transform: scale(0.97);
+    opacity: 0.7;
   }
 
   to {
-    transform: translateX(0);
+    transform: scale(1);
     opacity: 1;
   }
 }

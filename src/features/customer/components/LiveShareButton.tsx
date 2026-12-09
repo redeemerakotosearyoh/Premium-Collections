@@ -4,26 +4,30 @@ import {
   Check,
   Copy,
   Mail,
-  MessageCircle,
   MessageSquareText,
   Send,
   X,
 } from "lucide-react";
-import { buildLiveInvitationUrl } from "../liveRoomLinks";
+import { buildLiveRoomUrl } from "../liveRoomLinks";
 import shareReferenceImage from "../../../assets/reference-share-icon.png";
+import whatsappGlyph from "../../../assets/whatsapp-glyph-green.svg";
 import { Button } from "../../../components/ui/Button";
 
 type LiveShareButtonProps = {
   videoId: string | null;
+  sessionId: string | null;
 };
 
-export function LiveShareButton({ videoId }: LiveShareButtonProps) {
+export function LiveShareButton({ videoId, sessionId }: LiveShareButtonProps) {
   const shareOptionsId = useId();
   const shareFeedbackId = `${shareOptionsId}-feedback`;
   const [feedback, setFeedback] = useState("");
   const [isOpen, setIsOpen] = useState(false);
 
-  const liveUrl = videoId ? buildLiveInvitationUrl() : "";
+  const liveUrl =
+    videoId && sessionId
+      ? buildLiveRoomUrl(videoId, sessionId, window.location.origin)
+      : "";
   const shareMessage = "Join Premium Collections Live Shopping now.";
   const encodedShareText = encodeURIComponent(`${shareMessage} ${liveUrl}`);
   const facebookMessengerUrl = `fb-messenger://share?link=${encodeURIComponent(liveUrl)}`;
@@ -71,7 +75,7 @@ export function LiveShareButton({ videoId }: LiveShareButtonProps) {
         />
         <span className="live-action-label">Share</span>
       </Button>
-      {isOpen && videoId
+      {isOpen && liveUrl
         ? createPortal(
             <div
               aria-labelledby={`${shareOptionsId}-title`}
@@ -102,7 +106,13 @@ export function LiveShareButton({ videoId }: LiveShareButtonProps) {
                   title="Open WhatsApp to choose a recipient"
                 >
                   <span className="live-share-option__icon live-share-option__icon--whatsapp">
-                    <MessageCircle aria-hidden="true" size={21} />
+                    <img
+                      alt=""
+                      className="live-share-option__brand-logo"
+                      height={26}
+                      src={whatsappGlyph}
+                      width={26}
+                    />
                   </span>
                   <span>WhatsApp</span>
                 </a>

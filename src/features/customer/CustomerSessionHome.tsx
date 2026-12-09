@@ -143,7 +143,7 @@ export function CustomerSessionHome({
                   the live room.
                 </p>
                 <button
-                  className="inline-flex min-h-14 w-full items-center justify-center rounded-full bg-[#B8E65C] px-6 py-3 text-sm font-black tracking-[0.12em] text-[#171717] shadow-[0_8px_24px_rgba(80,100,35,0.2)] transition-transform hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#573b48]/25 disabled:cursor-wait disabled:opacity-70"
+                  className="customer-live-join-button inline-flex min-h-14 w-full items-center justify-center rounded-full bg-[#B8E65C] px-6 py-3 text-sm font-black tracking-[0.12em] text-[#171717] shadow-[0_8px_24px_rgba(80,100,35,0.2)] transition-transform hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#573b48]/25 disabled:cursor-wait disabled:opacity-70"
                   onClick={onJoinLive}
                   type="button"
                 >

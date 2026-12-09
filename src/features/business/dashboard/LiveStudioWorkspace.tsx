@@ -562,6 +562,7 @@ function ConnectedLiveStudio({
             roseCount={operations.snapshot?.roseCount ?? null}
             shareControl={
               <LiveShareButton
+                sessionId={session?.status === "live" ? session.sessionId : null}
                 videoId={videoId}
               />
             }

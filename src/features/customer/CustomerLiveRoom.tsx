@@ -320,6 +320,11 @@ export function CustomerLiveRoom({
               roseCount={operations.snapshot?.roseCount ?? null}
               shareControl={
                 <LiveShareButton
+                  sessionId={
+                    liveSession.session?.status === "live"
+                      ? liveSession.session.sessionId
+                      : null
+                  }
                   videoId={videoId}
                 />
               }
