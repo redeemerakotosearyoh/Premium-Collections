@@ -19,6 +19,15 @@ export const youtubeLivePlaybackPolicy: Readonly<{
   maxBufferingRecoveryAttempts: number;
 }>;
 
+export function isRetryableYouTubePlayerState(
+  state: number,
+  playerStates: Readonly<{
+    UNSTARTED: number;
+    PAUSED: number;
+    CUED: number;
+  }>,
+): boolean;
+
 export function getLiveEdgeEstimate(
   currentTime: number,
   duration: number,

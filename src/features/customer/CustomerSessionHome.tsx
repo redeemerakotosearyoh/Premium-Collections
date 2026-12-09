@@ -12,7 +12,9 @@ type CustomerSessionHomeProps = {
   isLiveVideoUnavailable?: boolean;
   notificationNotice?: string | null;
   waitingState?: "searching" | "preparing" | "connecting" | "reconnecting" | "ended";
+  isLiveInvitationReady?: boolean;
   onEditName: () => void;
+  onJoinLive?: () => void;
   onBack: () => void;
 };
 
@@ -21,7 +23,9 @@ export function CustomerSessionHome({
   isLiveVideoUnavailable = false,
   notificationNotice = null,
   waitingState = "searching",
+  isLiveInvitationReady = false,
   onEditName,
+  onJoinLive,
   onBack,
 }: CustomerSessionHomeProps) {
   const displayName = useMemo(
@@ -86,33 +90,57 @@ export function CustomerSessionHome({
             >
               <span
                 aria-hidden="true"
-                className="customer-offline-status-indicator"
+                className={`customer-offline-status-indicator${isLiveInvitationReady ? " customer-offline-status-indicator--live" : ""}`}
               />
               <span className="customer-offline-searching-label">
-                <span className="customer-offline-searching-label__text customer-offline-searching-label__text--typing">
-                  {waitingState === "preparing"
-                      ? "OWNER PREPARING"
-                      : waitingState === "connecting"
-                        ? "CONNECTING LIVE"
-                        : waitingState === "reconnecting"
-                          ? "RECONNECTING"
-                          : waitingState === "ended"
-                            ? "LIVE ENDED"
-                            : "SEARCHING FOR LIVE"}
-                </span>
-                <span
-                  aria-hidden="true"
-                  className="customer-offline-searching-label__cursor customer-offline-searching-label__cursor--typing"
-                />
+                {isLiveInvitationReady ? (
+                  <span className="customer-offline-searching-label__text">
+                    LIVE NOW
+                  </span>
+                ) : (
+                  <>
+                    <span className="customer-offline-searching-label__text customer-offline-searching-label__text--typing">
+                      {waitingState === "preparing"
+                        ? "OWNER PREPARING"
+                        : waitingState === "connecting"
+                          ? "CONNECTING LIVE"
+                          : waitingState === "reconnecting"
+                            ? "RECONNECTING"
+                            : waitingState === "ended"
+                              ? "LIVE ENDED"
+                              : "SEARCHING FOR LIVE"}
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="customer-offline-searching-label__cursor customer-offline-searching-label__cursor--typing"
+                    />
+                  </>
+                )}
               </span>
             </p>
             <h1
               className="mx-auto mt-4 max-w-[12ch] font-heading text-[2.4rem] font-semibold leading-[1.06] tracking-tight sm:text-5xl"
               id="customer-offline-title"
             >
-              Daavi’s live will appear here.
+              {isLiveInvitationReady
+                ? "Daavi is live now."
+                : "Daavi’s live will appear here."}
             </h1>
-            {isLiveVideoUnavailable && (
+            {isLiveInvitationReady ? (
+              <div className="mx-auto mt-4 grid max-w-lg gap-3">
+                <p className="text-sm leading-6 text-[#69665f]">
+                  The verified live stream is ready. Tap below to join Daavi in
+                  the live room.
+                </p>
+                <button
+                  className="inline-flex min-h-14 w-full items-center justify-center rounded-full bg-[#B8E65C] px-6 py-3 text-sm font-black tracking-[0.12em] text-[#171717] shadow-[0_8px_24px_rgba(80,100,35,0.2)] transition-transform hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#573b48]/25 disabled:cursor-wait disabled:opacity-70"
+                  onClick={onJoinLive}
+                  type="button"
+                >
+                  CLICK TO JOIN LIVE
+                </button>
+              </div>
+            ) : isLiveVideoUnavailable ? (
               <div
                 className="mx-auto mt-3 max-w-lg rounded-control border border-[#e1dadd] bg-white/80 px-4 py-3 text-sm leading-5 text-[#573b48]"
                 role="status"
@@ -122,7 +150,7 @@ export function CustomerSessionHome({
                   while Premium Collections connects it automatically.
                 </p>
               </div>
-            )}
+            ) : null}
             {notificationNotice && (
               <p
                 className="mx-auto mt-3 max-w-lg rounded-control border border-[#e1dadd] bg-white/80 px-4 py-3 text-sm leading-5 text-[#573b48]"

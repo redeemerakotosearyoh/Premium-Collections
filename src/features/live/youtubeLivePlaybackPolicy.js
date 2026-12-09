@@ -19,6 +19,14 @@ export const youtubeLivePlaybackPolicy = Object.freeze({
   maxBufferingRecoveryAttempts: 3,
 });
 
+export function isRetryableYouTubePlayerState(state, playerStates) {
+  return (
+    state === playerStates.UNSTARTED ||
+    state === playerStates.PAUSED ||
+    state === playerStates.CUED
+  );
+}
+
 export function getLiveEdgeEstimate(currentTime, duration) {
   if (
     !Number.isFinite(currentTime) ||

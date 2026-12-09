@@ -37,7 +37,10 @@ const {
 } = await import(
   `data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`
 );
-const { getLiveEdgeEstimate } = await import(policyModuleUrl);
+const {
+  getLiveEdgeEstimate,
+  isRetryableYouTubePlayerState,
+} = await import(policyModuleUrl);
 
 test("backend URL validation extracts supported YouTube video identifiers", () => {
   const videoId = "dQw4w9WgXcQ";
@@ -167,4 +170,36 @@ test("live-edge estimate only recommends bounded recovery when materially behind
     isBehind: true,
     targetSeconds: 88,
   });
+});
+
+test("YouTube playback recovery handles autoplay-blocked unstarted players", () => {
+  const playerStates = {
+    UNSTARTED: -1,
+    ENDED: 0,
+    PLAYING: 1,
+    PAUSED: 2,
+    BUFFERING: 3,
+    CUED: 5,
+  };
+
+  assert.equal(
+    isRetryableYouTubePlayerState(playerStates.UNSTARTED, playerStates),
+    true,
+  );
+  assert.equal(
+    isRetryableYouTubePlayerState(playerStates.PAUSED, playerStates),
+    true,
+  );
+  assert.equal(
+    isRetryableYouTubePlayerState(playerStates.CUED, playerStates),
+    true,
+  );
+  assert.equal(
+    isRetryableYouTubePlayerState(playerStates.PLAYING, playerStates),
+    false,
+  );
+  assert.equal(
+    isRetryableYouTubePlayerState(playerStates.BUFFERING, playerStates),
+    false,
+  );
 });

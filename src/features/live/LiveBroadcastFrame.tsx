@@ -1,7 +1,10 @@
-import { Video } from "lucide-react";
+import { LoaderCircle, Video } from "lucide-react";
 import { useEffect, useState } from "react";
 import { YouTubeLivePlayer } from "./YouTubeLivePlayer";
-import type { YouTubePlaybackState } from "./youtubePlayback";
+import {
+  INITIAL_YOUTUBE_PLAYBACK,
+  type YouTubePlaybackState,
+} from "./youtubePlayback";
 import type { YouTubePlayer } from "./youtubeIframeApi";
 
 type LiveBroadcastFrameProps = {
@@ -39,9 +42,35 @@ export function LiveBroadcastFrame({
   allowPlayerReconnect = false,
   showAudioActionByDefault = false,
 }: LiveBroadcastFrameProps) {
-  const [reconnectNonce, setReconnectNonce] = useState(0);
-  const [reconnectAttempts, setReconnectAttempts] = useState(0);
-  const [playbackFailed, setPlaybackFailed] = useState(false);
+  const [reportedPlayback, setReportedPlayback] = useState({
+    videoId,
+    state: INITIAL_YOUTUBE_PLAYBACK,
+  });
+  const [recovery, setRecovery] = useState({
+    videoId,
+    nonce: 0,
+    attempts: 0,
+  });
+  const playbackState =
+    reportedPlayback.videoId === videoId
+      ? reportedPlayback.state
+      : INITIAL_YOUTUBE_PLAYBACK;
+  const activeRecovery =
+    recovery.videoId === videoId
+      ? recovery
+      : { videoId, nonce: 0, attempts: 0 };
+  const reconnectNonce = activeRecovery.nonce;
+  const reconnectAttempts = activeRecovery.attempts;
+  const playbackFailed =
+    playbackState.status === "error" ||
+    playbackState.status === "unavailable";
+  const isWaitingForPlayback = Boolean(
+    videoId &&
+      playbackState.status !== "playing" &&
+      playbackState.status !== "ended" &&
+      playbackState.status !== "unavailable" &&
+      playbackState.status !== "error",
+  );
 
   const handleStatus = (
     state: YouTubePlaybackState,
@@ -50,11 +79,13 @@ export function LiveBroadcastFrame({
     reportedConnectionGeneration?: number,
     reportedReadinessEpoch?: number,
   ) => {
-    setPlaybackFailed(
-      state.status === "error" || state.status === "unavailable",
-    );
+    setReportedPlayback({ videoId, state });
     if (state.status === "playing") {
-      setReconnectAttempts(0);
+      setRecovery((current) =>
+        current.videoId === videoId
+          ? { ...current, attempts: 0 }
+          : current,
+      );
     }
     onPlaybackStatusChange?.(
       state,
@@ -69,9 +100,17 @@ export function LiveBroadcastFrame({
     if (reconnectAttempts >= 3) {
       return;
     }
-    setReconnectAttempts((current) => current + 1);
-    setReconnectNonce((current) => current + 1);
-    setPlaybackFailed(false);
+    setRecovery((current) => {
+      const currentVideoRecovery =
+        current.videoId === videoId
+          ? current
+          : { videoId, nonce: 0, attempts: 0 };
+      return {
+        ...currentVideoRecovery,
+        nonce: currentVideoRecovery.nonce + 1,
+        attempts: currentVideoRecovery.attempts + 1,
+      };
+    });
   };
 
   useEffect(() => {
@@ -82,14 +121,22 @@ export function LiveBroadcastFrame({
     ) {
       const delay = [2_000, 4_000, 8_000, 12_000][reconnectAttempts] ?? 12_000;
       const timer = window.setTimeout(() => {
-        setReconnectAttempts((current) => current + 1);
-        setReconnectNonce((current) => current + 1);
-        setPlaybackFailed(false);
+        setRecovery((current) => {
+          const currentVideoRecovery =
+            current.videoId === videoId
+              ? current
+              : { videoId, nonce: 0, attempts: 0 };
+          return {
+            ...currentVideoRecovery,
+            nonce: currentVideoRecovery.nonce + 1,
+            attempts: currentVideoRecovery.attempts + 1,
+          };
+        });
       }, delay);
       return () => window.clearTimeout(timer);
     }
     return undefined;
-  }, [allowPlayerReconnect, playbackFailed, reconnectAttempts]);
+  }, [allowPlayerReconnect, playbackFailed, reconnectAttempts, videoId]);
 
   return (
     <div
@@ -119,6 +166,20 @@ export function LiveBroadcastFrame({
             title={title}
             videoId={videoId}
           />
+          {isWaitingForPlayback && (
+            <div
+              className="pointer-events-none absolute inset-0 z-30 grid place-items-center bg-charcoal/75 px-6 text-center"
+              role="status"
+            >
+              <span className="grid justify-items-center gap-3 text-sm font-medium text-white">
+                <LoaderCircle
+                  aria-hidden="true"
+                  className="size-8 animate-spin text-[#B8E65C]"
+                />
+                <span>{playbackState.message}</span>
+              </span>
+            </div>
+          )}
           {allowPlayerReconnect &&
             playbackFailed &&
             reconnectAttempts < 3 && (

@@ -32,6 +32,7 @@ export type YouTubeIframeApi = {
   ) => YouTubePlayer;
   PlayerState: {
     ENDED: number;
+    UNSTARTED: number;
     PLAYING: number;
     PAUSED: number;
     BUFFERING: number;

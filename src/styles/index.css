@@ -1303,6 +1303,14 @@ button:disabled {
   animation: customer-offline-status-spin 850ms linear infinite;
 }
 
+.customer-offline-status-indicator--live::before {
+  inset: 0.2rem;
+  border: 0;
+  background: #527d34;
+  box-shadow: 0 0 0 0.2rem rgb(82 125 52 / 16%);
+  animation: none;
+}
+
 @keyframes customer-offline-status-spin {
   to {
     transform: rotate(360deg);
@@ -3311,19 +3319,41 @@ button:disabled {
 }
 
 .live-viewer-ranking {
-  position: absolute;
-  z-index: 70;
-  top: calc(100% + 0.5rem);
-  right: 0;
-  width: min(21rem, calc(100vw - 2rem));
+  position: fixed;
+  z-index: 1000;
+  top: 50%;
+  left: 50%;
+  box-sizing: border-box;
+  width: min(
+    21rem,
+    calc(
+      100vw - env(safe-area-inset-left, 0px) -
+        env(safe-area-inset-right, 0px) - 2rem
+    )
+  );
   max-height: min(65svh, 30rem);
-  overflow: hidden;
+  max-height: calc(
+    100dvh - env(safe-area-inset-top, 0px) -
+      env(safe-area-inset-bottom, 0px) - 2rem
+  );
+  overflow-y: auto;
   border: 1px solid rgb(255 255 255 / 13%);
   border-radius: 1rem;
   background: rgb(12 12 12 / 96%);
   padding: 0.85rem;
   box-shadow: 0 16px 45px rgb(0 0 0 / 45%);
   backdrop-filter: blur(16px);
+  transform: translate(-50%, -50%);
+  -webkit-overflow-scrolling: touch;
+}
+
+.live-viewer-ranking-backdrop {
+  position: fixed;
+  z-index: 999;
+  inset: 0;
+  border: 0;
+  background: rgb(0 0 0 / 52%);
+  padding: 0;
 }
 
 .live-share-control {

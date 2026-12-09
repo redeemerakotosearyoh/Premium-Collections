@@ -14,6 +14,7 @@ import {
 } from "./youtubeIframeApi";
 import {
   getLiveEdgeEstimate,
+  isRetryableYouTubePlayerState,
   youtubeLivePlaybackPolicy,
 } from "./youtubeLivePlaybackPolicy.js";
 
@@ -233,10 +234,7 @@ function YouTubeLivePlayerInstance({
         setShowPlayAction(false);
         return;
       }
-      if (
-        state !== api.PlayerState.PAUSED &&
-        state !== api.PlayerState.CUED
-      ) {
+      if (!isRetryableYouTubePlayerState(state, api.PlayerState)) {
         return;
       }
       if (playRecoveryAttempts >= youtubeLivePlaybackPolicy.maxPlayAttempts) {
@@ -254,10 +252,7 @@ function YouTubeLivePlayerInstance({
         if (!active || !player || !playerReady) return;
         try {
           const currentState = player.getPlayerState();
-          if (
-            currentState !== api.PlayerState.PAUSED &&
-            currentState !== api.PlayerState.CUED
-          ) {
+          if (!isRetryableYouTubePlayerState(currentState, api.PlayerState)) {
             return;
           }
           playRecoveryAttempts += 1;
@@ -274,8 +269,10 @@ function YouTubeLivePlayerInstance({
               try {
                 const latestState = player.getPlayerState();
                 if (
-                  latestState === api.PlayerState.PAUSED ||
-                  latestState === api.PlayerState.CUED
+                  isRetryableYouTubePlayerState(
+                    latestState,
+                    api.PlayerState,
+                  )
                 ) {
                   setShowPlayAction(true);
                 }
@@ -306,7 +303,7 @@ function YouTubeLivePlayerInstance({
           return;
         }
         const state = player.getPlayerState();
-        if (state === api.PlayerState.PAUSED || state === api.PlayerState.CUED) {
+        if (isRetryableYouTubePlayerState(state, api.PlayerState)) {
           recoverPausedPlayback(api);
         }
         const currentTime = player.getCurrentTime();
@@ -519,8 +516,10 @@ function YouTubeLivePlayerInstance({
                 try {
                   const currentState = target.getPlayerState();
                   if (
-                    currentState === api.PlayerState.PAUSED ||
-                    currentState === api.PlayerState.CUED
+                    isRetryableYouTubePlayerState(
+                      currentState,
+                      api.PlayerState,
+                    )
                   ) {
                     recoverPausedPlayback(api);
                   }
@@ -577,8 +576,7 @@ function YouTubeLivePlayerInstance({
                 startReadinessHeartbeat(api);
                 startLiveSync(api);
               } else if (
-                data === api.PlayerState.PAUSED ||
-                data === api.PlayerState.CUED
+                isRetryableYouTubePlayerState(data, api.PlayerState)
               ) {
                 recoverPausedPlayback(api);
               }

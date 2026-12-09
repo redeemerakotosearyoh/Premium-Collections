@@ -2,7 +2,6 @@ import {
   lazy,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -126,7 +125,6 @@ export default function App() {
   const [pathname, setPathname] = useState(() => window.location.pathname);
   const [routeSearch, setRouteSearch] = useState(() => window.location.search);
   const routeHistory = useRef<string[]>([getCurrentRoute()]);
-  const lastAutoJoinedLiveSessionId = useRef<string | null>(null);
   const [liveAdminRole, setLiveAdminRole] = useState<
     "business-owner" | "developer" | null
   >(null);
@@ -185,7 +183,6 @@ export default function App() {
   const handleBack = useCallback(
     (fallback = "/") => {
       if (joinedLiveSessionId) {
-        lastAutoJoinedLiveSessionId.current = null;
         setJoinedLiveSessionId(null);
         return;
       }
@@ -475,6 +472,17 @@ export default function App() {
     liveSession.isLoading,
     liveSession.error,
   );
+  const customerInvitationSessionId = getCustomerAutoEntrySessionId({
+    session: currentLiveSession,
+    notificationTarget: customerNotificationTarget,
+    customerId: customerIdentity?.customerId ?? null,
+    lastAutoJoinedSessionId: null,
+    isCustomerRoute,
+    shouldShowInstallLanding,
+    isEditingCustomerName,
+    sessionIsLoading: liveSession.isLoading,
+    sessionError: liveSession.error,
+  });
 
   useEffect(() => {
     const themeColor = document.querySelector<HTMLMetaElement>(
@@ -484,52 +492,6 @@ export default function App() {
       themeColor.content = browserThemeColor;
     }
   }, [browserThemeColor]);
-
-  useLayoutEffect(() => {
-    if (
-      !isCustomerRoute ||
-      shouldShowInstallLanding ||
-      !customerIdentity?.customerId ||
-      isEditingCustomerName
-    ) {
-      return;
-    }
-
-    if (currentLiveSession?.status === "offline") {
-      lastAutoJoinedLiveSessionId.current = null;
-      return;
-    }
-
-    const sessionId = getCustomerAutoEntrySessionId({
-      session: currentLiveSession,
-      notificationTarget: customerNotificationTarget,
-      customerId: customerIdentity.customerId,
-      lastAutoJoinedSessionId: lastAutoJoinedLiveSessionId.current,
-      isCustomerRoute,
-      shouldShowInstallLanding,
-      isEditingCustomerName,
-      sessionIsLoading: liveSession.isLoading,
-      sessionError: liveSession.error,
-    });
-    if (!sessionId) {
-      return;
-    }
-
-    lastAutoJoinedLiveSessionId.current = sessionId;
-    setJoinedLiveSessionId(sessionId);
-  }, [
-    currentLiveSession?.status,
-    currentLiveSession,
-    customerIdentity?.customerId,
-    isCustomerRoute,
-    isEditingCustomerName,
-    liveSession.error,
-    liveSession.isLoading,
-    shouldShowInstallLanding,
-    customerNotificationTarget,
-    pathname,
-    routeSearch,
-  ]);
 
   useEffect(() => {
     if (!isCustomerRoute || shouldShowInstallLanding) {
@@ -819,7 +781,6 @@ export default function App() {
           );
         }
 
-        lastAutoJoinedLiveSessionId.current = null;
         setCustomerIdentity(nextIdentity);
         setCustomerIdentityNotice(nextNotice);
         setIsEditingCustomerName(false);
@@ -1010,7 +971,6 @@ export default function App() {
       customer={customerIdentity.details}
       customerId={customerIdentity.customerId}
       onExit={() => {
-        lastAutoJoinedLiveSessionId.current = null;
         setJoinedLiveSessionId(null);
       }}
       onNavigate={navigate}
@@ -1021,6 +981,7 @@ export default function App() {
     <CustomerSessionHome
       customer={customerIdentity.details}
       isLiveVideoUnavailable={isCustomerWaitingForVideo}
+      isLiveInvitationReady={Boolean(customerInvitationSessionId)}
       notificationNotice={
         customerNotificationIsStale
           ? "This live invitation is no longer current. Stay here to see when the next session is ready."
@@ -1036,6 +997,23 @@ export default function App() {
                 ? "ended"
                 : "searching"
       }
+      onJoinLive={() => {
+        const sessionId = customerInvitationSessionId;
+        if (
+          !sessionId ||
+          currentLiveSession?.sessionId !== sessionId ||
+          !canCustomerEnterLiveSession(currentLiveSession)
+        ) {
+          void refreshLiveSession().catch((error: unknown) => {
+            console.error(
+                "Could not refresh the customer live invitation.",
+                error instanceof Error ? error.name : "UnknownError",
+            );
+          });
+          return;
+        }
+        setJoinedLiveSessionId(sessionId);
+      }}
       onEditName={() => setIsEditingCustomerName(true)}
       onBack={() => setIsEditingCustomerName(true)}
     />
