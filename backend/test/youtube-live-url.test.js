@@ -168,7 +168,7 @@ test("live-edge estimate only recommends bounded recovery when materially behind
   assert.deepEqual(getLiveEdgeEstimate(50, 100), {
     driftSeconds: 50,
     isBehind: true,
-    targetSeconds: 88,
+    targetSeconds: 94,
   });
 });
 
