@@ -31,7 +31,10 @@ export class SupabaseLiveRoomStore {
           verifiedAt: state.youtube_verified_at,
           updatedAt: state.youtube_updated_at,
           updatedBy: state.youtube_updated_by,
-        })
+        },
+        state.session_status === "live" &&
+          state.session_video_id === state.youtube_video_id,
+      )
       : null;
   }
 
@@ -442,7 +445,7 @@ function readAuditEntry(row) {
   };
 }
 
-function publicConnection(connection) {
+function publicConnection(connection, belongsToActiveSession = false) {
   if (!connection) {
     return null;
   }
@@ -451,7 +454,8 @@ function publicConnection(connection) {
     connection.status === "live" &&
     typeof connection.verifiedAt === "string" &&
     !Number.isNaN(Date.parse(connection.verifiedAt)) &&
-    Date.parse(connection.verifiedAt) >= Date.now() - 5 * 60_000;
+    (belongsToActiveSession ||
+      Date.parse(connection.verifiedAt) >= Date.now() - 5 * 60_000);
   return {
     ...publicValue,
     status: connection.status === "live" && !verifiedLive

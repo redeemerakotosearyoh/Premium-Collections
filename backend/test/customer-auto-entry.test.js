@@ -5,6 +5,11 @@ import {
   getCustomerNotificationTarget,
   isCustomerNotificationTargetStale,
 } from "../../src/features/live/customerAutoEntry.ts";
+import {
+  canReportLivePlaybackReadiness,
+  canConfirmLiveStartFromPreview,
+  isVerifiedLiveConnection,
+} from "../../src/features/live/sharedYouTubeConnectionContext.ts";
 
 const session = {
   sessionId: "session-current",
@@ -23,11 +28,6 @@ const session = {
 function getEntryId(overrides = {}) {
   return getCustomerAutoEntrySessionId({
     session,
-    connection: {
-      status: "live",
-      videoId: session.videoId,
-      verifiedAt: new Date().toISOString(),
-    },
     customerId: "customer-1",
     lastAutoJoinedSessionId: null,
     isCustomerRoute: true,
@@ -35,8 +35,6 @@ function getEntryId(overrides = {}) {
     isEditingCustomerName: false,
     sessionIsLoading: false,
     sessionError: null,
-    connectionIsLoading: false,
-    connectionError: null,
     ...overrides,
   });
 }
@@ -55,7 +53,7 @@ test("notification links auto-enter only the matching verified session and video
   assert.equal(getEntryId({ notificationTarget: target }), "session-current");
 });
 
-test("customers already on the waiting interface auto-enter when the session is ready", () => {
+test("customers auto-enter from the authoritative backend session when playback is verified", () => {
   assert.equal(getEntryId(), "session-current");
   assert.equal(getEntryId({ customerId: null }), null);
   assert.equal(
@@ -64,9 +62,15 @@ test("customers already on the waiting interface auto-enter when the session is 
     }),
     null,
   );
+  assert.equal(
+    getEntryId({
+      session: { ...session, entryVerification: null, playbackReady: false },
+    }),
+    null,
+  );
 });
 
-test("stable live-room invitations resolve the current active session", () => {
+test("stable live-room invitations resolve the current verified session", () => {
   const target = getCustomerNotificationTarget("/live/abcDEF_1234", "");
 
   assert.deepEqual(target, {
@@ -78,11 +82,18 @@ test("stable live-room invitations resolve the current active session", () => {
   assert.equal(
     isCustomerNotificationTargetStale(
       target,
-      { ...session, videoId: "different_123" },
+      { ...session, videoId: "newvideo123" },
       false,
       null,
     ),
-    true,
+    false,
+  );
+  assert.equal(
+    getEntryId({
+      notificationTarget: target,
+      session: { ...session, sessionId: "session-next", videoId: "newvideo123" },
+    }),
+    "session-next",
   );
 });
 
@@ -105,6 +116,24 @@ test("stable live-room invitations remain reusable after leaving", () => {
   );
 });
 
+test("the canonical stable room link resolves a future active session", () => {
+  const target = getCustomerNotificationTarget("/live", "");
+
+  assert.deepEqual(target, {
+    sessionId: null,
+    videoId: null,
+    invalid: false,
+  });
+  assert.equal(
+    getEntryId({
+      notificationTarget: target,
+      session: { ...session, sessionId: "session-next", videoId: "newvideo123" },
+    }),
+    "session-next",
+  );
+  assert.equal(isCustomerNotificationTargetStale(target, null, false, null), false);
+});
+
 test("notification links cannot auto-enter a different session or broadcast", () => {
   const target = getCustomerNotificationTarget(
     "/live/abcDEF_1234",
@@ -121,6 +150,19 @@ test("notification links cannot auto-enter a different session or broadcast", ()
       },
     }),
     null,
+  );
+  assert.equal(
+    isCustomerNotificationTargetStale(
+      {
+        sessionId: "session-old",
+        videoId: "abcDEF_1234",
+        invalid: false,
+      },
+      { ...session, sessionId: "session-next", videoId: "newvideo123" },
+      false,
+      null,
+    ),
+    true,
   );
 });
 
@@ -176,5 +218,46 @@ test("notification target does not weaken verified playback readiness", () => {
   assert.equal(
     getEntryId({ session: { ...session, isPaused: true } }),
     session.sessionId,
+  );
+});
+
+test("active-session verification preserves the player lease but not new-session starts", () => {
+  const staleConnection = {
+    videoId: session.videoId,
+    status: "live",
+    verifiedAt: "2020-01-01T00:00:00.000Z",
+    updatedAt: "2020-01-01T00:00:00.000Z",
+    updatedBy: "business-owner",
+  };
+
+  assert.equal(isVerifiedLiveConnection(staleConnection), false);
+  assert.equal(isVerifiedLiveConnection(staleConnection, session), true);
+  assert.equal(canReportLivePlaybackReadiness(staleConnection, session), true);
+  assert.equal(
+    canReportLivePlaybackReadiness(staleConnection, {
+      ...session,
+      entryVerification: null,
+      playbackReady: false,
+    }),
+    true,
+  );
+  assert.equal(canReportLivePlaybackReadiness(staleConnection, null), false);
+  assert.equal(
+    canConfirmLiveStartFromPreview(staleConnection, true, true),
+    false,
+  );
+  assert.equal(
+    isVerifiedLiveConnection(staleConnection, {
+      ...session,
+      videoId: "newvideo123",
+    }),
+    false,
+  );
+  assert.equal(
+    isVerifiedLiveConnection(staleConnection, {
+      ...session,
+      status: "offline",
+    }),
+    false,
   );
 });

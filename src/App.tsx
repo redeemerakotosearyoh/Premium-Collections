@@ -152,6 +152,7 @@ export default function App() {
   const sharedYouTube = useSharedYouTubeConnection();
   const refreshSharedYouTube = sharedYouTube.refresh;
   const liveSession = useSharedLiveSession();
+  const setCustomerWaitingForLive = liveSession.setCustomerWaitingForLive;
   const refreshLiveSession = liveSession.refresh;
   const isLiveConnectRoute = pathname === "/live/connect";
   const isLiveRoomRoute = pathname === "/live/room";
@@ -432,23 +433,18 @@ export default function App() {
     !hasContinuedFromInstallLanding &&
     (!savedCustomerEntry.ok || !savedCustomerEntry.details);
   const currentLiveSession = liveSession.session;
-  const activeSessionUsesConnectedVideo = canCustomerEnterLiveSession(
-    currentLiveSession,
-    sharedYouTube.connection,
-  );
+  const activeSessionUsesConnectedVideo =
+    canCustomerEnterLiveSession(currentLiveSession);
   const isCustomerWaitingForVideo = Boolean(
     currentLiveSession?.status === "live" &&
       !activeSessionUsesConnectedVideo,
   );
   const currentSessionCanRemainVisible = canCustomerRemainInLiveSession(
     currentLiveSession,
-    sharedYouTube.connection,
   );
   const visibleCustomerLiveSessionId =
     !liveSession.isLoading &&
     !liveSession.error &&
-    !sharedYouTube.isLoading &&
-    !sharedYouTube.error &&
     currentSessionCanRemainVisible
       ? currentLiveSession?.sessionId ?? null
       : null;
@@ -456,6 +452,13 @@ export default function App() {
     customerIdentity?.customerId &&
       joinedLiveSessionId &&
       visibleCustomerLiveSessionId === joinedLiveSessionId,
+  );
+  const isCustomerWaitingForLive = Boolean(
+    isCustomerRoute &&
+      !shouldShowInstallLanding &&
+      customerIdentity?.customerId &&
+      !isEditingCustomerName &&
+      !customerHasActiveSession,
   );
   const browserThemeColor = shouldShowInstallLanding
     ? "#e4b721"
@@ -499,7 +502,6 @@ export default function App() {
 
     const sessionId = getCustomerAutoEntrySessionId({
       session: currentLiveSession,
-      connection: sharedYouTube.connection,
       notificationTarget: customerNotificationTarget,
       customerId: customerIdentity.customerId,
       lastAutoJoinedSessionId: lastAutoJoinedLiveSessionId.current,
@@ -508,8 +510,6 @@ export default function App() {
       isEditingCustomerName,
       sessionIsLoading: liveSession.isLoading,
       sessionError: liveSession.error,
-      connectionIsLoading: sharedYouTube.isLoading,
-      connectionError: sharedYouTube.error,
     });
     if (!sessionId) {
       return;
@@ -525,9 +525,6 @@ export default function App() {
     isEditingCustomerName,
     liveSession.error,
     liveSession.isLoading,
-    sharedYouTube.connection,
-    sharedYouTube.error,
-    sharedYouTube.isLoading,
     shouldShowInstallLanding,
     customerNotificationTarget,
     pathname,
@@ -607,6 +604,11 @@ export default function App() {
     setPwaUpdateDeferred("customer-live-room", customerHasActiveSession);
     return () => setPwaUpdateDeferred("customer-live-room", false);
   }, [customerHasActiveSession]);
+
+  useEffect(() => {
+    setCustomerWaitingForLive(isCustomerWaitingForLive);
+    return () => setCustomerWaitingForLive(false);
+  }, [isCustomerWaitingForLive, setCustomerWaitingForLive]);
 
   // Remember the public page the user is on so login pages can navigate back
   // to it. Only public customer paths are recorded, never dashboard routes.

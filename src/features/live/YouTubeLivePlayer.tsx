@@ -680,7 +680,7 @@ function YouTubeLivePlayerInstance({
       />
       <div
         aria-hidden="true"
-        className="absolute inset-0 z-20 touch-none"
+        className="absolute inset-0 z-0 touch-none"
         data-youtube-interaction-shield="true"
         onContextMenu={preventYouTubeSeekGesture}
         onDoubleClick={preventYouTubeSeekGesture}

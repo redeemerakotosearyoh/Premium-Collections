@@ -995,15 +995,24 @@ export function createApp({
     }
 
     const mutation = await runLiveStateMutation(async () => {
-      const connection = await getLiveRoomStore().getYouTubeConnection();
+      const store = getLiveRoomStore();
+      const [connection, currentSession] = await Promise.all([
+        store.getYouTubeConnection(),
+        store.getLiveSession(),
+      ]);
       const verifiedAt =
         typeof connection?.verifiedAt === "string"
           ? Date.parse(connection.verifiedAt)
           : Number.NaN;
+      const reportsCurrentSession =
+        currentSession.status === "live" &&
+        currentSession.sessionId &&
+        currentSession.videoId === videoId &&
+        currentSession.readinessEpoch === readinessEpoch;
       const connectionIsVerified =
         connection?.status === "live" &&
         Number.isFinite(verifiedAt) &&
-        verifiedAt >= Date.now() - 5 * 60_000;
+        (reportsCurrentSession || verifiedAt >= Date.now() - 5 * 60_000);
       const connectionMatches =
         connection &&
         connection.videoId === videoId &&
@@ -3437,8 +3446,9 @@ export function createApp({
           connection.status === "live" &&
           typeof connection.verifiedAt === "string" &&
           !Number.isNaN(Date.parse(connection.verifiedAt)) &&
-          Date.now() - Date.parse(connection.verifiedAt) <=
-            youtubeProviderVerificationFreshnessMs;
+          (session.status === "live" ||
+            Date.now() - Date.parse(connection.verifiedAt) <=
+              youtubeProviderVerificationFreshnessMs);
         if (providerVerified && playbackStatus === "playing") {
           entryVerification = "youtube-confirmed";
         }

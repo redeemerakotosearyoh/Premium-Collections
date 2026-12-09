@@ -687,12 +687,57 @@ test("shared session start requires a verified YouTube broadcast and remains ind
   );
   assert.equal(entryHeartbeat.status, 200);
 
+  const activeRoomState = JSON.parse(
+    await readFile(environment.LIVE_ROOM_CONFIG_FILE, "utf8"),
+  );
+  activeRoomState.connection.verifiedAt = new Date(
+    Date.now() - 30 * 60_000,
+  ).toISOString();
+  await writeFile(
+    environment.LIVE_ROOM_CONFIG_FILE,
+    JSON.stringify(activeRoomState),
+  );
+  const longRunningConnection = (
+    await (await fetch(`${origin}/api/live/youtube`)).json()
+  ).connection;
+  assert.equal(longRunningConnection.status, "live");
+  const longRunningPlayback = await reportPlayerReadiness(
+    ownerToken,
+    "dQw4w9WgXcQ",
+    "playing",
+    readinessPlayerId,
+    4,
+  );
+  assert.equal(longRunningPlayback.status, 200);
+  assert.equal((await longRunningPlayback.json()).accepted, true);
+  const rejoinAfterLongRun = await fetch(
+    `${origin}/api/live-room/viewer/heartbeat`,
+    {
+      method: "POST",
+      headers: {
+        Cookie: streamCustomerCookie,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: startedSessionId,
+        clientId: randomUUID(),
+      }),
+    },
+  );
+  assert.equal(rejoinAfterLongRun.status, 200);
+  assert.equal(
+    (
+      await (await fetch(`${origin}/api/live-room/session`)).json()
+    ).session.entryVerification,
+    "youtube-confirmed",
+  );
+
   const playbackFailure = await reportPlayerReadiness(
     ownerToken,
     "dQw4w9WgXcQ",
     "error",
     readinessPlayerId,
-    4,
+    5,
   );
   assert.equal(playbackFailure.status, 200);
   const unavailableSession = (
@@ -738,7 +783,7 @@ test("shared session start requires a verified YouTube broadcast and remains ind
     "dQw4w9WgXcQ",
     "playing",
     readinessPlayerId,
-    5,
+    6,
   );
   assert.equal(playbackRecovery.status, 200);
   const recoveredSession = (

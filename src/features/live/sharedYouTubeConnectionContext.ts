@@ -1,4 +1,5 @@
 import { createContext } from "react";
+import type { SharedLiveSession } from "./sharedLiveSessionContext";
 
 export type LiveRoomConnection = {
   videoId: string;
@@ -48,6 +49,7 @@ export const SharedYouTubeConnectionContext =
 
 export function isVerifiedLiveConnection(
   connection: LiveRoomConnection | null,
+  activeSession: SharedLiveSession | null = null,
 ): boolean {
   const verifiedAtMs =
     typeof connection?.verifiedAt === "string"
@@ -57,7 +59,29 @@ export function isVerifiedLiveConnection(
   const isRecentlyVerified =
     Number.isFinite(verifiedAtMs) &&
     Date.now() - verifiedAtMs <= 5 * 60_000;
-  return Boolean(isLiveStatus && isRecentlyVerified && connection?.videoId);
+  const isVerifiedForActiveSession =
+    activeSession?.status === "live" &&
+    activeSession.entryVerification === "youtube-confirmed" &&
+    activeSession.videoId === connection?.videoId;
+  return Boolean(
+    isLiveStatus &&
+      (isRecentlyVerified || isVerifiedForActiveSession) &&
+      connection?.videoId,
+  );
+}
+
+export function canReportLivePlaybackReadiness(
+  connection: LiveRoomConnection | null,
+  activeSession: SharedLiveSession | null,
+): boolean {
+  return Boolean(
+    connection?.status === "live" &&
+      connection.videoId &&
+      (isVerifiedLiveConnection(connection) ||
+        (activeSession?.status === "live" &&
+          activeSession.sessionId &&
+          activeSession.videoId === connection.videoId)),
+  );
 }
 
 export function canConfirmLiveStartFromPreview(

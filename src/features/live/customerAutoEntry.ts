@@ -1,4 +1,3 @@
-import type { LiveRoomConnection } from "./sharedYouTubeConnectionContext.ts";
 import {
   canCustomerEnterLiveSession,
   type SharedLiveSession,
@@ -6,7 +5,6 @@ import {
 
 type CustomerAutoEntryOptions = {
   session: SharedLiveSession | null;
-  connection: LiveRoomConnection | null;
   notificationTarget?: CustomerNotificationTarget | null;
   customerId: string | null;
   lastAutoJoinedSessionId: string | null;
@@ -15,8 +13,6 @@ type CustomerAutoEntryOptions = {
   isEditingCustomerName: boolean;
   sessionIsLoading: boolean;
   sessionError: string | null;
-  connectionIsLoading: boolean;
-  connectionError: string | null;
 };
 
 export type CustomerNotificationTarget = {
@@ -32,9 +28,10 @@ export function getCustomerNotificationTarget(
   const searchParams = new URLSearchParams(search);
   const hasSessionId = searchParams.has("sessionId");
   const isLiveInvitePath =
-    pathname.startsWith("/live/") &&
-    pathname !== "/live/connect" &&
-    pathname !== "/live/room";
+    pathname === "/live" ||
+    (pathname.startsWith("/live/") &&
+      pathname !== "/live/connect" &&
+      pathname !== "/live/room");
 
   if (!hasSessionId && !isLiveInvitePath) {
     return null;
@@ -46,7 +43,9 @@ export function getCustomerNotificationTarget(
   return {
     sessionId,
     videoId,
-    invalid: !videoId || (hasSessionId && !sessionId),
+    invalid:
+      (pathname !== "/live" && !videoId) ||
+      (hasSessionId && (!sessionId || !videoId)),
   };
 }
 
@@ -60,19 +59,22 @@ export function isCustomerNotificationTargetStale(
     return false;
   }
 
+  if (target.invalid) {
+    return true;
+  }
+  if (target.sessionId === null) {
+    return false;
+  }
   return Boolean(
-    target.invalid ||
-      !session ||
+    !session ||
       session.status !== "live" ||
-      (target.sessionId !== null &&
-        session.sessionId !== target.sessionId) ||
+      session.sessionId !== target.sessionId ||
       session.videoId !== target.videoId,
   );
 }
 
 export function getCustomerAutoEntrySessionId({
   session,
-  connection,
   notificationTarget = null,
   customerId,
   lastAutoJoinedSessionId,
@@ -81,8 +83,6 @@ export function getCustomerAutoEntrySessionId({
   isEditingCustomerName,
   sessionIsLoading,
   sessionError,
-  connectionIsLoading,
-  connectionError,
 }: CustomerAutoEntryOptions): string | null {
   if (
     !isCustomerRoute ||
@@ -91,8 +91,6 @@ export function getCustomerAutoEntrySessionId({
     isEditingCustomerName ||
     sessionIsLoading ||
     sessionError ||
-    connectionIsLoading ||
-    connectionError ||
     !session ||
     session.status !== "live" ||
     !session.sessionId ||
@@ -100,9 +98,9 @@ export function getCustomerAutoEntrySessionId({
     (notificationTarget !== null &&
       (notificationTarget.invalid ||
         (notificationTarget.sessionId !== null &&
-          notificationTarget.sessionId !== session.sessionId) ||
-        notificationTarget.videoId !== session.videoId)) ||
-    !canCustomerEnterLiveSession(session, connection)
+          (notificationTarget.sessionId !== session.sessionId ||
+            notificationTarget.videoId !== session.videoId)))) ||
+    !canCustomerEnterLiveSession(session)
   ) {
     return null;
   }

@@ -151,6 +151,38 @@ test("Supabase recovers the saved YouTube connection from live-room state", asyn
   assert.equal(requests[1].url.searchParams.get("room_key"), "eq.daavi");
 });
 
+test("Supabase retains stale provider verification only for the matching active session", async () => {
+  const row = {
+    room_key: "daavi",
+    youtube_video_id: "dQw4w9WgXcQ",
+    youtube_status: "live",
+    youtube_verified_at: "2020-01-01T00:00:00.000Z",
+    youtube_updated_at: "2020-01-01T00:00:00.000Z",
+    youtube_updated_by: "business-owner",
+    session_id: "session-current",
+    session_video_id: "dQw4w9WgXcQ",
+    session_status: "live",
+    session_started_at: "2020-01-01T00:00:00.000Z",
+    session_ended_at: null,
+    session_updated_at: "2020-01-01T00:00:00.000Z",
+    session_updated_by: "business-owner",
+    session_updated_by_identity: "demo-owner",
+  };
+  const store = new SupabaseLiveRoomStore({
+    supabaseUrl: "https://project.example.invalid",
+    serviceRoleKey: "test-server-only-key",
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify([row]),
+    }),
+  });
+
+  assert.equal((await store.getYouTubeConnection()).status, "live");
+  row.session_status = "offline";
+  assert.equal((await store.getYouTubeConnection()).status, "unverified");
+});
+
 test("Supabase rechecks the existing video without replacing the connection", async () => {
   let requestPath;
   let requestBody;

@@ -21,6 +21,7 @@ import {
   REACTION_OPTIONS,
   type LiveComment,
   type LiveReaction,
+  type ReactionEmoji,
 } from "../types";
 
 type CustomerCommentsPanelBaseProps = {
@@ -34,6 +35,7 @@ type CustomerCommentsPanelBaseProps = {
     message: string,
     requestId: string,
   ) => boolean | Promise<boolean>;
+  onSendReaction: (emoji: ReactionEmoji) => void | Promise<void>;
   reactions: LiveReaction[];
   hasOlderComments?: boolean;
   isLoadingOlderComments?: boolean;
@@ -65,6 +67,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
     identityLabel = "Joining as",
     previewLabel = "Local preview",
     onSendComment,
+    onSendReaction,
     reactions,
     hasOlderComments = false,
     isLoadingOlderComments = false,
@@ -87,6 +90,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
     null,
   );
   const commentsContainerRef = useRef<HTMLDivElement>(null);
+  const commentInputRef = useRef<HTMLInputElement>(null);
   const followNewCommentsRef = useRef(true);
   const previousScrollRef = useRef<{
     firstId: string | null;
@@ -165,6 +169,18 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
       );
     } finally {
       setIsSending(false);
+    }
+  }
+
+  async function handleSendReaction(emoji: ReactionEmoji) {
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      await onSendReaction(emoji);
+    } catch (error) {
+      setActionError(
+        normalizeUserFacingError(error, "Your reaction could not be sent."),
+      );
     }
   }
 
@@ -339,6 +355,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
               maxLength={MAX_LIVE_COMMENT_LENGTH}
               disabled={isSending || isInteractionDisabled}
               enterKeyHint="send"
+              ref={commentInputRef}
               onChange={(event) => setMessage(event.target.value)}
               placeholder="Add comment..."
               type="text"
@@ -359,7 +376,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
           </div>
         </form>
         <div className="live-interaction-bar live-reaction-controls relative flex min-w-0 flex-wrap items-center justify-end gap-1.5">
-          {REACTION_OPTIONS.filter(({ emoji }) => emoji === "🌹").map(({ emoji }) => {
+          {REACTION_OPTIONS.filter(({ emoji }) => emoji === "🌹").map(({ emoji, label }) => {
             const count =
               emoji === "🌹" && roseCount !== null
                 ? roseCount
@@ -367,11 +384,12 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
 
             return (
               <Button
-                aria-label="Rose gift support is not available yet"
+                aria-label={`Send ${label} reaction`}
                 className="live-action-button live-action-button--rose min-h-10 min-w-10 px-2"
+                disabled={isInteractionDisabled}
                 key={emoji}
-                onClick={showGiftUnavailableNotice}
-                title="Gift support is not available yet."
+                onClick={() => void handleSendReaction(emoji)}
+                title={`Send ${label} reaction`}
                 type="button"
                 variant="secondary"
               >
@@ -400,6 +418,18 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
               <span className="live-action-label">Gifts</span>
             </Button>
           </div>
+          <Button
+            aria-label="Open comments"
+            className="live-action-button live-action-button--comments min-h-10 min-w-10 px-2"
+            disabled={isInteractionDisabled}
+            onClick={() => commentInputRef.current?.focus()}
+            title="Open comments"
+            type="button"
+            variant="secondary"
+          >
+            <MessageCircle aria-hidden="true" size={18} />
+            <span className="live-action-label">Comments</span>
+          </Button>
           {shareControl}
         </div>
       </div>

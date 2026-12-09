@@ -22,6 +22,7 @@ import { getDemoSessionToken } from "../devAuth";
 import { useSharedYouTubeConnection } from "../../live/useSharedYouTubeConnection";
 import { useSharedLiveSession } from "../../live/useSharedLiveSession";
 import {
+  canReportLivePlaybackReadiness,
   getSessionStartBlockedReason,
   isVerifiedLiveConnection,
 } from "../../live/sharedYouTubeConnectionContext";
@@ -202,7 +203,10 @@ export function LiveStudioWorkspace({
     <ConnectedLiveStudio
       key={videoId}
       isUpdatingSession={isUpdatingSession}
-      canStartSession={isVerifiedLiveConnection(connection)}
+      canStartSession={isVerifiedLiveConnection(
+        connection,
+        liveSession.session,
+      )}
       canDisconnectStream={Boolean(
         videoId &&
           liveSession.session &&
@@ -216,7 +220,10 @@ export function LiveStudioWorkspace({
       connectionActionError={connectionActionError ?? backendError}
       onPlaybackStatusChange={handlePlaybackStatusChange}
       connectionGeneration={connection?.connectionGeneration ?? 1}
-      isLiveBroadcast={isVerifiedLiveConnection(connection)}
+      isLiveBroadcast={canReportLivePlaybackReadiness(
+        connection,
+        liveSession.session,
+      )}
       session={liveSession.session}
       sessionActionError={sessionActionError}
       sessionError={liveSession.error}
@@ -553,6 +560,9 @@ function ConnectedLiveStudio({
             customerName="Premium Collections"
             identityLabel="Commenting as"
             roseCount={operations.snapshot?.roseCount ?? null}
+            onSendReaction={(emoji) =>
+              operations.sendReaction(emoji).then(() => undefined)
+            }
             shareControl={
               <LiveShareButton
                 videoId={videoId}

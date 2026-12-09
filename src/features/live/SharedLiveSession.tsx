@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -22,6 +23,15 @@ import { refreshOnForeground } from "../../shared/refreshOnForeground.js";
 const sessionIdPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const videoIdPattern = /^[A-Za-z0-9_-]{11}$/;
+type LiveSessionRefreshResult = {
+  success: boolean;
+  retryable: boolean;
+  retryAfterMs?: number | null;
+};
+type BackoffPoller = {
+  start: () => void;
+  stop: () => void;
+};
 
 export function SharedLiveSessionProvider({
   children,
@@ -32,47 +42,80 @@ export function SharedLiveSessionProvider({
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [readGuard] = useState(() => new SharedConnectionReadGuard());
+  const refreshPromiseRef = useRef<Promise<LiveSessionRefreshResult> | null>(
+    null,
+  );
+  const customerWaitingRef = useRef(false);
+  const eventStreamFailedRef = useRef(false);
+  const fallbackPollTerminalRef = useRef(false);
+  const fallbackPollRef = useRef<BackoffPoller | null>(null);
 
-  const refreshWithOutcome = useCallback(async () => {
+  const setCustomerWaitingForLive = useCallback((waiting: boolean) => {
+    customerWaitingRef.current = waiting;
+    if (waiting || eventStreamFailedRef.current) {
+      if (!fallbackPollTerminalRef.current) {
+        fallbackPollRef.current?.start();
+      }
+    } else {
+      fallbackPollRef.current?.stop();
+    }
+  }, []);
+
+  const refreshWithOutcome = useCallback(async (): Promise<LiveSessionRefreshResult> => {
+    if (refreshPromiseRef.current) {
+      return refreshPromiseRef.current;
+    }
+
     const read = readGuard.beginRead();
-    let status: number | null = null;
-    let retryAfterMs: number | null = null;
-    try {
-      const response = await fetchWithTimeout("/api/live-room/session");
-      status = response.status;
-      retryAfterMs = parseRetryAfterMs(
-        response.headers.get("Retry-After"),
-      );
-      if (!response.ok) {
-        throw new Error(
-          `Could not read the Premium Collections status (status ${response.status}).`,
+    const request = (async (): Promise<LiveSessionRefreshResult> => {
+      let status: number | null = null;
+      let retryAfterMs: number | null = null;
+      try {
+        const response = await fetchWithTimeout("/api/live-room/session");
+        status = response.status;
+        retryAfterMs = parseRetryAfterMs(
+          response.headers.get("Retry-After"),
         );
+        if (!response.ok) {
+          throw new Error(
+            `Could not read the Premium Collections status (status ${response.status}).`,
+          );
+        }
+        const nextSession = parseSessionPayload(await response.json());
+        if (!readGuard.isCurrentRead(read)) {
+          return { success: true, retryable: true };
+        }
+        setSession(nextSession);
+        setError(null);
+        return { success: true, retryable: true };
+      } catch (requestError) {
+        if (!readGuard.isCurrentRead(read)) {
+          return { success: true, retryable: true };
+        }
+        setError(
+          normalizeUserFacingError(
+            requestError,
+            "The Premium Collections status could not be read.",
+          ),
+        );
+        return {
+          success: false,
+          retryable: isRetryableHttpStatus(status),
+          retryAfterMs,
+        };
+      } finally {
+        if (readGuard.isLatestRead(read)) {
+          setIsLoading(false);
+        }
       }
-      const nextSession = parseSessionPayload(await response.json());
-      if (!readGuard.isCurrentRead(read)) {
-        return { success: true, retryable: true } as const;
-      }
-      setSession(nextSession);
-      setError(null);
-      return { success: true, retryable: true } as const;
-    } catch (requestError) {
-      if (!readGuard.isCurrentRead(read)) {
-        return { success: true, retryable: true } as const;
-      }
-      setError(
-        normalizeUserFacingError(
-          requestError,
-          "The Premium Collections status could not be read.",
-        ),
-      );
-      return {
-        success: false,
-        retryable: isRetryableHttpStatus(status),
-        retryAfterMs,
-      } as const;
+    })();
+
+    refreshPromiseRef.current = request;
+    try {
+      return await request;
     } finally {
-      if (readGuard.isLatestRead(read)) {
-        setIsLoading(false);
+      if (refreshPromiseRef.current === request) {
+        refreshPromiseRef.current = null;
       }
     }
   }, [readGuard]);
@@ -154,13 +197,11 @@ export function SharedLiveSessionProvider({
     [mutateSession],
   );
   useEffect(() => {
-    let receivedInitialUpdate = false;
-    let fallbackPollTerminal = false;
     const fallbackPoll = createBackoffPoller(refreshWithOutcome, {
-      baseDelayMs: 2_000,
+      baseDelayMs: 2_500,
       maxDelayMs: 15_000,
       onTerminal: () => {
-        fallbackPollTerminal = true;
+        fallbackPollTerminalRef.current = true;
       },
       onError: (pollError) => {
         setError(
@@ -171,6 +212,7 @@ export function SharedLiveSessionProvider({
         );
       },
     });
+    fallbackPollRef.current = fallbackPoll;
     const updates = new EventSource("/api/live-room/session/events");
     updates.addEventListener("session", (event) => {
       try {
@@ -178,9 +220,13 @@ export function SharedLiveSessionProvider({
           JSON.parse((event as MessageEvent<string>).data),
         );
         readGuard.noteConnectionUpdate();
-        receivedInitialUpdate = true;
-        fallbackPollTerminal = false;
-        fallbackPoll.stop();
+        eventStreamFailedRef.current = false;
+        fallbackPollTerminalRef.current = false;
+        if (customerWaitingRef.current) {
+          fallbackPoll.start();
+        } else {
+          fallbackPoll.stop();
+        }
         setSession(nextSession);
         setError(null);
         setIsLoading(false);
@@ -194,18 +240,24 @@ export function SharedLiveSessionProvider({
       }
     });
     updates.onerror = () => {
-      if (!receivedInitialUpdate) {
-        receivedInitialUpdate = true;
-      }
-      if (!fallbackPollTerminal) {
+      eventStreamFailedRef.current = true;
+      if (!fallbackPollTerminalRef.current) {
         fallbackPoll.start();
       }
     };
     const stopForegroundRefresh = refreshOnForeground(refreshWithOutcome);
 
+    if (
+      (customerWaitingRef.current || eventStreamFailedRef.current) &&
+      !fallbackPollTerminalRef.current
+    ) {
+      fallbackPoll.start();
+    }
+
     return () => {
       updates.close();
       fallbackPoll.stop();
+      fallbackPollRef.current = null;
       stopForegroundRefresh();
     };
   }, [readGuard, refreshWithOutcome]);
@@ -215,11 +267,20 @@ export function SharedLiveSessionProvider({
       session,
       isLoading,
       error,
+      setCustomerWaitingForLive,
       refresh,
       startSession,
       endSession,
     }),
-    [endSession, error, isLoading, refresh, session, startSession],
+    [
+      endSession,
+      error,
+      isLoading,
+      refresh,
+      session,
+      setCustomerWaitingForLive,
+      startSession,
+    ],
   );
 
   return (

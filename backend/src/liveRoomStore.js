@@ -27,7 +27,13 @@ export class LiveRoomStore {
 
   async getYouTubeConnection() {
     const state = await this.#readState();
-    return state.connection ? publicConnection(state.connection) : null;
+    return state.connection
+      ? publicConnection(
+          state.connection,
+          state.session.status === "live" &&
+            state.session.videoId === state.connection.videoId,
+        )
+      : null;
   }
 
   async getLiveSession() {
@@ -523,6 +529,10 @@ export class LiveRoomStore {
       if (state.session.readinessEpoch !== readinessEpoch) {
         return { accepted: false, status: "unknown" };
       }
+      const reportsActiveSession =
+        state.session.status === "live" &&
+        state.session.videoId === videoId &&
+        state.session.readinessEpoch === readinessEpoch;
       if (
         !state.connection ||
         state.connection.videoId !== videoId ||
@@ -530,8 +540,9 @@ export class LiveRoomStore {
           connectionGeneration ||
         state.connection.status !== "live" ||
         typeof state.connection.verifiedAt !== "string" ||
-        Date.parse(state.connection.verifiedAt) <
-          Date.now() - 5 * 60_000
+        (!reportsActiveSession &&
+          Date.parse(state.connection.verifiedAt) <
+            Date.now() - 5 * 60_000)
       ) {
         throw new Error("The YouTube connection changed.");
       }
@@ -586,12 +597,16 @@ export class LiveRoomStore {
     const state = await this.#readState();
     const readiness = state.readiness;
     const connection = state.connection;
+    const belongsToActiveSession =
+      state.session.status === "live" &&
+      state.session.videoId === videoId;
     if (
       !readiness ||
       !connection ||
       connection.status !== "live" ||
       typeof connection.verifiedAt !== "string" ||
-      Date.parse(connection.verifiedAt) < Date.now() - 5 * 60_000 ||
+      (!belongsToActiveSession &&
+        Date.parse(connection.verifiedAt) < Date.now() - 5 * 60_000) ||
       readiness.videoId !== videoId ||
       readiness.connectionGeneration !== connectionGeneration ||
       readiness.readinessEpoch !== state.session.readinessEpoch ||
@@ -854,14 +869,15 @@ function isValidReadinessRecord(record) {
   );
 }
 
-function publicConnection(connection) {
+function publicConnection(connection, belongsToActiveSession = false) {
   const publicValue = { ...connection };
   const verifiedLive =
     connection.status === "live" &&
     connection.verificationSource === "youtube-data-api" &&
     typeof connection.verifiedAt === "string" &&
     !Number.isNaN(Date.parse(connection.verifiedAt)) &&
-    Date.parse(connection.verifiedAt) >= Date.now() - 5 * 60_000;
+    (belongsToActiveSession ||
+      Date.parse(connection.verifiedAt) >= Date.now() - 5 * 60_000);
   delete publicValue.verificationSource;
   delete publicValue.updatedByIdentity;
   delete publicValue.action;

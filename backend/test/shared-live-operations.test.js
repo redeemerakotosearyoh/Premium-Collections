@@ -56,7 +56,7 @@ const liveState = {
   session_updated_by_identity: "websterdeveloper",
 };
 
-test("customer live entry requires a verified matching video and active playback", () => {
+test("customer live entry follows the backend-verified session and active playback", () => {
   const session = {
     sessionId,
     videoId: "dQw4w9WgXcQ",
@@ -69,86 +69,26 @@ test("customer live entry requires a verified matching video and active playback
     updatedAt: now,
     updatedBy: "business-owner",
   };
-  const providerVerifiedConnection = {
-    videoId: "dQw4w9WgXcQ",
-    status: "live",
-    verifiedAt: now,
-    updatedAt: now,
-    updatedBy: "business-owner",
-  };
-
+  assert.equal(canCustomerEnterLiveSession(session), true);
+  assert.equal(canCustomerRemainInLiveSession(session), true);
   assert.equal(
-    canCustomerEnterLiveSession(session, providerVerifiedConnection),
-    true,
-  );
-  assert.equal(
-    canCustomerRemainInLiveSession(
-      { ...session, isPaused: true },
-      providerVerifiedConnection,
-    ),
-    true,
-  );
-  assert.equal(
-    canCustomerEnterLiveSession(
-      { ...session, isPaused: true },
-      providerVerifiedConnection,
-    ),
-    true,
-  );
-  assert.equal(
-    canCustomerEnterLiveSession(
-      { ...session, playbackReady: false },
-      providerVerifiedConnection,
-    ),
+    canCustomerEnterLiveSession({ ...session, playbackReady: false }),
     false,
   );
   assert.equal(
-    canCustomerEnterLiveSession(
-      { ...session, playbackStatus: "buffering" },
-      providerVerifiedConnection,
-    ),
+    canCustomerEnterLiveSession({ ...session, playbackStatus: "buffering" }),
     false,
   );
   assert.equal(
-    canCustomerEnterLiveSession(
-      { ...session, entryVerification: null },
-      providerVerifiedConnection,
-    ),
+    canCustomerEnterLiveSession({ ...session, entryVerification: null }),
     false,
   );
   assert.equal(
-    canCustomerEnterLiveSession(
-      { ...session, entryVerification: null },
-      { ...providerVerifiedConnection, status: "unverified", verifiedAt: null },
-    ),
+    canCustomerEnterLiveSession({ ...session, status: "offline" }),
     false,
   );
   assert.equal(
-    canCustomerEnterLiveSession(session, {
-      ...providerVerifiedConnection,
-      verifiedAt: new Date(Date.now() - 5 * 60_000 - 1).toISOString(),
-    }),
-    false,
-  );
-  assert.equal(
-    canCustomerEnterLiveSession(session, {
-      ...providerVerifiedConnection,
-      videoId: "othervideo1",
-    }),
-    false,
-  );
-  assert.equal(
-    canCustomerEnterLiveSession(
-      { ...session, status: "offline" },
-      providerVerifiedConnection,
-    ),
-    false,
-  );
-  assert.equal(
-    canCustomerRemainInLiveSession(
-      { ...session, status: "offline" },
-      providerVerifiedConnection,
-    ),
+    canCustomerRemainInLiveSession({ ...session, status: "offline" }),
     false,
   );
 });
@@ -167,16 +107,8 @@ test("customer auto-entry waits for a verified ready session and joins each sess
     updatedAt: now,
     updatedBy: "business-owner",
   };
-  const connection = {
-    videoId: "dQw4w9WgXcQ",
-    status: "live",
-    verifiedAt: now,
-    updatedAt: now,
-    updatedBy: "business-owner",
-  };
   const options = {
     session,
-    connection,
     customerId: activeViewerId,
     lastAutoJoinedSessionId: null,
     isCustomerRoute: true,
@@ -184,8 +116,6 @@ test("customer auto-entry waits for a verified ready session and joins each sess
     isEditingCustomerName: false,
     sessionIsLoading: false,
     sessionError: null,
-    connectionIsLoading: false,
-    connectionError: null,
   };
 
   assert.equal(getCustomerAutoEntrySessionId(options), sessionId);
@@ -213,19 +143,9 @@ test("customer auto-entry waits for a verified ready session and joins each sess
   assert.equal(
     getCustomerAutoEntrySessionId({
       ...options,
-      connection: {
-        ...connection,
-        verifiedAt: new Date(Date.now() - 6 * 60_000).toISOString(),
-      },
-    }),
-    null,
-  );
-  assert.equal(
-    getCustomerAutoEntrySessionId({
-      ...options,
       session: { ...session, videoId: "othervideo1" },
     }),
-    null,
+    sessionId,
   );
   assert.equal(
     getCustomerAutoEntrySessionId({
@@ -273,7 +193,7 @@ test("customer auto-entry waits for a verified ready session and joins each sess
   assert.equal(
     getCustomerAutoEntrySessionId({
       ...options,
-      connectionError: "temporarily unavailable",
+      session: { ...session, entryVerification: null },
     }),
     null,
   );

@@ -31,6 +31,7 @@ import { useVisualViewport } from "../../hooks/useVisualViewport";
 import { useSharedYouTubeConnection as useSharedConnection } from "../live/useSharedYouTubeConnection";
 import { useSharedLiveSession } from "../live/useSharedLiveSession";
 import {
+  canReportLivePlaybackReadiness,
   getSessionStartBlockedReason,
   isVerifiedLiveConnection,
 } from "../live/sharedYouTubeConnectionContext";
@@ -309,7 +310,9 @@ function OverviewWorkspace({
     token: getDeveloperSessionToken(),
   });
   const healthState = useDeveloperHealth();
-  const isVerified = Boolean(isVerifiedLiveConnection(connection));
+  const isVerified = Boolean(
+    isVerifiedLiveConnection(connection, session.session),
+  );
   const recentActivity = getRecentCustomerActivity(operations.snapshot);
   const customerComments =
     operations.snapshot?.messages.filter(
@@ -1339,7 +1342,10 @@ function LiveOperationsWorkspace({
                 <YouTubeLivePlayer
                   className="absolute inset-0 size-full"
                   connectionGeneration={connection.connectionGeneration ?? 1}
-                  isLiveBroadcast={isVerifiedLiveConnection(connection)}
+                  isLiveBroadcast={canReportLivePlaybackReadiness(
+                    connection,
+                    liveSession.session,
+                  )}
                   maintainReadinessLease
                   onPlayerReady={(player) => {
                     playerRef.current = player;

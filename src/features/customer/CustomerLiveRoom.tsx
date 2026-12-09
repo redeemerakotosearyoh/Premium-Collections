@@ -21,8 +21,6 @@ import { useSharedLiveOperations } from "../live/useSharedLiveOperations";
 import { useSharedLiveSession } from "../live/useSharedLiveSession";
 import { useLiveRoomPresence } from "./hooks/useLiveRoomPresence";
 import { normalizeUserFacingError } from "../../shared/userFacingError.js";
-import { useSharedYouTubeConnection } from "../live/useSharedYouTubeConnection";
-import { isVerifiedLiveConnection } from "../live/sharedYouTubeConnectionContext";
 
 type CustomerLiveRoomProps = {
   customer: CustomerEntryDetails;
@@ -75,7 +73,6 @@ export function CustomerLiveRoom({
   const nextTapHeartId = useRef(0);
   const operations = useSharedLiveOperations();
   const liveSession = useSharedLiveSession();
-  const youtubeConnection = useSharedYouTubeConnection().connection;
   const isCustomerLiveSessionActive = Boolean(
     !liveSession.isLoading &&
       !liveSession.error &&
@@ -146,6 +143,8 @@ export function CustomerLiveRoom({
     await operations.sendMessage(message, customer.tiktokName, requestId);
     return true;
   };
+  const addReaction = (emoji: ReactionEmoji) =>
+    operations.sendReaction(emoji, customer.tiktokName).then(() => undefined);
   const isViewerBlocked = Boolean(
     operations.snapshot?.viewerModeration?.isBlocked,
   );
@@ -156,9 +155,9 @@ export function CustomerLiveRoom({
     const target = event.target;
     if (
       !(target instanceof Element) ||
-      !target.closest(".customer-live-stage") ||
+      !target.closest(".customer-live-video-frame") ||
       target.closest(
-        "button, a, input, textarea, select, form, [role='button'], [contenteditable='true'], [data-live-like-exclusion], .live-room-profile, .live-room-pinned-announcements, .live-room-pinned-text, .live-video-overlay",
+        "button, a, input, textarea, select, form, [role='button'], [role='log'], [contenteditable='true'], [data-live-like-exclusion], .live-comments-overlay, .live-comment-composer, .live-interaction-row, .live-share-control, .live-room-profile, .live-room-pinned-announcements, .live-room-pinned-text, .live-video-overlay",
       ) ||
       !canUseCustomerEngagement ||
       isViewerMuted ||
@@ -312,8 +311,8 @@ export function CustomerLiveRoom({
           onDismissLikeGuidance={dismissLikeGuidance}
           videoId={videoId}
           isLiveBroadcast={Boolean(
-            youtubeConnection?.videoId === videoId &&
-              isVerifiedLiveConnection(youtubeConnection),
+            liveSession.session?.videoId === videoId &&
+              liveSession.session.entryVerification === "youtube-confirmed",
           )}
         >
           {isCustomerLiveSessionActive ? (
@@ -321,6 +320,7 @@ export function CustomerLiveRoom({
               comments={comments}
               customerName={customer.tiktokName}
               roseCount={operations.snapshot?.roseCount ?? null}
+              onSendReaction={addReaction}
               shareControl={
                 <LiveShareButton
                   videoId={videoId}

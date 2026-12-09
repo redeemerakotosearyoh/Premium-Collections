@@ -44,6 +44,7 @@ import { useSharedLiveSession } from "../live/useSharedLiveSession";
 import { useSharedYouTubeConnection } from "../live/useSharedYouTubeConnection";
 import { normalizeUserFacingError } from "../../shared/userFacingError.js";
 import {
+  canReportLivePlaybackReadiness,
   getSessionStartBlockedReason,
   isVerifiedLiveConnection,
   type LiveRoomConnection,
@@ -863,7 +864,7 @@ function DeveloperLiveStudioWorkspace({
           )}
         </Button>
         <LivePowerControl
-          canStartSession={isVerifiedLiveConnection(connection)}
+          canStartSession={isVerifiedLiveConnection(connection, session)}
           isBusy={isBusy}
           onSessionAction={onSessionAction}
           onTogglePlayerMute={handleTogglePlayerMute}
@@ -880,7 +881,7 @@ function DeveloperLiveStudioWorkspace({
       <LiveBroadcastFrame
         className="developer-live-studio__video"
         connectionGeneration={connection?.connectionGeneration ?? 1}
-        isLiveBroadcast={isVerifiedLiveConnection(connection)}
+        isLiveBroadcast={canReportLivePlaybackReadiness(connection, session)}
         maintainReadinessLease
         onPlayerReady={handlePlayerReady}
         onPlaybackStatusChange={onPlaybackStatusChange}
@@ -936,6 +937,9 @@ function DeveloperLiveStudioWorkspace({
             customerName="Developer"
             identityLabel="Commenting as"
             roseCount={operations.snapshot?.roseCount ?? null}
+            onSendReaction={(emoji) =>
+              operations.sendReaction(emoji).then(() => undefined)
+            }
             shareControl={
               <LiveShareButton
                 videoId={videoId}
@@ -1142,7 +1146,10 @@ function LiveControlsWorkspace({
               <YouTubeLivePlayer
                 className="absolute inset-0 size-full"
                 connectionGeneration={connection.connectionGeneration ?? 1}
-                isLiveBroadcast={isVerifiedLiveConnection(connection)}
+                isLiveBroadcast={canReportLivePlaybackReadiness(
+                  connection,
+                  session,
+                )}
                 maintainReadinessLease
                 onPlayerReady={handlePlayerReady}
                 onStatusChange={(

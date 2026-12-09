@@ -1,5 +1,4 @@
 import { createContext } from "react";
-import type { LiveRoomConnection } from "./sharedYouTubeConnectionContext.ts";
 
 export type SharedLiveSession = {
   sessionId: string | null;
@@ -26,14 +25,12 @@ export type SharedLiveSession = {
 
 export function canCustomerRemainInLiveSession(
   session: SharedLiveSession | null,
-  connection: LiveRoomConnection | null,
 ): boolean {
   if (
     !session ||
     session.status !== "live" ||
     !session.sessionId ||
-    !session.videoId ||
-    connection?.videoId !== session.videoId
+    !session.videoId
   ) {
     return false;
   }
@@ -42,18 +39,15 @@ export function canCustomerRemainInLiveSession(
 
 export function canCustomerEnterLiveSession(
   session: SharedLiveSession | null,
-  connection: LiveRoomConnection | null,
 ): boolean {
   return Boolean(
     session &&
-    connection?.status === "live" &&
-    typeof connection.verifiedAt === "string" &&
-    !Number.isNaN(Date.parse(connection.verifiedAt)) &&
-    Date.now() - Date.parse(connection.verifiedAt) <= 5 * 60_000 &&
+    session.status === "live" &&
+    session.sessionId &&
+    session.videoId &&
     session.playbackReady &&
     session.playbackStatus === "playing" &&
-    session.entryVerification === "youtube-confirmed" &&
-      canCustomerRemainInLiveSession(session, connection),
+    session.entryVerification === "youtube-confirmed",
   );
 }
 
@@ -75,6 +69,7 @@ export type SharedLiveSessionContextValue = {
   session: SharedLiveSession | null;
   isLoading: boolean;
   error: string | null;
+  setCustomerWaitingForLive: (waiting: boolean) => void;
   refresh: () => Promise<void>;
   startSession: (
     token: string | null,

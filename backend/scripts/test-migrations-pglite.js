@@ -637,6 +637,21 @@ try {
     "ready and playing reports are retrievable and authorize only the matching verified player",
   );
 
+  await db.query(
+    `update public.live_room_state
+     set youtube_verified_at = now() - interval '30 minutes'
+     where room_key = 'daavi'`,
+  );
+  await reportReadiness(3, "playing");
+  if ((await readReadiness(sessionId))?.status !== "playing") {
+    throw new Error(
+      "The active matching session did not renew readiness after simulated verification aging",
+    );
+  }
+  readinessLifecycleAssertions.push(
+    "a matching active session renews playback readiness after simulated 30-minute verification aging",
+  );
+
   const endResult = await db.query(
     `select public.set_live_room_session(
        false, $1, null, $2, $3
@@ -660,7 +675,7 @@ try {
     finalRow?.session_status !== "offline" ||
     Number(finalRow?.youtube_connection_generation) !== connectionGeneration ||
     Number(finalRow?.youtube_readiness_epoch) <= readinessEpoch ||
-    postEndReadiness?.status !== null
+    (postEndReadiness !== null && postEndReadiness?.status !== null)
   ) {
     throw new Error(
       `Ending the app session changed the YouTube connection or retained stale readiness: ${JSON.stringify(
@@ -672,6 +687,44 @@ try {
     "ending the application session invalidates readiness without ending the YouTube connection",
   );
 
+  let staleActiveSessionReportRejected = false;
+  try {
+    await db.query(
+      `select public.report_live_room_youtube_readiness(
+         $1, $2, $3, $4, $5, $6, $7
+       )`,
+      [
+        videoId,
+        connectionGeneration,
+        readinessEpoch,
+        actorIdentity,
+        playerInstanceId,
+        4,
+        "playing",
+      ],
+    );
+  } catch (error) {
+    if (
+      !(error instanceof Error) ||
+      !error.message.includes("The YouTube connection changed")
+    ) {
+      throw error;
+    }
+    staleActiveSessionReportRejected = true;
+  }
+  if (!staleActiveSessionReportRejected) {
+    throw new Error(
+      "The ended session accepted a readiness report with stale provider verification",
+    );
+  }
+  readinessLifecycleAssertions.push(
+    "an ended session rejects stale provider verification and readiness reports",
+  );
+
+  await db.query(
+    "select public.set_live_room_youtube_verification($1, $2, $3, $4)",
+    [videoId, "live", "business-owner", actorIdentity],
+  );
   try {
     await db.query(
       `select public.set_live_room_session(
