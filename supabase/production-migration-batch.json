@@ -1,24 +1,14 @@
 {
-  "batchId": "premium-collections-live-experience-20261209",
+  "batchId": "premium-collections-reminders-comments-20261209",
   "projectRef": "drqjlayhoxpmvkworyyu",
   "environment": "production",
   "status": "authorized-pending-preflight-safety-gates",
   "migrations": [
-    "20261202160000_live_session_pinned_text_position.sql",
-    "20261204020000_live_overlay_size_positions_and_timed_mutes.sql",
-    "20261206090000_durable_youtube_readiness.sql",
-    "20261207090000_youtube_readiness_session_epoch.sql",
-    "20261207130000_cancel_ended_live_session_push.sql",
-    "20261208090000_live_room_viewer_aggregates.sql",
-    "20261208100000_live_message_idempotency.sql",
-    "20261208110000_harden_security_definer_routines.sql",
-    "20261208120000_live_room_dashboard_viewer_presence.sql",
-    "20261208130000_live_room_viewer_like_leaderboard.sql",
     "20261208160000_push_notification_reminders.sql",
     "20261208170000_clear_comments_on_session_end.sql"
   ],
   "supplementalRequiredMigrations": [],
-  "authorization": "The project owner explicitly approved this exact twelve-file batch, conditional on fresh migration history and checksum matching, verified backup/restore, dependency checks, production schema verification, and exact dry-run. Only the nine versions listed as deferred may remain pending; no other migrations are authorized.",
+  "authorization": "The project owner explicitly approved only these two migrations, conditional on fresh migration history and checksum matching, verified backup/restore, dependency checks, production schema verification, and exact dry-run. The ten other locally pending versions listed as deferred must remain unapplied; no other migrations are authorized.",
   "deferredMigrations": [
     {
       "file": "20261202090000_youtube_upcoming_broadcasts.sql",
@@ -55,6 +45,10 @@
     {
       "file": "20261208150000_database_control_centre.sql",
       "reason": "The Database Control Centre RPCs and tables are present; this migration also backfills claim history."
+    },
+    {
+      "file": "20261209110000_active_session_youtube_verification.sql",
+      "reason": "The project owner selected only the reminder and comment migrations for this batch; leave the active-session YouTube verification change pending for separate review."
     }
   ],
   "excludedFromBatch": [
@@ -66,16 +60,14 @@
     "20261207100000_remove_live_session_pause_state.sql",
     "20261207120000_push_notification_lifecycle_baseline.sql",
     "20261208140000_page_live_messages_rpc.sql",
-    "20261208150000_database_control_centre.sql"
+    "20261208150000_database_control_centre.sql",
+    "20261209110000_active_session_youtube_verification.sql"
   ],
   "dataSafety": {
     "dropsTables": false,
     "dropsColumns": false,
     "truncatesData": false,
     "preservesLiveSessionHistory": true,
-    "backfillViewerAggregates": true,
-    "invalidatesAndClearsReadinessRows": true,
-    "cancelsEligiblePushDeliveriesForEndedSessions": true,
     "schedulesPushRemindersAfterSuccessfulInitialDelivery": true,
     "cancelsRemindersAfterSessionEndOrInitialDeliveryFailure": true,
     "softRemovesEndedSessionComments": true,

@@ -16,16 +16,6 @@ $sessionPoolerUser = "postgres.drqjlayhoxpmvkworyyu"
 $databaseName = "postgres"
 $sslMode = "require"
 $approvedBatch = @(
-  "20261202160000_live_session_pinned_text_position.sql",
-  "20261204020000_live_overlay_size_positions_and_timed_mutes.sql",
-  "20261206090000_durable_youtube_readiness.sql",
-  "20261207090000_youtube_readiness_session_epoch.sql",
-  "20261207130000_cancel_ended_live_session_push.sql",
-  "20261208090000_live_room_viewer_aggregates.sql",
-  "20261208100000_live_message_idempotency.sql",
-  "20261208110000_harden_security_definer_routines.sql",
-  "20261208120000_live_room_dashboard_viewer_presence.sql",
-  "20261208130000_live_room_viewer_like_leaderboard.sql",
   "20261208160000_push_notification_reminders.sql",
   "20261208170000_clear_comments_on_session_end.sql"
 )
@@ -39,7 +29,8 @@ $deferredMigrations = @(
   "20261207100000_remove_live_session_pause_state.sql",
   "20261207120000_push_notification_lifecycle_baseline.sql",
   "20261208140000_page_live_messages_rpc.sql",
-  "20261208150000_database_control_centre.sql"
+  "20261208150000_database_control_centre.sql",
+  "20261209110000_active_session_youtube_verification.sql"
 )
 $batch = @($approvedBatch + $supplementalMigrations)
 
@@ -775,7 +766,7 @@ try {
     $batch = $approvedBatch
     $expectedPendingVersions = $approvedVersions
     $satisfiedSupplementalVersions = $supplementalVersions
-    $report.batchSelection = "twelve_approved_migrations_only; secure_pagination_rpc_present"
+    $report.batchSelection = "two_approved_migrations_only; secure_pagination_rpc_present"
   } else {
     if ($supplementalMigrations.Count -eq 0) {
       throw "The secure pagination RPC is missing and its migration is not authorized in this batch."
@@ -871,14 +862,10 @@ try {
   Save-PreflightReport
 
   $requiredExistingRelations = @(
-    "public.live_room_state",
     "public.live_session_history",
     "public.live_messages",
     "public.live_claims",
     "public.audit_logs",
-    "public.customer_identities",
-    "public.live_room_viewer_presence",
-    "public.live_reactions",
     "public.push_subscriptions",
     "public.push_session_notifications",
     "public.push_notification_runs",
@@ -1016,29 +1003,8 @@ try {
   }
   Save-PreflightReport
 
-  $expectedMissingTables = @(
-    "youtube_playback_readiness",
-    "live_room_viewer_customers",
-    "live_room_dashboard_viewer_presence",
-    "live_room_viewer_likes",
-    "live_room_viewer_like_batches"
-  )
+  $expectedMissingTables = @()
   $expectedMissingRpcs = @(
-    "set_live_room_session",
-    "report_live_room_youtube_readiness",
-    "get_live_room_youtube_readiness",
-    "invalidate_live_room_youtube_readiness",
-    "get_live_room_viewer_count",
-    "get_live_room_viewers",
-    "heartbeat_live_room_viewer",
-    "leave_live_room_viewer",
-    "heartbeat_live_room_dashboard_viewer",
-    "leave_live_room_dashboard_viewer",
-    "get_live_room_summary",
-    "record_live_room_viewer_likes",
-    "create_live_message",
-    "page_live_messages",
-    "cancel_push_notification_run",
     "claim_push_notification_deliveries_with_reminders"
   )
   $missingSchemaTables = @($report.productionSchemaVerification.missingTables)
@@ -1130,6 +1096,7 @@ try {
       throw "Production migration application stopped: $($applyBlockers -join ' ') See $reportPath."
     }
 
+    $script:currentExecutionStage = "production_apply_confirmation"
     $confirmation = Read-Host "Type APPLY $projectRef to apply the exact authorized migration batch"
     if ($confirmation -cne "APPLY $projectRef") {
       $report.productionMigrationApplication = "cancelled_by_operator"

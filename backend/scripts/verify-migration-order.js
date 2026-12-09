@@ -29,6 +29,7 @@ const candidateMigrationOrder = [
   "20261208150000_database_control_centre.sql",
   "20261208160000_push_notification_reminders.sql",
   "20261208170000_clear_comments_on_session_end.sql",
+  "20261209110000_active_session_youtube_verification.sql",
 ];
 const missingCandidateFiles = candidateMigrationOrder.filter(
   (name) => !names.includes(name),
