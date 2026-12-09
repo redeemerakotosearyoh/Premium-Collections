@@ -119,7 +119,6 @@ function YouTubeLivePlayerInstance({
     let pendingPlaybackRecoveryTime = 0;
     let playerRecoveryCount = 0;
     let bufferingSinceAt = 0;
-    let lastBufferingRecoveryAt = 0;
     let bufferingRecoveryAttempts = 0;
     let seekRecoveryAttempts = 0;
     let liveEdgeRecoveryCount = 0;
@@ -325,24 +324,11 @@ function YouTubeLivePlayerInstance({
         }
         if (state === api.PlayerState.BUFFERING) {
           bufferingSinceAt ||= Date.now();
-          if (
-            Date.now() - bufferingSinceAt >=
-              youtubeLivePlaybackPolicy.bufferingRecoveryDelayMs &&
-            bufferingRecoveryAttempts <
-              youtubeLivePlaybackPolicy.maxBufferingRecoveryAttempts &&
-            Date.now() - lastBufferingRecoveryAt >=
-              youtubeLivePlaybackPolicy.bufferingRecoveryCooldownMs
-          ) {
-            player.playVideo();
-            bufferingRecoveryAttempts += 1;
-            lastBufferingRecoveryAt = Date.now();
-            pendingPlaybackRecoveryAt = lastBufferingRecoveryAt;
-            pendingPlaybackRecoveryTime = currentTime;
-          }
+          // Let YouTube recover normal network buffering. Calling playVideo
+          // while buffering can restart healthy playback and create extra rebuffering.
         } else {
           bufferingSinceAt = 0;
           bufferingRecoveryAttempts = 0;
-          lastBufferingRecoveryAt = 0;
         }
         if (!readinessPropsRef.current.isLiveBroadcast) {
           reportPlaybackDiagnostics(

@@ -48,7 +48,9 @@ export function CustomerPushNotifications({
                 type="button"
               >
                 <BellRing aria-hidden="true" size={17} />
-                {push.status === "error" ? "Try again" : "Enable notifications"}
+                {push.status === "error"
+                  ? "Try again"
+                  : "NOTIFY ME WHEN DAAVI GOES LIVE"}
               </button>
               {push.status === "prompt" && (
                 <button

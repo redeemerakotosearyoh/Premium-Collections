@@ -330,11 +330,6 @@ export function DeveloperLiveMonitor({
             isConnectionLoading={connection.isLoading}
             onDisconnectStream={disconnectSharedStream}
             onNavigate={onNavigate}
-            onRemoveComment={(id) =>
-              runAction("remove-comment", () => operations.removeMessage(id)).then(
-                () => undefined,
-              )
-            }
             onSendComment={(message) =>
               runAction("send-comment", () => operations.sendMessage(message)).then(
                 () => undefined,
@@ -393,11 +388,6 @@ export function DeveloperLiveMonitor({
           <CommentsWorkspace
             messages={operations.snapshot?.messages ?? []}
             reactions={operations.snapshot?.reactions ?? []}
-            onRemove={(id) =>
-              runAction("remove-comment", () => operations.removeMessage(id)).catch(
-                () => undefined,
-              )
-            }
             onSend={(message) =>
               runAction("send-comment", () => operations.sendMessage(message))
             }
@@ -578,7 +568,6 @@ function DeveloperLiveStudioWorkspace({
   isConnectionLoading,
   onDisconnectStream,
   onNavigate,
-  onRemoveComment,
   activeToolPanel,
   onOpenPinnedText,
   onOpenModeration,
@@ -602,7 +591,6 @@ function DeveloperLiveStudioWorkspace({
   isConnectionLoading: boolean;
   onDisconnectStream: () => Promise<void>;
   onNavigate: (path: string) => void;
-  onRemoveComment: (id: string) => Promise<void>;
   activeToolPanel: "overlays" | "moderation" | null;
   onOpenPinnedText: () => void;
   onOpenModeration: () => void;
@@ -952,7 +940,6 @@ function DeveloperLiveStudioWorkspace({
               await onSendComment(message);
               return true;
             }}
-            onRemoveComment={onRemoveComment}
             reactions={reactions}
             hasOlderComments={operations.hasOlderMessages}
             isLoadingOlderComments={operations.isLoadingOlderMessages}
@@ -1265,7 +1252,6 @@ function LiveControlsWorkspace({
 function CommentsWorkspace({
   messages,
   reactions,
-  onRemove,
   onSend,
   hasOlderMessages,
   isLoadingOlderMessages,
@@ -1276,7 +1262,6 @@ function CommentsWorkspace({
 }: {
   messages: NonNullable<ReturnType<typeof useSharedLiveOperations>["snapshot"]>["messages"];
   reactions: NonNullable<ReturnType<typeof useSharedLiveOperations>["snapshot"]>["reactions"];
-  onRemove: (id: string) => Promise<void>;
   onSend: (message: string) => Promise<void>;
   hasOlderMessages: boolean;
   isLoadingOlderMessages: boolean;
@@ -1408,16 +1393,8 @@ function CommentsWorkspace({
                     {formatDate(item.createdAt)}
                   </time>
                 </div>
-                {item.removedAt ? (
+                {item.removedAt && (
                   <Badge variant="neutral">Removed</Badge>
-                ) : (
-                  <Button
-                    disabled={isBusy}
-                    onClick={() => void onRemove(item.id)}
-                    variant="secondary"
-                  >
-                    Remove
-                  </Button>
                 )}
               </li>
               ))}

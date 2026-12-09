@@ -572,11 +572,6 @@ function ConnectedLiveStudio({
             interactionHint="Comment and react as the business owner."
             showClaimHint={false}
             onSendComment={addComment}
-            onRemoveComment={async (commentId) => {
-              await runContentAction(() =>
-                operations.removeMessage(commentId),
-              );
-            }}
             hasOlderComments={operations.hasOlderMessages}
             isLoadingOlderComments={operations.isLoadingOlderMessages}
             olderCommentsError={operations.olderMessagesError}

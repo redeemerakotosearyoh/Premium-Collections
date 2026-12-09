@@ -7727,6 +7727,15 @@ button.live-room-profile__likes:disabled {
   min-width: 0;
 }
 
+.live-comment-composer--expanded {
+  flex-basis: 100%;
+  width: 100%;
+}
+
+.live-comment-composer--expanded + .live-interaction-bar {
+  display: none;
+}
+
 @media (max-width: 360px) {
   .live-interaction-row {
     gap: 0.2rem;

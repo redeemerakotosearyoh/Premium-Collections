@@ -2,7 +2,6 @@ import type { ReactNode } from "react";
 import {
   MessageCircle,
   Send,
-  Trash2,
 } from "lucide-react";
 import {
   useEffect,
@@ -39,7 +38,6 @@ type CustomerCommentsPanelBaseProps = {
   isLoadingOlderComments?: boolean;
   olderCommentsError?: string | null;
   onLoadOlderComments?: () => void;
-  onRemoveComment?: (commentId: string) => void | Promise<void>;
   isMuted?: boolean;
   isBusy?: boolean;
   interactionDisabledMessage?: string | null;
@@ -70,9 +68,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
     isLoadingOlderComments = false,
     olderCommentsError = null,
     onLoadOlderComments,
-    onRemoveComment,
     isMuted = false,
-    isBusy = false,
     interactionDisabledMessage = null,
     interactionHint = "Tap the video to like · type W to claim",
     showClaimHint = true,
@@ -81,11 +77,9 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
   const [isSending, setIsSending] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [isComposerFocused, setIsComposerFocused] = useState(false);
   const noticeTimerRef = useRef<number | null>(null);
   const pendingCommentRequestIdsRef = useRef(new Map<string, string>());
-  const [removingCommentId, setRemovingCommentId] = useState<string | null>(
-    null,
-  );
   const commentsContainerRef = useRef<HTMLDivElement>(null);
   const commentInputRef = useRef<HTMLInputElement>(null);
   const followNewCommentsRef = useRef(true);
@@ -156,9 +150,12 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
         pendingCommentRequestIdsRef.current.get(message) ??
         crypto.randomUUID();
       pendingCommentRequestIdsRef.current.set(message, requestId);
-      if (await onSendComment(message, requestId)) {
+      const sent = await onSendComment(message, requestId);
+      if (sent) {
         setMessage("");
         pendingCommentRequestIdsRef.current.delete(message);
+      } else {
+        setActionError("Your comment could not be sent. Your draft was kept.");
       }
     } catch (error) {
       setActionError(
@@ -179,23 +176,6 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
       setActionNotice(null);
       noticeTimerRef.current = null;
     }, 3000);
-  }
-
-  async function handleRemoveComment(commentId: string) {
-    if (!onRemoveComment) {
-      return;
-    }
-    setActionError(null);
-    setRemovingCommentId(commentId);
-    try {
-      await onRemoveComment(commentId);
-    } catch (error) {
-      setActionError(
-        normalizeUserFacingError(error, "The comment could not be removed."),
-      );
-    } finally {
-      setRemovingCommentId(null);
-    }
   }
 
   return (
@@ -287,17 +267,6 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
                     </div>
                     {isClaim && <Badge className="mt-1">Garment claim · W</Badge>}
                   </div>
-                  {onRemoveComment && (
-                    <button
-                      aria-label={`Remove comment by ${comment.tiktokName}`}
-                      className="inline-flex size-8 shrink-0 items-center justify-center rounded-control text-white/65 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 disabled:opacity-50"
-                      disabled={removingCommentId !== null || isBusy}
-                      onClick={() => void handleRemoveComment(comment.id)}
-                      type="button"
-                    >
-                      <Trash2 aria-hidden="true" size={15} />
-                    </button>
-                  )}
                 </li>
               );
             })}
@@ -316,7 +285,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
               : interactionHint)}
         </p>
         <form
-          className="live-comment-composer grid min-w-0 grid-cols-1 gap-1.5"
+          className={`live-comment-composer grid min-w-0 grid-cols-1 gap-1.5${isComposerFocused ? " live-comment-composer--expanded" : ""}`}
           onSubmit={handleSubmit}
         >
           {showClaimHint && (
@@ -343,6 +312,8 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
               enterKeyHint="send"
               ref={commentInputRef}
               onChange={(event) => setMessage(event.target.value)}
+              onFocus={() => setIsComposerFocused(true)}
+              onBlur={() => setIsComposerFocused(false)}
               placeholder="Add comment..."
               style={{ textAlign: "left" }}
               type="text"

@@ -110,7 +110,7 @@ export function CustomerSessionHome({
                             ? "RECONNECTING"
                             : waitingState === "ended"
                               ? "LIVE ENDED"
-                              : "SEARCHING FOR LIVE"}
+                              : "NOT LIVE"}
                     </span>
                     <span
                       aria-hidden="true"
@@ -126,7 +126,7 @@ export function CustomerSessionHome({
             >
               {isLiveInvitationReady
                 ? "Daavi is live now."
-                : "Daavi’s live will appear here."}
+                : "Daavi is not currently live."}
             </h1>
             {isLiveInvitationReady ? (
               <div className="mx-auto mt-4 grid max-w-lg gap-3">
@@ -139,7 +139,7 @@ export function CustomerSessionHome({
                   onClick={onJoinLive}
                   type="button"
                 >
-                  CLICK TO JOIN LIVE
+                  JOIN LIVE
                 </button>
               </div>
             ) : isLiveVideoUnavailable || waitingState === "reconnecting" ? (
