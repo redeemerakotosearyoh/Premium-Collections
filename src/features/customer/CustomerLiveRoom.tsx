@@ -201,16 +201,14 @@ export function CustomerLiveRoom({
         !isViewerBlocked,
     ),
   });
-  const handleExit = async () => {
-    try {
-      await presence.leave();
-    } catch (error) {
+  const handleExit = () => {
+    onExit();
+    void presence.leave().catch((error: unknown) => {
       console.error(
         "Customer viewer presence could not be removed.",
         error instanceof Error ? error.name : "UnknownError",
       );
-    }
-    onExit();
+    });
   };
 
   if (isViewerBlocked) {

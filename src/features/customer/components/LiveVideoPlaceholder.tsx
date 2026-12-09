@@ -64,6 +64,7 @@ export function LiveVideoPlaceholder({
         allowPlayerReconnect={false}
         className="customer-live-video-frame"
         isLiveBroadcast={isLiveBroadcast}
+        showAudioActionByDefault
         onPlaybackStatusChange={(state) => {
           setPlayback(state);
           onPlaybackStatusChange?.(state);

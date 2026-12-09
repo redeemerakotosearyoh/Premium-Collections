@@ -66,6 +66,45 @@ test("customers already on the waiting interface auto-enter when the session is 
   );
 });
 
+test("stable live-room invitations resolve the current active session", () => {
+  const target = getCustomerNotificationTarget("/live/abcDEF_1234", "");
+
+  assert.deepEqual(target, {
+    sessionId: null,
+    videoId: "abcDEF_1234",
+    invalid: false,
+  });
+  assert.equal(getEntryId({ notificationTarget: target }), "session-current");
+  assert.equal(
+    isCustomerNotificationTargetStale(
+      target,
+      { ...session, videoId: "different_123" },
+      false,
+      null,
+    ),
+    true,
+  );
+});
+
+test("stable live-room invitations remain reusable after leaving", () => {
+  const target = getCustomerNotificationTarget("/live/abcDEF_1234", "");
+
+  assert.equal(
+    getEntryId({
+      notificationTarget: target,
+      lastAutoJoinedSessionId: "session-current",
+    }),
+    null,
+  );
+  assert.equal(
+    getEntryId({
+      notificationTarget: target,
+      lastAutoJoinedSessionId: null,
+    }),
+    "session-current",
+  );
+});
+
 test("notification links cannot auto-enter a different session or broadcast", () => {
   const target = getCustomerNotificationTarget(
     "/live/abcDEF_1234",

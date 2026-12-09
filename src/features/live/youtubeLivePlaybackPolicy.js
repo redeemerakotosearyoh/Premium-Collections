@@ -3,7 +3,7 @@ export const youtubeLivePlaybackPolicy = Object.freeze({
   controls: 0,
   disablekb: 1,
   fs: 0,
-  mute: 1,
+  mute: 0,
   playsinline: 1,
   rel: 0,
   readinessHeartbeatMs: 15_000,

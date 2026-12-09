@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { SyntheticEvent } from "react";
 import {
   buildYouTubeEmbedUrl,
   getYouTubeVideoIdFromPlayerUrl,
@@ -36,6 +37,7 @@ type YouTubeLivePlayerProps = {
   ) => void;
   onPlayerReady?: (player: YouTubePlayer | null) => void;
   reconnectNonce?: number;
+  showAudioActionByDefault?: boolean;
 };
 
 export function YouTubeLivePlayer(props: YouTubeLivePlayerProps) {
@@ -53,6 +55,7 @@ function YouTubeLivePlayerInstance({
   onStatusChange,
   onPlayerReady,
   reconnectNonce = 0,
+  showAudioActionByDefault = false,
 }: YouTubeLivePlayerProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [playActionPlayerKey, setPlayActionPlayerKey] = useState<string | null>(
@@ -501,7 +504,8 @@ function YouTubeLivePlayerInstance({
               playerReadyCallbackRef.current?.(target);
               reportStatus("ready");
               try {
-                target.mute();
+                target.unMute();
+                target.setVolume(100);
                 target.playVideo();
                 startLiveSync(api);
                 recoverLivePlayback(api);
@@ -555,7 +559,11 @@ function YouTubeLivePlayerInstance({
                         : "ready";
               if (status === "playing") {
                 playerFailed = false;
-                setShowPlayAction(false);
+                try {
+                  setShowPlayAction(target.isMuted());
+                } catch {
+                  setShowPlayAction(false);
+                }
                 clearPlaybackRecoveryTimer();
                 playRecoveryAttempts = 0;
                 lastPlayAttemptAt = 0;
@@ -645,10 +653,17 @@ function YouTubeLivePlayerInstance({
     const player = playerRef.current;
     if (!player) return;
     try {
+      player.unMute();
+      player.setVolume(100);
       player.playVideo();
+      setShowPlayAction(false);
     } catch {
       setShowPlayAction(true);
     }
+  };
+
+  const preventYouTubeSeekGesture = (event: SyntheticEvent) => {
+    event.preventDefault();
   };
 
   return (
@@ -663,14 +678,29 @@ function YouTubeLivePlayerInstance({
         style={{ position: "absolute", inset: 0, width: "100%", height: "100%", border: 0 }}
         title={title}
       />
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 z-20 touch-none"
+        data-youtube-interaction-shield="true"
+        onContextMenu={preventYouTubeSeekGesture}
+        onDoubleClick={preventYouTubeSeekGesture}
+        onDragStart={preventYouTubeSeekGesture}
+        onPointerDown={preventYouTubeSeekGesture}
+        onTouchMove={preventYouTubeSeekGesture}
+        onTouchStart={preventYouTubeSeekGesture}
+      />
       {showPlayAction && (
         <button
-          aria-label="Resume the live video"
-          className="absolute left-1/2 top-1/2 z-40 -translate-x-1/2 -translate-y-1/2 rounded-full bg-charcoal px-5 py-3 text-sm font-semibold text-white shadow-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+          aria-label={showAudioActionByDefault ? "Tap here to hear the live" : "Resume the live video"}
+          className={
+            showAudioActionByDefault
+              ? "absolute left-1/2 top-[42%] z-40 inline-flex min-h-14 -translate-x-1/2 items-center justify-center gap-2 whitespace-nowrap rounded-full bg-[#B8E65C] px-5 py-3 text-sm font-black text-charcoal shadow-soft focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-white"
+              : "absolute left-1/2 top-1/2 z-40 -translate-x-1/2 -translate-y-1/2 rounded-full bg-charcoal px-5 py-3 text-sm font-semibold text-white shadow-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+          }
           onClick={playFromUserGesture}
           type="button"
         >
-          Resume Live Video
+          {showAudioActionByDefault ? "🔊 TAP HERE TO HEAR THE LIVE" : "Resume Live Video"}
         </button>
       )}
     </>

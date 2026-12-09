@@ -2,6 +2,7 @@ import {
   lazy,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -116,6 +117,7 @@ export default function App() {
     useState(true);
   const [customerIdentityNotice, setCustomerIdentityNotice] =
     useState<string | null>(null);
+  const [savedCustomerEntry] = useState(readCustomerEntry);
   const [isEditingCustomerName, setIsEditingCustomerName] = useState(false);
   const [isSearchingForLive, setIsSearchingForLive] = useState(false);
   const [joinedLiveSessionId, setJoinedLiveSessionId] = useState<string | null>(
@@ -182,6 +184,7 @@ export default function App() {
   const handleBack = useCallback(
     (fallback = "/") => {
       if (joinedLiveSessionId) {
+        lastAutoJoinedLiveSessionId.current = null;
         setJoinedLiveSessionId(null);
         return;
       }
@@ -426,7 +429,8 @@ export default function App() {
     isCustomerRoute &&
     pathname === "/" &&
     !pwa.isInstalled &&
-    !hasContinuedFromInstallLanding;
+    !hasContinuedFromInstallLanding &&
+    (!savedCustomerEntry.ok || !savedCustomerEntry.details);
   const currentLiveSession = liveSession.session;
   const activeSessionUsesConnectedVideo = canCustomerEnterLiveSession(
     currentLiveSession,
@@ -478,7 +482,7 @@ export default function App() {
     }
   }, [browserThemeColor]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (
       !isCustomerRoute ||
       shouldShowInstallLanding ||
@@ -538,26 +542,49 @@ export default function App() {
     let active = true;
 
     const initializeCustomer = async () => {
-      const localEntry = readCustomerEntry();
+      const localEntry = savedCustomerEntry;
       let nextIdentity: CustomerIdentityState | null = null;
       let nextNotice = localEntry.ok ? null : localEntry.message;
+      let recognized: Awaited<ReturnType<typeof fetchRecognizedCustomer>> =
+        null;
+      let identityLookupFailed = false;
 
       try {
-        const recognized = await fetchRecognizedCustomer();
-
-        if (recognized) {
-          const details = { tiktokName: recognized.tiktokName };
-          nextIdentity = {
-            details,
-            customerId: recognized.id,
-          };
-          const cacheResult = saveCustomerEntry(details);
-          nextNotice = cacheResult.ok
-            ? null
-            : "Your name is recognized by the database, but could not be cached in this browser.";
-        }
+        recognized = await fetchRecognizedCustomer();
       } catch (error) {
         console.warn("Could not retrieve recognized customer identity.", error);
+        identityLookupFailed = true;
+      }
+
+      if (recognized) {
+        const details = { tiktokName: recognized.tiktokName };
+        nextIdentity = {
+          details,
+          customerId: recognized.id,
+        };
+        const cacheResult = saveCustomerEntry(details);
+        nextNotice = cacheResult.ok
+          ? null
+          : "Your name is recognized by the database, but could not be cached in this browser.";
+      } else if (localEntry.ok && localEntry.details) {
+        try {
+          const restored = await registerCustomer(
+            localEntry.details.tiktokName,
+          );
+          nextIdentity = {
+            details: { tiktokName: restored.tiktokName },
+            customerId: restored.id,
+          };
+          nextNotice = null;
+        } catch (registrationError) {
+          console.warn(
+            "Could not restore the saved customer identity.",
+            registrationError,
+          );
+          nextNotice =
+            "Your saved TikTok name is ready, but customer access could not be restored. Check your connection and continue again.";
+        }
+      } else if (identityLookupFailed) {
         nextNotice =
           "Customer identity could not be verified with the backend. Your saved TikTok name is still on this device; please try again.";
       }
@@ -574,7 +601,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [isCustomerRoute, shouldShowInstallLanding]);
+  }, [isCustomerRoute, savedCustomerEntry, shouldShowInstallLanding]);
 
   useEffect(() => {
     setPwaUpdateDeferred("customer-live-room", customerHasActiveSession);
@@ -762,11 +789,6 @@ export default function App() {
   const handleCustomerContinue = useCallback(
     async (details: CustomerEntryDetails) => {
       setIsSearchingForLive(true);
-      const searchStartedAt = Date.now();
-      const liveStatusRefresh = Promise.all([
-        refreshLiveSession(),
-        refreshSharedYouTube(),
-      ]);
 
       try {
         const localSave = saveCustomerEntry(details);
@@ -795,27 +817,16 @@ export default function App() {
           );
         }
 
-        await liveStatusRefresh;
         lastAutoJoinedLiveSessionId.current = null;
         setCustomerIdentity(nextIdentity);
         setCustomerIdentityNotice(nextNotice);
         setIsEditingCustomerName(false);
         setJoinedLiveSessionId(null);
       } finally {
-        await liveStatusRefresh;
-        const remainingSearchTime = 850 - (Date.now() - searchStartedAt);
-        if (remainingSearchTime > 0) {
-          await new Promise<void>((resolve) =>
-            window.setTimeout(resolve, remainingSearchTime),
-          );
-        }
         setIsSearchingForLive(false);
       }
     },
-    [
-      refreshLiveSession,
-      refreshSharedYouTube,
-    ],
+    [],
   );
 
   const developerLoginNotice = (() => {
@@ -996,7 +1007,10 @@ export default function App() {
     <CustomerLiveRoom
       customer={customerIdentity.details}
       customerId={customerIdentity.customerId}
-      onExit={() => setJoinedLiveSessionId(null)}
+      onExit={() => {
+        lastAutoJoinedLiveSessionId.current = null;
+        setJoinedLiveSessionId(null);
+      }}
       onNavigate={navigate}
       showBackButton={!pwa.isStandalone}
       videoId={currentLiveSession?.videoId ?? null}
@@ -1025,7 +1039,12 @@ export default function App() {
     />
   ) : (
     <CustomerWelcomeScreen
-      initialName={customerIdentity?.details.tiktokName}
+      initialName={
+        customerIdentity?.details.tiktokName ??
+        (savedCustomerEntry.ok
+          ? savedCustomerEntry.details?.tiktokName
+          : undefined)
+      }
       focusNameInput={Boolean(
         customerIdentity?.customerId && isEditingCustomerName,
       )}

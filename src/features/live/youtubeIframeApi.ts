@@ -21,6 +21,7 @@ export type YouTubePlayer = {
   mute: () => void;
   playVideo: () => void;
   seekTo: (seconds: number, allowSeekAhead: boolean) => void;
+  setVolume: (volume: number) => void;
   unMute: () => void;
 };
 

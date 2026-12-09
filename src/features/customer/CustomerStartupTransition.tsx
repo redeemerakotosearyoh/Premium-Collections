@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 
 export function CustomerStartupTransition({
   children,
@@ -7,23 +7,6 @@ export function CustomerStartupTransition({
   children: ReactNode;
   ready: boolean;
 }) {
-  const [hasDismissedLoader, setHasDismissedLoader] = useState(false);
-
-  useEffect(() => {
-    if (!ready || hasDismissedLoader) {
-      return;
-    }
-
-    const reducedMotion = window.matchMedia(
-      "(prefers-reduced-motion: reduce)",
-    ).matches;
-    const timeout = window.setTimeout(
-      () => setHasDismissedLoader(true),
-      reducedMotion ? 0 : 240,
-    );
-    return () => window.clearTimeout(timeout);
-  }, [hasDismissedLoader, ready]);
-
   return (
     <>
       <div
@@ -32,12 +15,12 @@ export function CustomerStartupTransition({
       >
         {children}
       </div>
-      {!hasDismissedLoader && (
+      {!ready && (
         <div
           aria-hidden={ready}
-          aria-live={!ready ? "polite" : undefined}
+          aria-live="polite"
           className={`customer-startup-screen${ready ? " is-leaving" : ""}`}
-          role={!ready ? "status" : undefined}
+          role="status"
         >
           <span aria-hidden="true" className="customer-startup-spinner" />
           <span className="sr-only">Preparing Premium Collections</span>

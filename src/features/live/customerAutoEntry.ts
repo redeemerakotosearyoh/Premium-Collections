@@ -46,7 +46,7 @@ export function getCustomerNotificationTarget(
   return {
     sessionId,
     videoId,
-    invalid: !sessionId || !videoId,
+    invalid: !videoId || (hasSessionId && !sessionId),
   };
 }
 
@@ -64,7 +64,8 @@ export function isCustomerNotificationTargetStale(
     target.invalid ||
       !session ||
       session.status !== "live" ||
-      session.sessionId !== target.sessionId ||
+      (target.sessionId !== null &&
+        session.sessionId !== target.sessionId) ||
       session.videoId !== target.videoId,
   );
 }
@@ -98,7 +99,8 @@ export function getCustomerAutoEntrySessionId({
     session.sessionId === lastAutoJoinedSessionId ||
     (notificationTarget !== null &&
       (notificationTarget.invalid ||
-        notificationTarget.sessionId !== session.sessionId ||
+        (notificationTarget.sessionId !== null &&
+          notificationTarget.sessionId !== session.sessionId) ||
         notificationTarget.videoId !== session.videoId)) ||
     !canCustomerEnterLiveSession(session, connection)
   ) {

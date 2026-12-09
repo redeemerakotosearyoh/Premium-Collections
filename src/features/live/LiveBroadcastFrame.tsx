@@ -22,6 +22,7 @@ type LiveBroadcastFrameProps = {
   ) => void;
   onPlayerReady?: (player: YouTubePlayer | null) => void;
   allowPlayerReconnect?: boolean;
+  showAudioActionByDefault?: boolean;
 };
 
 export function LiveBroadcastFrame({
@@ -36,6 +37,7 @@ export function LiveBroadcastFrame({
   onPlaybackStatusChange,
   onPlayerReady,
   allowPlayerReconnect = false,
+  showAudioActionByDefault = false,
 }: LiveBroadcastFrameProps) {
   const [reconnectNonce, setReconnectNonce] = useState(0);
   const [reconnectAttempts, setReconnectAttempts] = useState(0);
@@ -95,11 +97,21 @@ export function LiveBroadcastFrame({
     >
       {videoId ? (
         <>
+          {isLiveBroadcast && (
+            <div
+              aria-label="Live broadcast"
+              className="absolute left-3 top-3 z-40 inline-flex items-center gap-1.5 rounded-full bg-red-600 px-2.5 py-1 text-[0.65rem] font-black uppercase tracking-[0.12em] text-white shadow-soft"
+            >
+              <span aria-hidden="true" className="size-1.5 animate-pulse rounded-full bg-white" />
+              LIVE
+            </div>
+          )}
           <YouTubeLivePlayer
             className="absolute inset-0 size-full"
             connectionGeneration={connectionGeneration}
             isLiveBroadcast={isLiveBroadcast}
             maintainReadinessLease={maintainReadinessLease}
+            showAudioActionByDefault={showAudioActionByDefault}
             onStatusChange={handleStatus}
             readinessEpoch={readinessEpoch}
             reconnectNonce={reconnectNonce}
