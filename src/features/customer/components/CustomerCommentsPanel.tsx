@@ -193,7 +193,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
   return (
     <section
       aria-labelledby="customer-comments-title"
-      className="live-comments-overlay flex min-w-0 flex-col gap-2 border-t border-white/10 bg-charcoal px-3 py-3 text-white sm:px-4"
+      className="live-comments-overlay flex min-w-0 flex-col gap-2 px-3 py-3 text-white sm:px-4"
     >
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
@@ -226,7 +226,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
       <div
         aria-label="Live comments. Scroll to see earlier messages."
         aria-live="polite"
-        className="live-comments-feed min-h-16 max-h-[min(28svh,14rem)] overflow-y-auto overscroll-contain rounded-control border border-white/15 bg-charcoal p-2.5"
+        className="live-comments-feed min-h-16 max-h-[min(28svh,14rem)] overflow-y-auto overscroll-contain p-2.5"
         data-empty={comments.length === 0}
         onScroll={handleCommentsScroll}
         ref={commentsContainerRef}

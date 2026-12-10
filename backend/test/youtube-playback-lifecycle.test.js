@@ -113,3 +113,45 @@ test("individual comment entries and names have no translucent backgrounds", asy
     /\.live-comment-entry__name\s*\{[^}]*background:\s*(?:rgb|linear-gradient|#)/,
   );
 });
+
+test("shared comment surfaces and live overlays have no panel backgrounds", async () => {
+  const [css, component] = await Promise.all([
+    readFile(
+      new URL("../../src/styles/index.css", import.meta.url),
+      "utf8",
+    ),
+    readFile(
+      new URL(
+        "../../src/features/customer/components/CustomerCommentsPanel.tsx",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  ]);
+  const commentSurfaceRules = [
+    ...css.matchAll(/\.live-comments-(?:overlay|feed)\s*\{([^}]*)\}/g),
+  ];
+  assert.ok(commentSurfaceRules.length > 0);
+  for (const [, declarations] of commentSurfaceRules) {
+    const backgrounds = declarations.match(/background(?:-color)?\s*:[^;]+;/g) ?? [];
+    for (const background of backgrounds) {
+      assert.match(background, /:\s*transparent\s*;/i);
+    }
+  }
+  assert.doesNotMatch(
+    css,
+    /\.customer-live-info,\s*\.studio-comments-panel\s*\{[^}]*background:\s*linear-gradient/i,
+  );
+  assert.doesNotMatch(
+    css,
+    /\.customer-live-info,\s*\.studio-comments-panel,\s*\.developer-live-studio__side\s*\{[^}]*background:\s*linear-gradient/i,
+  );
+  assert.doesNotMatch(
+    css,
+    /\.developer-live-studio__side\s*\{[^}]*background:\s*linear-gradient/i,
+  );
+  assert.doesNotMatch(
+    component,
+    /className="live-comments-(?:overlay|feed)[^"]*\b(?:bg-charcoal|border-t|border-white\/15)\b/,
+  );
+});

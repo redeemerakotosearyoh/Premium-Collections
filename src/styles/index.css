@@ -2880,14 +2880,7 @@ button:disabled {
   overflow: hidden;
   gap: 0;
   border: 0;
-  background: linear-gradient(
-    180deg,
-    rgb(0 0 0 / 38%) 0%,
-    transparent 24%,
-    transparent 55%,
-    rgb(0 0 0 / 17%) 68%,
-    rgb(0 0 0 / 78%) 100%
-  );
+  background: transparent;
   padding: calc(env(safe-area-inset-top, 0px) + 4.25rem) 0.75rem
     calc(env(safe-area-inset-bottom, 0px) + 0.5rem);
   pointer-events: none;
@@ -3173,7 +3166,7 @@ button:disabled {
   display: flex;
   overflow: hidden;
   border: 0;
-  background: linear-gradient(180deg, rgb(0 0 0 / 34%), transparent 27%, transparent 57%, rgb(0 0 0 / 75%));
+  background: transparent;
   padding: 4rem 0.75rem calc(env(safe-area-inset-bottom, 0px) + 0.5rem);
   pointer-events: none;
 }
@@ -4416,16 +4409,17 @@ button.live-room-profile__likes {
 }
 
 .live-comments-overlay {
-  border: 1px solid rgb(255 255 255 / 12%);
-  border-radius: 1.1rem;
-  background: linear-gradient(145deg, rgb(20 21 26 / 84%), rgb(5 6 9 / 76%));
-  box-shadow: 0 12px 32px rgb(0 0 0 / 24%);
-  backdrop-filter: blur(16px);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
 }
 
 .live-comments-feed {
-  border-color: rgb(255 255 255 / 11%);
-  background: #171717;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
   scrollbar-color: rgb(255 255 255 / 32%) transparent;
 }
 
@@ -4561,7 +4555,7 @@ button.live-room-profile__likes:disabled {
   max-height: min(42%, 22rem);
   border: 0;
   border-radius: 0;
-  background: #171717;
+  background: transparent;
   padding: 0.15rem 0 0.4rem;
   box-shadow: none;
   backdrop-filter: none;
@@ -4570,7 +4564,7 @@ button.live-room-profile__likes:disabled {
 .live-comments-feed {
   max-height: min(21svh, 10.5rem);
   border: 0;
-  background: #171717;
+  background: transparent;
   padding: 0.2rem 0.1rem;
   mask-image: none;
 }
@@ -5834,13 +5828,7 @@ button.live-room-profile__likes:disabled {
   flex-direction: column;
   overflow: hidden;
   border: 0;
-  background: linear-gradient(
-    180deg,
-    rgb(0 0 0 / 42%) 0%,
-    transparent 24%,
-    transparent 56%,
-    rgb(0 0 0 / 78%) 100%
-  );
+  background: transparent;
   padding: calc(env(safe-area-inset-top, 0px) + 3.3rem) 0.65rem
     calc(env(safe-area-inset-bottom, 0px) + 0.5rem);
   pointer-events: none;
