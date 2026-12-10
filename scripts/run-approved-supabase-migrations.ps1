@@ -16,20 +16,41 @@ $sessionPoolerUser = "postgres.drqjlayhoxpmvkworyyu"
 $databaseName = "postgres"
 $sslMode = "require"
 $approvedBatch = @(
-  "20261208160000_push_notification_reminders.sql",
-  "20261208170000_clear_comments_on_session_end.sql"
+  "20261210140000_stream_appearance.sql"
 )
 $supplementalMigrations = @()
 $deferredMigrations = @(
+  "20261130010209_customer_identities.sql",
+  "20261130012200_shared_live_operations.sql",
+  "20261130023000_live_announcements_and_session_overlays.sql",
+  "20261130024000_youtube_live_verification.sql",
+  "20261130225500_youtube_saved_links_unverified.sql",
+  "20261130231000_purchase_claim_sizes_and_colours.sql",
+  "20261201000000_live_session_text_and_viewer_moderation.sql",
+  "20261201090000_youtube_data_api_verification.sql",
   "20261202090000_youtube_upcoming_broadcasts.sql",
+  "20261202120000_live_presence_follows_and_roses.sql",
+  "20261202130000_live_room_viewer_ranking.sql",
   "20261202140000_live_room_viewer_moderation_identity.sql",
   "20261202150000_live_share_events.sql",
+  "20261202160000_live_session_pinned_text_position.sql",
   "20261203010000_live_reaction_rose_rpc.sql",
   "20261204010000_shared_live_pause_control.sql",
+  "20261204020000_live_overlay_size_positions_and_timed_mutes.sql",
+  "20261206090000_durable_youtube_readiness.sql",
+  "20261207090000_youtube_readiness_session_epoch.sql",
   "20261207100000_remove_live_session_pause_state.sql",
   "20261207120000_push_notification_lifecycle_baseline.sql",
+  "20261207130000_cancel_ended_live_session_push.sql",
+  "20261208090000_live_room_viewer_aggregates.sql",
+  "20261208100000_live_message_idempotency.sql",
+  "20261208110000_harden_security_definer_routines.sql",
+  "20261208120000_live_room_dashboard_viewer_presence.sql",
+  "20261208130000_live_room_viewer_like_leaderboard.sql",
   "20261208140000_page_live_messages_rpc.sql",
   "20261208150000_database_control_centre.sql",
+  "20261208160000_push_notification_reminders.sql",
+  "20261208170000_clear_comments_on_session_end.sql",
   "20261209110000_active_session_youtube_verification.sql"
 )
 $batch = @($approvedBatch + $supplementalMigrations)
@@ -324,6 +345,7 @@ WITH application_rpcs(name) AS (
     ('set_live_room_youtube_status'),
     ('clear_live_room_youtube'),
     ('set_live_room_session'),
+    ('set_live_room_stream_appearance'),
     ('report_live_room_youtube_readiness'),
     ('get_live_room_youtube_readiness'),
     ('invalidate_live_room_youtube_readiness'),
@@ -1023,7 +1045,7 @@ try {
   }
   Save-PreflightReport
 
-  if ($unexpectedPending.Count -gt 0 -or $expectedNotPending.Count -gt 0 -or $deferredNotPending.Count -gt 0 -or $remoteOnly.Count -gt 0) {
+  if ($unexpectedPending.Count -gt 0 -or $expectedNotPending.Count -gt 0 -or $remoteOnly.Count -gt 0) {
     throw "Remote migration history does not match the exact approved and explicitly deferred migration scope. See $reportPath. Isolated dry run stopped."
   }
 

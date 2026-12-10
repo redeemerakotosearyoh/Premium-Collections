@@ -65,7 +65,8 @@ type DeveloperLiveWorkspace =
   | "announcements"
   | "overlays"
   | "activity"
-  | "history";
+  | "history"
+  | "appearance";
 type DeveloperLiveToolPanel = "overlays" | "moderation";
 
 export function DeveloperDashboard({
@@ -187,6 +188,14 @@ export function DeveloperDashboard({
                     section === "live-operations" &&
                     liveToolPanel === "moderation",
                   onSelect: () => openLiveWorkspace("moderation"),
+                },
+                {
+                  label: "Stream Appearance",
+                  icon: SlidersHorizontal,
+                  isActive:
+                    section === "live-operations" &&
+                    liveWorkspace === "appearance",
+                  onSelect: () => openLiveWorkspace("appearance"),
                 },
                 {
                   label: "Connection and session controls",
@@ -1340,6 +1349,7 @@ function LiveOperationsWorkspace({
             {connection?.videoId && (
               <div className="relative mt-4 aspect-video overflow-hidden rounded-control bg-charcoal">
                 <YouTubeLivePlayer
+                  appearance={liveSession.session?.appearance}
                   className="absolute inset-0 size-full"
                   connectionGeneration={connection.connectionGeneration ?? 1}
                   isLiveBroadcast={canReportLivePlaybackReadiness(

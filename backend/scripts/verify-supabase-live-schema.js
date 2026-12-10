@@ -45,6 +45,7 @@ const tables = [
 ];
 
 const rpcs = [
+  "set_live_room_stream_appearance",
   "set_live_room_session",
   "report_live_room_youtube_readiness",
   "get_live_room_youtube_readiness",
@@ -112,7 +113,7 @@ try {
   stateUrl.searchParams.set("room_key", "eq.daavi");
   stateUrl.searchParams.set(
     "select",
-    "room_key,youtube_connection_generation,youtube_readiness_epoch,youtube_readiness_player_instance,session_id,session_status",
+    "room_key,youtube_connection_generation,youtube_readiness_epoch,youtube_readiness_player_instance,session_id,session_status,stream_saturation,stream_clarity",
   );
   stateUrl.searchParams.set("limit", "1");
 

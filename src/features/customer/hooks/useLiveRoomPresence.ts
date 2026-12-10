@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { normalizeUserFacingError } from "../../../shared/userFacingError.js";
 
-const presenceIntervalMs = 15_000;
-const presenceIntervalJitterMs = 5_000;
+const presenceIntervalMs = 30_000;
+const presenceIntervalJitterMs = 10_000;
 
 export function useLiveRoomPresence({
   customerId,

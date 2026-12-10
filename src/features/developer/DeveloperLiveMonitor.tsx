@@ -69,6 +69,7 @@ import {
   useCloseWhenAnotherLiveControlPanelOpens,
 } from "../live/LiveControlPanelCoordination";
 import type { YouTubePlayer } from "../live/youtubeIframeApi";
+import { StreamAppearancePanel } from "../live/StreamAppearancePanel";
 
 type MonitorWorkspace =
   | "studio"
@@ -79,7 +80,8 @@ type MonitorWorkspace =
   | "announcements"
   | "overlays"
   | "activity"
-  | "history";
+  | "history"
+  | "appearance";
 
 const monitorNavigation: {
   id: MonitorWorkspace;
@@ -90,6 +92,7 @@ const monitorNavigation: {
   { id: "controls", label: "Connection and session controls", icon: SlidersHorizontal },
   { id: "comments", label: "Comments", icon: Activity },
   { id: "moderation", label: "Viewer moderation", icon: ShieldAlert },
+  { id: "appearance", label: "Stream Appearance", icon: SlidersHorizontal },
   { id: "claims", label: "W claims", icon: Tag },
   { id: "announcements", label: "Announcements and business info", icon: Megaphone },
   { id: "overlays", label: "Pinned live text", icon: Layers },
@@ -418,6 +421,22 @@ export function DeveloperLiveMonitor({
               );
             }}
           />
+        )}
+        {workspace === "appearance" && (
+          <div className="rounded-card border border-white/10 bg-charcoal p-5 text-white">
+            <StreamAppearancePanel
+              appearance={
+                session.session?.appearance ?? {
+                  saturation: 100,
+                  clarity: 100,
+                  updatedAt: null,
+                  updatedBy: null,
+                }
+              }
+              editable={false}
+              onPreviewChange={() => undefined}
+            />
+          </div>
         )}
         {workspace === "claims" && (
         <ClaimsWorkspace
@@ -867,6 +886,7 @@ function DeveloperLiveStudioWorkspace({
         />
       </header>
       <LiveBroadcastFrame
+        appearance={session?.appearance}
         className="developer-live-studio__video"
         connectionGeneration={connection?.connectionGeneration ?? 1}
         isLiveBroadcast={canReportLivePlaybackReadiness(connection, session)}
@@ -1129,6 +1149,7 @@ function LiveControlsWorkspace({
           <div className="relative aspect-video overflow-hidden bg-charcoal">
             {hasSavedConnection && connection ? (
               <YouTubeLivePlayer
+                appearance={session?.appearance}
                 className="absolute inset-0 size-full"
                 connectionGeneration={connection.connectionGeneration ?? 1}
                 isLiveBroadcast={canReportLivePlaybackReadiness(

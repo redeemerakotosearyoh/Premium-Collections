@@ -9,6 +9,7 @@ import {
 import { SharedConnectionReadGuard } from "./sharedConnectionReadGuard";
 import {
   SharedLiveSessionContext,
+  DEFAULT_STREAM_APPEARANCE,
   type LiveSessionMutation,
   type SharedLiveSession,
 } from "./sharedLiveSessionContext";
@@ -194,7 +195,44 @@ export function SharedLiveSessionProvider({
     (token: string | null) => mutateSession("end", token),
     [mutateSession],
   );
+  const updateAppearance = useCallback(
+    async (
+      appearance: { saturation: number; clarity: number },
+      token: string | null,
+    ): Promise<LiveSessionMutation> => {
+      if (!token) {
+        throw new Error("Your dashboard session is missing. Sign in again.");
+      }
+      const response = await fetchWithTimeout("/api/live-room/appearance", {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(appearance),
+      });
+      const payload = await readResponsePayload(response);
+      if (!response.ok) {
+        throw new Error(readApiError(payload, response.status));
+      }
+      if (
+        typeof payload !== "object" ||
+        payload === null ||
+        !("changed" in payload) ||
+        typeof payload.changed !== "boolean"
+      ) {
+        throw new Error("The stream-appearance service returned an invalid response.");
+      }
+      const nextSession = parseSessionPayload(payload);
+      readGuard.noteConnectionUpdate();
+      setSession(nextSession);
+      setError(null);
+      return { session: nextSession, changed: payload.changed };
+    },
+    [readGuard],
+  );
   useEffect(() => {
+    void refreshWithOutcome();
     const fallbackPoll = createBackoffPoller(refreshWithOutcome, {
       baseDelayMs: 2_500,
       maxDelayMs: 15_000,
@@ -262,6 +300,7 @@ export function SharedLiveSessionProvider({
       refresh,
       startSession,
       endSession,
+      updateAppearance,
     }),
     [
       endSession,
@@ -271,6 +310,7 @@ export function SharedLiveSessionProvider({
       session,
       setCustomerWaitingForLive,
       startSession,
+      updateAppearance,
     ],
   );
 
@@ -348,6 +388,37 @@ function parseSessionPayload(value: unknown): SharedLiveSession {
     endedAt: session.endedAt,
     updatedAt: session.updatedAt,
     updatedBy: session.updatedBy,
+    appearance: parseAppearance(session.appearance),
+  };
+}
+
+function parseAppearance(value: unknown) {
+  if (typeof value !== "object" || value === null) {
+    return { ...DEFAULT_STREAM_APPEARANCE };
+  }
+  const appearance = value as Record<string, unknown>;
+  if (
+    !Number.isInteger(appearance.saturation) ||
+    !Number.isInteger(appearance.clarity) ||
+    (appearance.saturation as number) < 50 ||
+    (appearance.saturation as number) > 200 ||
+    (appearance.clarity as number) < 50 ||
+    (appearance.clarity as number) > 150
+  ) {
+    return { ...DEFAULT_STREAM_APPEARANCE };
+  }
+  return {
+    saturation: appearance.saturation as number,
+    clarity: appearance.clarity as number,
+    updatedAt:
+      typeof appearance.updatedAt === "string"
+        ? appearance.updatedAt
+        : null,
+    updatedBy:
+      appearance.updatedBy === "business-owner" ||
+      appearance.updatedBy === "developer"
+        ? appearance.updatedBy as "business-owner" | "developer"
+        : null,
   };
 }
 

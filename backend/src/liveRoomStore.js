@@ -41,6 +41,59 @@ export class LiveRoomStore {
     return publicSession(state.session);
   }
 
+  async getStreamAppearance() {
+    const state = await this.#readState();
+    return readStreamAppearance(state.streamAppearance);
+  }
+
+  async setStreamAppearance(saturation, clarity, updatedBy, updatedByIdentity) {
+    if (
+      !Number.isInteger(saturation) ||
+      saturation < 50 ||
+      saturation > 200 ||
+      !Number.isInteger(clarity) ||
+      clarity < 50 ||
+      clarity > 150 ||
+      !validRoles.has(updatedBy) ||
+      !isValidActorIdentity(updatedByIdentity)
+    ) {
+      throw new Error("The stream appearance settings are invalid.");
+    }
+    const operation = this.#writeQueue.then(async () => {
+      const state = await this.#readState();
+      const now = new Date().toISOString();
+      const previous = readStreamAppearance(state.streamAppearance);
+      if (
+        previous.saturation === saturation &&
+        previous.clarity === clarity
+      ) {
+        return {
+          session: publicSession(state.session),
+          appearance: previous,
+          changed: false,
+        };
+      }
+      state.streamAppearance = {
+        saturation,
+        clarity,
+        updatedAt: now,
+        updatedBy,
+      };
+      state.session = {
+        ...state.session,
+        appearance: state.streamAppearance,
+      };
+      await this.#writeRecord(state);
+      return {
+        session: publicSession(state.session),
+        appearance: readStreamAppearance(state.streamAppearance),
+        changed: true,
+      };
+    });
+    this.#writeQueue = operation.catch(() => undefined);
+    return operation;
+  }
+
   async getHistory() {
     const state = await this.#readState();
     return [...state.history].reverse();
@@ -156,6 +209,7 @@ export class LiveRoomStore {
             videoId,
             status: "live",
             readinessEpoch: current.readinessEpoch,
+            appearance: readStreamAppearance(state.streamAppearance),
             startedAt: now,
             endedAt: null,
             updatedAt: now,
@@ -236,6 +290,7 @@ export class LiveRoomStore {
           history: [],
           readiness: null,
           readinessRecords: [],
+          streamAppearance: defaultStreamAppearance(),
         };
       }
       throw error;
@@ -256,6 +311,7 @@ export class LiveRoomStore {
         connection: record,
         audit: [record],
         session: createOfflineSession(),
+        streamAppearance: defaultStreamAppearance(),
         sessionAudit: [],
         history: [],
         readiness:
@@ -288,7 +344,9 @@ export class LiveRoomStore {
           !record.readinessRecords.every(isValidReadinessRecord))) ||
       (record.readiness !== undefined &&
         record.readiness !== null &&
-        !isValidReadinessRecord(record.readiness))
+        !isValidReadinessRecord(record.readiness)) ||
+      (record.streamAppearance !== undefined &&
+        !isValidStreamAppearance(record.streamAppearance))
     ) {
       throw new Error("The shared live-room configuration is invalid.");
     }
@@ -303,6 +361,7 @@ export class LiveRoomStore {
       connection: record.connection,
       audit: record.audit,
       session,
+      streamAppearance: readStreamAppearance(record.streamAppearance),
       sessionAudit: record.sessionAudit ?? [],
       history: record.history ?? [],
       readiness: record.readiness ?? null,
@@ -610,7 +669,6 @@ export class LiveRoomStore {
       readiness.videoId !== videoId ||
       readiness.connectionGeneration !== connectionGeneration ||
       readiness.readinessEpoch !== state.session.readinessEpoch ||
-      readiness.status !== "playing" ||
       Date.parse(readiness.expiresAt) <= Date.now() ||
       (state.session.status === "live"
         ? !sessionId ||
@@ -620,7 +678,7 @@ export class LiveRoomStore {
     ) {
       return "unknown";
     }
-    return "playing";
+    return readiness.status;
   }
 
   async invalidateYouTubeReadiness(
@@ -744,6 +802,7 @@ function createOfflineSession() {
     endedAt: null,
     updatedAt: null,
     updatedBy: null,
+    appearance: defaultStreamAppearance(),
   };
 }
 
@@ -755,7 +814,9 @@ function isValidSessionRecord(record) {
     (record.isPaused !== undefined && typeof record.isPaused !== "boolean") ||
     (record.readinessEpoch !== undefined &&
       (!Number.isSafeInteger(record.readinessEpoch) ||
-        record.readinessEpoch < 1))
+        record.readinessEpoch < 1)) ||
+    (record.appearance !== undefined &&
+      (!isValidStreamAppearance(record.appearance)))
   ) {
     return false;
   }
@@ -891,10 +952,60 @@ function publicConnection(connection, belongsToActiveSession = false) {
   };
 }
 
+function defaultStreamAppearance() {
+  return {
+    saturation: 100,
+    clarity: 100,
+    updatedAt: null,
+    updatedBy: null,
+  };
+}
+
+function isValidStreamAppearance(value) {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    Number.isInteger(value.saturation) &&
+    value.saturation >= 50 &&
+    value.saturation <= 200 &&
+    Number.isInteger(value.clarity) &&
+    value.clarity >= 50 &&
+    value.clarity <= 150
+  );
+}
+
+function readStreamAppearance(value) {
+  if (
+    !value ||
+    !Number.isInteger(value.saturation) ||
+    value.saturation < 50 ||
+    value.saturation > 200 ||
+    !Number.isInteger(value.clarity) ||
+    value.clarity < 50 ||
+    value.clarity > 150
+  ) {
+    return defaultStreamAppearance();
+  }
+  return {
+    saturation: value.saturation,
+    clarity: value.clarity,
+    updatedAt:
+      typeof value.updatedAt === "string" ? value.updatedAt : null,
+    updatedBy:
+      value.updatedBy === "business-owner" ||
+      value.updatedBy === "developer"
+        ? value.updatedBy
+        : null,
+  };
+}
+
 function publicSession(session) {
   const publicValue = { ...session };
   delete publicValue.isPaused;
   delete publicValue.updatedByIdentity;
+  publicValue.appearance = readStreamAppearance(
+    session.appearance ?? defaultStreamAppearance(),
+  );
   return publicValue;
 }
 

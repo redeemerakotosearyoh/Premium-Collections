@@ -36,3 +36,7 @@ export function getLiveEdgeEstimate(
   isBehind: boolean;
   targetSeconds: number;
 } | null;
+
+export function shouldShowInitialPlaybackOverlay(status: string): boolean;
+
+export function shouldShowBufferingRecoveryStatus(status: string): boolean;

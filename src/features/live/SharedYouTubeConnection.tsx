@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -30,8 +31,16 @@ export function SharedYouTubeConnectionProvider({
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [readGuard] = useState(() => new SharedConnectionReadGuard());
+  const refreshPromiseRef = useRef<
+    Promise<{
+      success: boolean;
+      retryable: boolean;
+      retryAfterMs?: number | null;
+      connection: LiveRoomConnection | null;
+    }>
+  >(null);
 
-  const refreshWithOutcome = useCallback(async () => {
+  const performRefreshWithOutcome = useCallback(async () => {
     const read = readGuard.beginRead();
     let status: number | null = null;
     let retryAfterMs: number | null = null;
@@ -90,6 +99,20 @@ export function SharedYouTubeConnectionProvider({
       }
     }
   }, [readGuard]);
+  const refreshWithOutcome = useCallback(async () => {
+    if (refreshPromiseRef.current) {
+      return refreshPromiseRef.current;
+    }
+    const request = performRefreshWithOutcome();
+    refreshPromiseRef.current = request;
+    try {
+      return await request;
+    } finally {
+      if (refreshPromiseRef.current === request) {
+        refreshPromiseRef.current = null;
+      }
+    }
+  }, [performRefreshWithOutcome]);
   const refresh = useCallback(async () => {
     const result = await refreshWithOutcome();
     return result.connection;
@@ -287,6 +310,7 @@ export function SharedYouTubeConnectionProvider({
   );
 
   useEffect(() => {
+    void refreshWithOutcome();
     let fallbackPollTerminal = false;
     const fallbackPoll = createBackoffPoller(refreshWithOutcome, {
       baseDelayMs: 10_000,
@@ -302,7 +326,20 @@ export function SharedYouTubeConnectionProvider({
         );
       },
     });
-    const updates = new EventSource("/api/live/youtube/events");
+    const isAdminRoute =
+      /^\/(?:live\/(?:connect|room)|business(?:\/|$)|developer(?:\/|$))/i.test(
+        window.location.pathname,
+      );
+    const updates = isAdminRoute
+      ? new EventSource("/api/live/youtube/events")
+      : null;
+    if (!updates) {
+      const stopForegroundRefresh = refreshOnForeground(refreshWithOutcome);
+      return () => {
+        fallbackPoll.stop();
+        stopForegroundRefresh();
+      };
+    }
     const handleUpdate = (event: Event) => {
       try {
         const payload: unknown = JSON.parse(

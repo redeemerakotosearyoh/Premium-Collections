@@ -9,6 +9,7 @@ import {
 import {
   Pencil,
   ShieldAlert,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
 import { Button } from "../../../components/ui/Button";
@@ -55,6 +56,8 @@ import {
   useCloseWhenAnotherLiveControlPanelOpens,
 } from "../../live/LiveControlPanelCoordination";
 import { normalizeUserFacingError } from "../../../shared/userFacingError.js";
+import { StreamAppearancePanel } from "../../live/StreamAppearancePanel";
+import { DEFAULT_STREAM_APPEARANCE } from "../../live/sharedLiveSessionContext";
 
 type LiveStudioWorkspaceProps = {
   onLogout: () => void;
@@ -230,6 +233,12 @@ export function LiveStudioWorkspace({
       sessionLoading={liveSession.isLoading}
       videoId={videoId}
       onNavigate={onNavigate}
+      onUpdateAppearance={(appearance) =>
+        liveSession.updateAppearance(
+          appearance,
+          getDemoSessionToken(),
+        )
+      }
     />
   );
 }
@@ -250,6 +259,7 @@ function ConnectedLiveStudio({
   sessionError,
   sessionLoading,
   videoId,
+  onUpdateAppearance,
 }: {
   isUpdatingSession: boolean;
   canStartSession: boolean;
@@ -272,6 +282,10 @@ function ConnectedLiveStudio({
   sessionError: string | null;
   sessionLoading: boolean;
   videoId: string | null;
+  onUpdateAppearance: (appearance: {
+    saturation: number;
+    clarity: number;
+  }) => Promise<unknown>;
 }) {
   useVisualViewport();
   const dashboardPresenceError = useDashboardLivePresence({
@@ -294,8 +308,17 @@ function ConnectedLiveStudio({
   });
   const [isSavingContent, setIsSavingContent] = useState(false);
   const [activePanel, setActivePanel] = useState<
-    "overlay" | "moderation" | "claims" | "announcements" | null
+    "overlay" | "moderation" | "claims" | "announcements" | "appearance" | null
   >(null);
+  const [appearanceDraft, setAppearanceDraft] = useState(
+    session?.appearance ?? DEFAULT_STREAM_APPEARANCE,
+  );
+  const [appearanceDirty, setAppearanceDirty] = useState(false);
+  const [appearanceImmersiveControl, setAppearanceImmersiveControl] =
+    useState<"saturation" | "clarity" | null>(null);
+  const [appearanceSaving, setAppearanceSaving] = useState(false);
+  const [appearanceError, setAppearanceError] = useState<string | null>(null);
+  const appearanceReturnTimer = useRef<number | null>(null);
   const panelGroupId = useId();
   const activePanelId = activePanel
     ? `${panelGroupId}-${activePanel}`
@@ -304,6 +327,23 @@ function ConnectedLiveStudio({
     activePanelId,
     activePanel !== null,
     () => setActivePanel(null),
+  );
+  useEffect(() => {
+    if (!appearanceDirty && session?.appearance) {
+      const frame = window.requestAnimationFrame(() => {
+        setAppearanceDraft(session.appearance);
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+    return undefined;
+  }, [appearanceDirty, session?.appearance]);
+  useEffect(
+    () => () => {
+      if (appearanceReturnTimer.current !== null) {
+        window.clearTimeout(appearanceReturnTimer.current);
+      }
+    },
+    [],
   );
   const comments = (operations.snapshot?.messages ?? [])
     .filter((message) => message.removedAt === null)
@@ -422,7 +462,7 @@ function ConnectedLiveStudio({
   }
 
   const togglePanel = (
-    panel: "overlay" | "moderation" | "claims" | "announcements",
+    panel: "overlay" | "moderation" | "claims" | "announcements" | "appearance",
   ) => {
     const nextPanel = activePanel === panel ? null : panel;
     if (nextPanel) {
@@ -431,8 +471,81 @@ function ConnectedLiveStudio({
     setActivePanel(nextPanel);
   };
 
+  const startAppearanceAdjustment = (
+    control: "saturation" | "clarity",
+  ) => {
+    setAppearanceImmersiveControl(control);
+    if (appearanceReturnTimer.current !== null) {
+      window.clearTimeout(appearanceReturnTimer.current);
+      appearanceReturnTimer.current = null;
+    }
+  };
+
+  const endAppearanceAdjustment = () => {
+    if (appearanceReturnTimer.current !== null) {
+      window.clearTimeout(appearanceReturnTimer.current);
+    }
+    appearanceReturnTimer.current = window.setTimeout(() => {
+      setAppearanceImmersiveControl(null);
+      appearanceReturnTimer.current = null;
+    }, 3_000);
+  };
+
+  const updateAppearancePreview = (appearance: {
+    saturation: number;
+    clarity: number;
+  }) => {
+    setAppearanceDirty(true);
+    setAppearanceError(null);
+    setAppearanceDraft((current) => ({
+      ...current,
+      saturation: appearance.saturation,
+      clarity: appearance.clarity,
+    }));
+  };
+
+  const saveAppearance = async () => {
+    setAppearanceSaving(true);
+    setAppearanceError(null);
+    try {
+      await onUpdateAppearance({
+        saturation: appearanceDraft.saturation,
+        clarity: appearanceDraft.clarity,
+      });
+      setAppearanceDirty(false);
+    } catch (error) {
+      setAppearanceError(
+        normalizeUserFacingError(
+          error,
+          "The stream appearance could not be saved.",
+        ),
+      );
+    } finally {
+      setAppearanceSaving(false);
+    }
+  };
+
+  const discardAppearance = () => {
+    const saved =
+      session?.appearance ?? DEFAULT_STREAM_APPEARANCE;
+    setAppearanceDraft(saved);
+    setAppearanceDirty(false);
+    setAppearanceError(null);
+  };
+
+  const resetAppearancePreview = () => {
+    setAppearanceDirty(true);
+    setAppearanceError(null);
+    setAppearanceDraft((current) => ({
+      ...current,
+      saturation: 100,
+      clarity: 100,
+    }));
+  };
+
   return (
     <div className="studio-live-shell bg-charcoal text-white">
+      {!appearanceImmersiveControl && (
       <header className="studio-live-header absolute inset-x-0 top-0 z-30 flex min-h-14 items-center justify-end gap-2 bg-gradient-to-b from-black/80 via-black/40 to-transparent px-3 sm:px-5">
         <button
           aria-label="Exit live interface"
@@ -444,6 +557,7 @@ function ConnectedLiveStudio({
           <X aria-hidden="true" size={20} />
         </button>
       </header>
+      )}
 
       {(connectionActionError || sessionActionError) && (
         <div
@@ -491,10 +605,15 @@ function ConnectedLiveStudio({
         )}
         <section
           aria-label="Live video and customer comments"
-          className="studio-live-layout"
+          className={`studio-live-layout${
+            appearanceImmersiveControl
+              ? " stream-appearance-immersive-layout"
+              : ""
+          }`}
           onClick={(event) => void handleVideoTap(event)}
         >
           <LiveBroadcastFrame
+            appearance={appearanceDraft}
             className="studio-video-frame"
             connectionGeneration={connectionGeneration}
             isLiveBroadcast={isLiveBroadcast}
@@ -521,6 +640,7 @@ function ConnectedLiveStudio({
             title="YouTube Live video preview"
             videoId={videoId}
           />
+          {!appearanceImmersiveControl && (
           <LiveRoomInfoPanel
             announcements={operations.snapshot?.announcements ?? null}
             className="studio-comments-panel"
@@ -587,8 +707,10 @@ function ConnectedLiveStudio({
             reactions={reactions}
           />
           </LiveRoomInfoPanel>
+          )}
         </section>
 
+        {!appearanceImmersiveControl && (
         <nav
           aria-label="Studio tools"
           className="studio-tools-rail live-management-toolbar flex h-fit flex-col gap-2"
@@ -664,15 +786,104 @@ function ConnectedLiveStudio({
             sessionLoading={sessionLoading}
             sessionStatus={session?.status ?? null}
           />
+          <button
+            aria-controls={`${panelGroupId}-appearance`}
+            aria-expanded={activePanel === "appearance"}
+            aria-label={
+              activePanel === "appearance"
+                ? "Close stream appearance"
+                : "Stream Appearance"
+            }
+            className={`live-management-toolbar__button ${
+              activePanel === "appearance" ? "is-active" : ""
+            } ${isSessionLive ? "is-ready" : ""}`}
+            data-label="Stream Appearance"
+            onClick={() => togglePanel("appearance")}
+            title="Enhance stream colours and clarity"
+            type="button"
+          >
+            {activePanel === "appearance" ? (
+              <X aria-hidden="true" size={19} />
+            ) : (
+              <SlidersHorizontal aria-hidden="true" size={19} />
+            )}
+          </button>
         </nav>
+        )}
       </main>
-      {activePanel && (
+      {appearanceImmersiveControl && (
+        <div
+          className="stream-appearance-immersive pointer-events-none absolute inset-x-3 bottom-5 z-50 mx-auto max-w-lg"
+          role="dialog"
+          aria-label={
+            appearanceImmersiveControl === "saturation"
+              ? "Adjust Colour Saturation"
+              : "Adjust Stream Clarity"
+          }
+        >
+          <label className="pointer-events-auto grid gap-2 rounded-control bg-charcoal/75 px-4 py-3 text-white shadow-soft backdrop-blur-sm">
+            <span className="flex items-center justify-between gap-3 text-sm font-semibold">
+              <span>
+                {appearanceImmersiveControl === "saturation"
+                  ? "Colour Saturation"
+                  : "Stream Clarity"}
+              </span>
+              <span className="tabular-nums text-[#B8E65C]">
+                {appearanceImmersiveControl === "saturation"
+                  ? appearanceDraft.saturation
+                  : appearanceDraft.clarity}
+                %
+              </span>
+            </span>
+            <input
+              aria-label={
+                appearanceImmersiveControl === "saturation"
+                  ? "Colour Saturation"
+                  : "Stream Clarity"
+              }
+              autoFocus
+              className="stream-appearance-slider w-full"
+              max={appearanceImmersiveControl === "saturation" ? "200" : "150"}
+              min="50"
+              onChange={(event) => {
+                const value = Number(event.target.value);
+                updateAppearancePreview(
+                  appearanceImmersiveControl === "saturation"
+                    ? { ...appearanceDraft, saturation: value }
+                    : { ...appearanceDraft, clarity: value },
+                );
+              }}
+              onPointerDown={() => {
+                if (appearanceReturnTimer.current !== null) {
+                  window.clearTimeout(appearanceReturnTimer.current);
+                  appearanceReturnTimer.current = null;
+                }
+              }}
+              onPointerUp={() =>
+                endAppearanceAdjustment()
+              }
+              onTouchEnd={() =>
+                endAppearanceAdjustment()
+              }
+              type="range"
+              value={
+                appearanceImmersiveControl === "saturation"
+                  ? appearanceDraft.saturation
+                  : appearanceDraft.clarity
+              }
+            />
+          </label>
+        </div>
+      )}
+      {activePanel && !appearanceImmersiveControl && (
         <LiveControlDrawer
           id={activePanelId}
           isOpen
           onClose={() => setActivePanel(null)}
           title={
-            activePanel === "overlay"
+            activePanel === "appearance"
+              ? "Stream Appearance"
+              : activePanel === "overlay"
               ? "Text overlay"
               : activePanel === "moderation"
                 ? "Viewer moderation"
@@ -681,6 +892,20 @@ function ConnectedLiveStudio({
                   : "Purchase claims"
           }
         >
+          {activePanel === "appearance" && (
+            <StreamAppearancePanel
+              appearance={appearanceDraft}
+              editable
+              isBusy={appearanceSaving}
+              error={appearanceError}
+              onPreviewChange={updateAppearancePreview}
+              onSave={saveAppearance}
+              onDiscard={discardAppearance}
+              onResetPreview={resetAppearancePreview}
+              onAdjustmentStart={startAppearanceAdjustment}
+              onAdjustmentEnd={endAppearanceAdjustment}
+            />
+          )}
           {activePanel === "overlay" && (
             <SessionOverlaysWorkspace
               sessionId={session?.sessionId ?? null}

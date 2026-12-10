@@ -198,6 +198,11 @@ type UseSharedLiveOperationsOptions = {
   token?: string | null;
   enabled?: boolean;
 };
+type LiveOperationsRefreshResult = {
+  success: boolean;
+  retryable: boolean;
+  retryAfterMs?: number | null;
+};
 
 export function useSharedLiveOperations({
   token = null,
@@ -228,8 +233,10 @@ export function useSharedLiveOperations({
   const [isLoadingOlderMessages, setIsLoadingOlderMessages] = useState(false);
   const [olderMessagesError, setOlderMessagesError] = useState<string | null>(null);
   const [hasOlderMessages, setHasOlderMessages] = useState(false);
+  const refreshPromiseRef =
+    useRef<Promise<LiveOperationsRefreshResult> | null>(null);
 
-  const refreshWithOutcome = useCallback(async () => {
+  const performRefreshWithOutcome = useCallback(async (): Promise<LiveOperationsRefreshResult> => {
     if (!enabled) {
       return { success: true, retryable: true } as const;
     }
@@ -321,6 +328,20 @@ export function useSharedLiveOperations({
       }
     }
   }, [enabled, token]);
+  const refreshWithOutcome = useCallback(async (): Promise<LiveOperationsRefreshResult> => {
+    if (refreshPromiseRef.current) {
+      return refreshPromiseRef.current;
+    }
+    const request = performRefreshWithOutcome();
+    refreshPromiseRef.current = request;
+    try {
+      return await request;
+    } finally {
+      if (refreshPromiseRef.current === request) {
+        refreshPromiseRef.current = null;
+      }
+    }
+  }, [performRefreshWithOutcome]);
   const refresh = useCallback(async () => {
     await refreshWithOutcome();
   }, [refreshWithOutcome]);
@@ -415,6 +436,7 @@ export function useSharedLiveOperations({
     if (!enabled) {
       return;
     }
+    void refreshWithOutcome();
     const scheduler = createCoalescedTaskScheduler(() => refresh());
     let receivedInitialUpdate = false;
     let fallbackPollTerminal = false;

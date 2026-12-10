@@ -5,6 +5,48 @@ import { join } from "node:path";
 import test from "node:test";
 import { LiveRoomStore } from "../src/liveRoomStore.js";
 
+test("buffering and paused reports remain observable readiness states", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "premium-readiness-buffering-"));
+  const file = join(directory, "live-room.json");
+  try {
+    const store = new LiveRoomStore(file);
+    await store.setYouTubeConnection(
+      "dQw4w9WgXcQ",
+      "business-owner",
+      "demo-owner",
+      "live",
+    );
+    const connection = await store.getYouTubeConnection();
+    const readinessEpoch = (await store.getLiveSession()).readinessEpoch;
+    for (const [sequence, status] of [
+      [1, "buffering"],
+      [2, "paused"],
+      [3, "playing"],
+    ]) {
+      const reported = await store.reportYouTubeReadiness({
+        videoId: connection.videoId,
+        connectionGeneration: connection.connectionGeneration,
+        readinessEpoch,
+        reporterIdentity: "demo-owner",
+        playerInstanceId: "00000000-0000-4000-8000-000000000099",
+        sequence,
+        status,
+      });
+      assert.equal(reported.accepted, true);
+      assert.equal(
+        await store.getYouTubeReadinessStatus(
+          connection.videoId,
+          connection.connectionGeneration,
+          null,
+        ),
+        status,
+      );
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("durable readiness survives a store restart and rejects expiry", async () => {
   const directory = await mkdtemp(join(tmpdir(), "premium-readiness-"));
   const file = join(directory, "live-room.json");

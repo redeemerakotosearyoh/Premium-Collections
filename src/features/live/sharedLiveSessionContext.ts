@@ -1,5 +1,19 @@
 import { createContext } from "react";
 
+export type StreamAppearanceSettings = {
+  saturation: number;
+  clarity: number;
+  updatedAt: string | null;
+  updatedBy: "business-owner" | "developer" | null;
+};
+
+export const DEFAULT_STREAM_APPEARANCE: StreamAppearanceSettings = {
+  saturation: 100,
+  clarity: 100,
+  updatedAt: null,
+  updatedBy: null,
+};
+
 export type SharedLiveSession = {
   sessionId: string | null;
   videoId: string | null;
@@ -21,6 +35,7 @@ export type SharedLiveSession = {
   endedAt: string | null;
   updatedAt: string | null;
   updatedBy: "business-owner" | "developer" | null;
+  appearance: StreamAppearanceSettings;
 };
 
 export function canCustomerRemainInLiveSession(
@@ -46,7 +61,9 @@ export function canCustomerEnterLiveSession(
     session.sessionId &&
     session.videoId &&
     session.playbackReady &&
-    session.playbackStatus === "playing" &&
+    ["playing", "buffering", "paused", "ready"].includes(
+      session.playbackStatus,
+    ) &&
     session.entryVerification === "youtube-confirmed",
   );
 }
@@ -75,6 +92,10 @@ export type SharedLiveSessionContextValue = {
     token: string | null,
   ) => Promise<LiveSessionMutation>;
   endSession: (token: string | null) => Promise<LiveSessionMutation>;
+  updateAppearance: (
+    appearance: Pick<StreamAppearanceSettings, "saturation" | "clarity">,
+    token: string | null,
+  ) => Promise<LiveSessionMutation>;
 };
 
 export const SharedLiveSessionContext =

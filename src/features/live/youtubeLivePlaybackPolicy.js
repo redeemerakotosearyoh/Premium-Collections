@@ -3,7 +3,7 @@ export const youtubeLivePlaybackPolicy = Object.freeze({
   controls: 0,
   disablekb: 1,
   fs: 0,
-  mute: 0,
+  mute: 1,
   playsinline: 1,
   rel: 0,
   readinessHeartbeatMs: 20_000,
@@ -47,4 +47,12 @@ export function getLiveEdgeEstimate(currentTime, duration) {
       duration - youtubeLivePlaybackPolicy.safetyOffsetSeconds,
     ),
   };
+}
+
+export function shouldShowInitialPlaybackOverlay(status) {
+  return status === "checking" || status === "ready";
+}
+
+export function shouldShowBufferingRecoveryStatus(status) {
+  return status === "buffering";
 }

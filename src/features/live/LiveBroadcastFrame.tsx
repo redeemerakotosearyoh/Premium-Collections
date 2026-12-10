@@ -6,6 +6,11 @@ import {
   type YouTubePlaybackState,
 } from "./youtubePlayback";
 import type { YouTubePlayer } from "./youtubeIframeApi";
+import type { StreamAppearanceSettings } from "./sharedLiveSessionContext";
+import {
+  shouldShowBufferingRecoveryStatus,
+  shouldShowInitialPlaybackOverlay,
+} from "./youtubeLivePlaybackPolicy.js";
 
 type LiveBroadcastFrameProps = {
   className: string;
@@ -26,6 +31,7 @@ type LiveBroadcastFrameProps = {
   onPlayerReady?: (player: YouTubePlayer | null) => void;
   allowPlayerReconnect?: boolean;
   showAudioActionByDefault?: boolean;
+  appearance?: StreamAppearanceSettings;
 };
 
 export function LiveBroadcastFrame({
@@ -41,6 +47,7 @@ export function LiveBroadcastFrame({
   onPlayerReady,
   allowPlayerReconnect = false,
   showAudioActionByDefault = false,
+  appearance,
 }: LiveBroadcastFrameProps) {
   const [reportedPlayback, setReportedPlayback] = useState({
     videoId,
@@ -66,10 +73,10 @@ export function LiveBroadcastFrame({
     playbackState.status === "unavailable";
   const isWaitingForPlayback = Boolean(
     videoId &&
-      playbackState.status !== "playing" &&
-      playbackState.status !== "ended" &&
-      playbackState.status !== "unavailable" &&
-      playbackState.status !== "error",
+      shouldShowInitialPlaybackOverlay(playbackState.status),
+  );
+  const isBuffering = shouldShowBufferingRecoveryStatus(
+    playbackState.status,
   );
 
   const handleStatus = (
@@ -109,6 +116,20 @@ export function LiveBroadcastFrame({
         ...currentVideoRecovery,
         nonce: currentVideoRecovery.nonce + 1,
         attempts: currentVideoRecovery.attempts + 1,
+      };
+    });
+  };
+
+  const retryAfterFatalError = () => {
+    setRecovery((current) => {
+      const currentVideoRecovery =
+        current.videoId === videoId
+          ? current
+          : { videoId, nonce: 0, attempts: 0 };
+      return {
+        videoId,
+        nonce: currentVideoRecovery.nonce + 1,
+        attempts: 0,
       };
     });
   };
@@ -155,6 +176,7 @@ export function LiveBroadcastFrame({
           )}
           <YouTubeLivePlayer
             className="absolute inset-0 size-full"
+            appearance={appearance}
             connectionGeneration={connectionGeneration}
             isLiveBroadcast={isLiveBroadcast}
             maintainReadinessLease={maintainReadinessLease}
@@ -180,6 +202,14 @@ export function LiveBroadcastFrame({
               </span>
             </div>
           )}
+          {isBuffering && (
+            <div
+              className="pointer-events-none absolute bottom-3 left-1/2 z-40 w-[calc(100%-1.5rem)] -translate-x-1/2 rounded-control bg-charcoal/90 px-3 py-2 text-center text-xs text-white"
+              role="status"
+            >
+              Buffering temporarily — waiting for YouTube to recover.
+            </div>
+          )}
           {allowPlayerReconnect &&
             playbackFailed &&
             reconnectAttempts < 3 && (
@@ -192,14 +222,28 @@ export function LiveBroadcastFrame({
                 Reconnect video
               </button>
             )}
-          {!allowPlayerReconnect && playbackFailed && (
-            <p
-              className="absolute bottom-3 left-1/2 z-40 w-[calc(100%-1.5rem)] -translate-x-1/2 rounded-control bg-charcoal/90 px-3 py-2 text-center text-xs text-white"
-              role="status"
-            >
-              Reconnecting to the live stream…
-            </p>
-          )}
+          {!allowPlayerReconnect &&
+            playbackFailed &&
+            reconnectAttempts < 4 && (
+              <p
+                className="absolute bottom-3 left-1/2 z-40 w-[calc(100%-1.5rem)] -translate-x-1/2 rounded-control bg-charcoal/90 px-3 py-2 text-center text-xs text-white"
+                role="status"
+              >
+                Reconnecting to the live stream…
+              </p>
+            )}
+          {!allowPlayerReconnect &&
+            playbackFailed &&
+            reconnectAttempts >= 4 && (
+              <button
+                aria-label="Retry live stream"
+                className="absolute bottom-3 left-1/2 z-40 -translate-x-1/2 rounded-full bg-charcoal px-4 py-2 text-sm font-semibold text-white shadow-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                onClick={retryAfterFatalError}
+                type="button"
+              >
+                Retry stream
+              </button>
+            )}
         </>
       ) : (
         <div className="absolute inset-0 grid place-items-center px-5 text-center">

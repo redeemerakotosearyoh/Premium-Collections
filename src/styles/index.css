@@ -2391,6 +2391,21 @@ button:disabled {
   grid-template-rows: minmax(0, 1fr);
 }
 
+.studio-live-layout.stream-appearance-immersive-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.studio-live-layout.stream-appearance-immersive-layout .studio-video-frame {
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  aspect-ratio: auto;
+  grid-column: 1;
+  grid-row: 1;
+}
+
 .studio-live-canvas.has-controls {
   display: grid;
   grid-template-columns:
@@ -2990,10 +3005,11 @@ button:disabled {
   max-width: min(92%, 28rem);
   align-items: flex-start;
   gap: 0.45rem;
-  border-radius: 0.75rem;
-  background: rgb(0 0 0 / 44%);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   padding: 0.35rem 0.5rem;
-  backdrop-filter: blur(5px);
+  backdrop-filter: none;
 }
 
 .live-comments-feed li > span:first-child {
@@ -4077,6 +4093,17 @@ button:disabled {
   }
 }
 
+.stream-appearance-slider {
+  accent-color: #b8e65c;
+  cursor: pointer;
+  height: 0.5rem;
+}
+
+.stream-appearance-slider:disabled {
+  cursor: not-allowed;
+  opacity: 0.72;
+}
+
 .studio-live-shell > header {
   top: calc(env(safe-area-inset-top, 0px) + 3.1rem);
   min-height: 2.8rem;
@@ -4398,7 +4425,7 @@ button.live-room-profile__likes {
 
 .live-comments-feed {
   border-color: rgb(255 255 255 / 11%);
-  background: rgb(0 0 0 / 24%);
+  background: #171717;
   scrollbar-color: rgb(255 255 255 / 32%) transparent;
 }
 
@@ -4534,7 +4561,7 @@ button.live-room-profile__likes:disabled {
   max-height: min(42%, 22rem);
   border: 0;
   border-radius: 0;
-  background: transparent;
+  background: #171717;
   padding: 0.15rem 0 0.4rem;
   box-shadow: none;
   backdrop-filter: none;
@@ -4543,7 +4570,7 @@ button.live-room-profile__likes:disabled {
 .live-comments-feed {
   max-height: min(21svh, 10.5rem);
   border: 0;
-  background: transparent;
+  background: #171717;
   padding: 0.2rem 0.1rem;
   mask-image: none;
 }
@@ -4556,18 +4583,12 @@ button.live-room-profile__likes:disabled {
   max-width: min(92%, 29rem);
   align-items: flex-start;
   gap: 0.3rem;
-  border: 1px solid rgb(255 255 255 / 14%);
-  border-radius: 0.85rem;
-  background: linear-gradient(
-    135deg,
-    rgb(255 255 255 / 9%),
-    rgb(255 255 255 / 3%)
-  );
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   padding: 0.42rem 0.58rem;
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 7%),
-    0 0.5rem 1.25rem rgb(0 0 0 / 12%);
-  backdrop-filter: blur(10px);
+  box-shadow: none;
+  backdrop-filter: none;
   animation: live-comment-enter 180ms ease-out both;
 }
 
@@ -4589,21 +4610,17 @@ button.live-room-profile__likes:disabled {
   display: inline-flex;
   max-width: 100%;
   align-items: center;
-  border: 1px solid rgb(184 230 92 / 50%);
-  border-radius: 999px;
-  background: linear-gradient(
-    110deg,
-    rgb(184 230 92 / 18%),
-    rgb(255 255 255 / 6%)
-  );
-  padding: 0.12rem 0.55rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
   color: #e7f7bd;
   font-size: 0.72rem;
   font-weight: 850;
   letter-spacing: 0.035em;
   line-height: 1.05rem;
   overflow-wrap: anywhere;
-  backdrop-filter: blur(8px);
+  backdrop-filter: none;
 }
 
 .live-comment-entry__message {
@@ -6223,16 +6240,16 @@ button.live-room-profile__likes:disabled {
   display: inline-flex;
   max-width: 100%;
   align-items: center;
-  border: 1px solid rgb(184 230 92 / 48%);
-  border-radius: 999px;
-  background: rgb(23 23 23 / 76%);
-  padding: 0.12rem 0.48rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
   color: #d7f0a2;
   font-size: 0.68rem;
   font-weight: 750;
   line-height: 0.95rem;
   overflow-wrap: anywhere;
-  backdrop-filter: blur(8px);
+  backdrop-filter: none;
 }
 
 .live-comment-entry__message {
@@ -7887,5 +7904,93 @@ button.live-room-profile__likes:disabled {
   .live-interaction-bar button .live-action-label,
   .live-share-control__button .live-action-label {
     display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .customer-live-room .customer-live-main {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    flex: none;
+    margin: 0;
+  }
+
+  .customer-live-room .customer-live-stage {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    max-height: none;
+    min-height: 0;
+    aspect-ratio: auto;
+  }
+
+  .customer-live-room .customer-live-video-frame {
+    top: 50%;
+    right: auto;
+    bottom: auto;
+    left: 50%;
+    width: max(
+      100vw,
+      calc(var(--live-viewport-height, 100svh) * 0.5625)
+    );
+    height: max(
+      var(--live-viewport-height, 100svh),
+      calc(100vw * 1.7777778)
+    );
+    aspect-ratio: 9 / 16;
+    transform: translate(-50%, -50%);
+  }
+
+  .customer-live-room .customer-live-info {
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    transform: none;
+  }
+
+  .customer-live-room .customer-live-header {
+    top: env(safe-area-inset-top, 0px);
+    left: 0;
+    width: 100%;
+    padding-top: 0;
+    transform: none;
+  }
+
+  .customer-live-room .live-comments-overlay {
+    align-self: stretch;
+    width: 100%;
+    max-height: min(62%, 34rem);
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    padding: 0.15rem 0 0.4rem;
+    box-shadow: none;
+    backdrop-filter: none;
+  }
+
+  .customer-live-room .live-comments-feed {
+    width: 100%;
+    min-height: 3.5rem;
+    max-height: min(38svh, 24rem);
+    overflow-y: auto;
+    border: 0;
+    background: transparent;
+    padding: 0.2rem 0.1rem;
+    box-shadow: none;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .customer-live-room .live-comments-feed li.live-comment-entry {
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
   }
 }

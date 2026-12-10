@@ -132,4 +132,8 @@ foreach ($safeguard in $requiredSafeguards) {
   }
 }
 
+if ($runnerSource -match '\$deferredNotPending\.Count\s+-gt\s+0') {
+  throw "Already-applied, explicitly deferred migrations must not block the approved batch."
+}
+
 Write-Output "Migration-runner tests passed: native command capture, secret redaction, deferred-version filtering, unexpected-pending blocking, and fail-closed guards."

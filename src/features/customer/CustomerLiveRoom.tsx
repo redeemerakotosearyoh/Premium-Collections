@@ -283,6 +283,7 @@ export function CustomerLiveRoom({
         )}
         <LiveVideoPlaceholder
           key={videoId}
+          appearance={liveSession.session?.appearance}
           overlays={[...overlays, ...sharedOverlays]}
           announcements={operations.snapshot?.announcements ?? null}
           liveStatus={

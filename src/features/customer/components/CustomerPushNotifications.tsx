@@ -35,7 +35,10 @@ export function CustomerPushNotifications({
         aria-label="Live notifications"
         className="customer-offline-notification mt-7 text-center"
       >
-        {(push.status === "prompt" || push.status === "error") && (
+        {(push.status === "prompt" ||
+          push.status === "dismissed" ||
+          push.status === "disabled" ||
+          push.status === "error") && (
           <>
             <p className="mx-auto max-w-sm text-xs leading-5 text-muted">
               Get an alert when a Premium Collections live shopping session

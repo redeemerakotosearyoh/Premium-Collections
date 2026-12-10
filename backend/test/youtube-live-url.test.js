@@ -120,7 +120,7 @@ test("YouTube embed URL uses the privacy-enhanced player and app origin", () => 
   assert.equal(embedUrl.searchParams.get("disablekb"), "1");
   assert.equal(embedUrl.searchParams.get("fs"), "0");
   assert.equal(embedUrl.searchParams.get("autoplay"), "1");
-  assert.equal(embedUrl.searchParams.get("mute"), "0");
+  assert.equal(embedUrl.searchParams.get("mute"), "1");
   assert.equal(embedUrl.searchParams.get("rel"), "0");
   assert.throws(() => buildYouTubeEmbedUrl("invalid", "https://shop.example"), {
     name: "TypeError",

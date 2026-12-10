@@ -802,6 +802,84 @@ export function createApp({
     client.pendingEvents.length = 0;
   });
 
+  app.patch("/api/live-room/appearance", async (request, response) => {
+    const claims = getDashboardClaims(request, signingSecret);
+    if (!claims) {
+      response.status(401).json({ error: "Dashboard authentication is required." });
+      return;
+    }
+    const role = getDashboardRole(claims.sub, businessSubject);
+    if (role !== "business-owner") {
+      response.status(403).json({
+        error: "Only the Business Owner can change stream appearance.",
+      });
+      return;
+    }
+    const saturation = request.body?.saturation;
+    const clarity = request.body?.clarity;
+    if (
+      !Number.isInteger(saturation) ||
+      saturation < 50 ||
+      saturation > 200 ||
+      !Number.isInteger(clarity) ||
+      clarity < 50 ||
+      clarity > 150
+    ) {
+      response.status(400).json({
+        error: "Stream appearance values are outside the supported range.",
+      });
+      return;
+    }
+    const identity = getDashboardIdentity(
+      claims.sub,
+      businessSubject,
+      expectedBusinessUsername,
+      developerUsername,
+    );
+    const result = await runLiveStateMutation(async () => {
+      try {
+        if (typeof getLiveRoomStore().setStreamAppearance !== "function") {
+          return {
+            statusCode: 503,
+            error:
+              "Hosted stream appearance persistence is awaiting the approved database migration.",
+          };
+        }
+        return await getLiveRoomStore().setStreamAppearance(
+          saturation,
+          clarity,
+          role,
+          identity,
+        );
+      } catch (error) {
+        if (
+          error?.supabaseCode === "42883" ||
+          error?.supabaseCode === "42703" ||
+          error?.status === 404 ||
+          /stream appearance|function.*does not exist/i.test(error?.message ?? "")
+        ) {
+          return {
+            statusCode: 503,
+            error:
+              "Hosted stream appearance persistence is awaiting the approved database migration.",
+          };
+        }
+        throw error;
+      }
+    });
+    if ("error" in result) {
+      response.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+    const customerSession = await getCustomerFacingLiveSession(result.session);
+    publishLiveSession(customerSession);
+    publishLiveOperations();
+    response.json({
+      session: customerSession,
+      changed: result.changed,
+    });
+  });
+
   app.post("/api/live-room/session/start", async (request, response) => {
     const claims = getDashboardClaims(request, signingSecret);
     if (!claims) {
@@ -863,7 +941,7 @@ export function createApp({
           connection.connectionGeneration ?? 1,
           readinessSessionId,
         );
-      if (readinessStatus !== "playing" && readinessStatus !== "ready") {
+      if (readinessStatus !== "playing") {
         return {
           error:
             "The connected YouTube player is not currently playing the saved video. Play the matching preview, wait for readiness to update, then start the Premium Collections session.",
@@ -3465,7 +3543,15 @@ export function createApp({
           (session.status === "live" ||
             Date.now() - Date.parse(connection.verifiedAt) <=
               youtubeProviderVerificationFreshnessMs);
-        if (providerVerified && playbackStatus === "playing") {
+        if (
+          providerVerified &&
+          [
+            "ready",
+            "playing",
+            "paused",
+            "buffering",
+          ].includes(playbackStatus)
+        ) {
           entryVerification = "youtube-confirmed";
         }
       }
@@ -4386,8 +4472,19 @@ export function startServer({ env = process.env, app = createApp({ env }) } = {}
           ? "Test"
           : "Production";
   const server = app.listen(port, host, () => {
+    const address = server.address();
+    const listeningPort =
+      address && typeof address === "object" && "port" in address
+        ? address.port
+        : port;
     console.log(
-      `${environmentLabel} backend listening on ${host}:${server.address().port}`,
+      `${environmentLabel} backend listening on ${host}:${listeningPort}`,
+    );
+  });
+  server.on("error", (error) => {
+    console.error(
+      "Backend server could not listen.",
+      error instanceof Error ? error.code ?? error.name : "UnknownError",
     );
   });
   server.on("close", () => {

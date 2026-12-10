@@ -1061,8 +1061,7 @@ export default function App() {
     <CustomerStartupTransition
       ready={
         !isCustomerBootstrapLoading &&
-        !liveSession.isLoading &&
-        !sharedYouTube.isLoading
+        !liveSession.isLoading
       }
     >
       <>

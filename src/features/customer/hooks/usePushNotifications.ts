@@ -62,9 +62,9 @@ export function usePushNotifications() {
       const consent = window.localStorage.getItem(consentStorageKey);
       setStatus(
         consent === "dismissed"
-          ? "dismissed"
+          ? "prompt"
           : consent === "disabled"
-            ? "disabled"
+            ? "prompt"
             : "prompt",
       );
     } catch (error) {
@@ -107,6 +107,7 @@ export function usePushNotifications() {
 
       const publicKeyResponse = await fetch("/api/push/public-key", {
         cache: "no-store",
+        signal: AbortSignal.timeout(8_000),
       });
       const publicKeyPayload = await readJsonResponse(publicKeyResponse);
       if (
@@ -143,8 +144,8 @@ export function usePushNotifications() {
 
   const dismiss = useCallback(() => {
     try {
-      window.localStorage.setItem(consentStorageKey, "dismissed");
-      setStatus("dismissed");
+      window.localStorage.removeItem(consentStorageKey);
+      setStatus("prompt");
       setErrorMessage("");
     } catch (error) {
       setStatus("error");
@@ -163,6 +164,7 @@ export function usePushNotifications() {
           method: "DELETE",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ endpoint: subscription.endpoint }),
+          signal: AbortSignal.timeout(8_000),
         });
         await readJsonResponse(response);
         await subscription.unsubscribe();
@@ -190,6 +192,7 @@ async function saveSubscription(subscription: PushSubscriptionPayload) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ subscription }),
+    signal: AbortSignal.timeout(8_000),
   });
   await readJsonResponse(response);
 }
@@ -199,6 +202,7 @@ async function isSubscriptionRegistered(endpoint: string) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ endpoint }),
+    signal: AbortSignal.timeout(8_000),
   });
   const payload = await readJsonResponse(response);
   if (typeof payload.registered !== "boolean") {

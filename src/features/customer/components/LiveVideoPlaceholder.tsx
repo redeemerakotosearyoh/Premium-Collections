@@ -13,6 +13,7 @@ import {
 import { useState } from "react";
 import { LiveBroadcastFrame } from "../../live/LiveBroadcastFrame";
 import { LiveRoomInfoPanel } from "../../live/LiveRoomInfoPanel";
+import type { StreamAppearanceSettings } from "../../live/sharedLiveSessionContext";
 
 type LiveVideoPlaceholderProps = {
   children?: ReactNode;
@@ -32,6 +33,7 @@ type LiveVideoPlaceholderProps = {
   onLike?: () => void | Promise<void>;
   showLikeGuidance?: boolean;
   onDismissLikeGuidance?: () => void;
+  appearance?: StreamAppearanceSettings;
 };
 
 export function LiveVideoPlaceholder({
@@ -52,6 +54,7 @@ export function LiveVideoPlaceholder({
   onLike,
   showLikeGuidance = false,
   onDismissLikeGuidance,
+  appearance,
 }: LiveVideoPlaceholderProps) {
   const [playback, setPlayback] = useState(INITIAL_YOUTUBE_PLAYBACK);
 
@@ -61,6 +64,7 @@ export function LiveVideoPlaceholder({
       className="customer-live-stage"
     >
       <LiveBroadcastFrame
+        appearance={appearance}
         allowPlayerReconnect={false}
         className="customer-live-video-frame"
         isLiveBroadcast={isLiveBroadcast}

@@ -1,11 +1,14 @@
 import { SupabaseRestClient } from "./supabaseRestClient.js";
 
-const stateColumns =
+const baseStateColumns =
   "youtube_video_id,youtube_connection_generation,youtube_readiness_epoch,youtube_status,youtube_verified_at,youtube_updated_at,youtube_updated_by,youtube_updated_by_identity,session_id,session_video_id,session_status,session_started_at,session_ended_at,session_updated_at,session_updated_by,session_updated_by_identity";
+const appearanceStateColumns =
+  `${baseStateColumns},stream_saturation,stream_clarity,stream_appearance_updated_at,stream_appearance_updated_by`;
 
 export class SupabaseLiveRoomStore {
   #client;
   #liveSessionReadInFlight = null;
+  #youtubeConnectionReadInFlight = null;
 
   constructor(options = {}) {
     this.#client = new SupabaseRestClient(options);
@@ -20,6 +23,22 @@ export class SupabaseLiveRoomStore {
   }
 
   async getYouTubeConnection() {
+    let pending = this.#youtubeConnectionReadInFlight;
+    if (!pending) {
+      pending = this.#readYouTubeConnection();
+      this.#youtubeConnectionReadInFlight = pending;
+    }
+    try {
+      const connection = await pending;
+      return connection?.videoId ? { ...connection } : null;
+    } finally {
+      if (this.#youtubeConnectionReadInFlight === pending) {
+        this.#youtubeConnectionReadInFlight = null;
+      }
+    }
+  }
+
+  async #readYouTubeConnection() {
     const state = await this.#readState();
     return state.youtube_video_id
       ? publicConnection({
@@ -71,6 +90,62 @@ export class SupabaseLiveRoomStore {
       endedAt: state.session_ended_at,
       updatedAt: state.session_updated_at,
       updatedBy: state.session_updated_by,
+      appearance: readStreamAppearanceFromState(state),
+    };
+  }
+
+  async getStreamAppearance() {
+    const state = await this.#readState();
+    return readStreamAppearanceFromState(state);
+  }
+
+  async setStreamAppearance(
+    saturation,
+    clarity,
+    updatedBy,
+    updatedByIdentity,
+  ) {
+    if (
+      !Number.isInteger(saturation) ||
+      saturation < 50 ||
+      saturation > 200 ||
+      !Number.isInteger(clarity) ||
+      clarity < 50 ||
+      clarity > 150 ||
+      !["business-owner", "developer"].includes(updatedBy) ||
+      typeof updatedByIdentity !== "string" ||
+      !updatedByIdentity.trim()
+    ) {
+      throw new Error("The stream appearance settings are invalid.");
+    }
+    const result = await this.#client.request(
+      "POST",
+      "rpc/set_live_room_stream_appearance",
+      {
+        body: {
+          p_saturation: saturation,
+          p_clarity: clarity,
+          p_actor_role: updatedBy,
+          p_actor_identity: updatedByIdentity,
+        },
+      },
+    );
+    const normalized =
+      Array.isArray(result) ? result[0] : result;
+    if (!normalized || normalized.changed === undefined) {
+      throw new Error("Supabase returned an invalid stream-appearance result.");
+    }
+    return {
+      session: await this.getLiveSession(),
+      appearance: readStreamAppearance(
+        normalized.appearance ?? {
+          saturation,
+          clarity,
+          updatedAt: null,
+          updatedBy,
+        },
+      ),
+      changed: normalized.changed === true,
     };
   }
 
@@ -355,13 +430,27 @@ export class SupabaseLiveRoomStore {
   }
 
   async #readState() {
-    const rows = await this.#client.request("GET", "live_room_state", {
-      query: {
-        room_key: "eq.daavi",
-        select: stateColumns,
-        limit: "1",
-      },
-    });
+    let rows;
+    try {
+      rows = await this.#client.request("GET", "live_room_state", {
+        query: {
+          room_key: "eq.daavi",
+          select: appearanceStateColumns,
+          limit: "1",
+        },
+      });
+    } catch (error) {
+      if (error?.supabaseCode !== "42703") {
+        throw error;
+      }
+      rows = await this.#client.request("GET", "live_room_state", {
+        query: {
+          room_key: "eq.daavi",
+          select: baseStateColumns,
+          limit: "1",
+        },
+      });
+    }
     if (!Array.isArray(rows) || rows.length !== 1) {
       throw new Error("Supabase returned invalid live-room state.");
     }
@@ -393,6 +482,51 @@ function readConnection(value) {
   return value;
 }
 
+function readStreamAppearance(value) {
+  if (
+    !value ||
+    !Number.isInteger(value.saturation) ||
+    value.saturation < 50 ||
+    value.saturation > 200 ||
+    !Number.isInteger(value.clarity) ||
+    value.clarity < 50 ||
+    value.clarity > 150
+  ) {
+    return {
+      saturation: 100,
+      clarity: 100,
+      updatedAt: null,
+      updatedBy: null,
+    };
+  }
+  return {
+    saturation: value.saturation,
+    clarity: value.clarity,
+    updatedAt:
+      typeof value.updatedAt === "string" ? value.updatedAt : null,
+    updatedBy:
+      value.updatedBy === "business-owner" ||
+      value.updatedBy === "developer"
+        ? value.updatedBy
+        : null,
+  };
+}
+
+function readStreamAppearanceFromState(state) {
+  return readStreamAppearance({
+    saturation:
+      Number.isInteger(state.stream_saturation)
+        ? state.stream_saturation
+        : 100,
+    clarity:
+      Number.isInteger(state.stream_clarity)
+        ? state.stream_clarity
+        : 100,
+    updatedAt: state.stream_appearance_updated_at ?? null,
+    updatedBy: state.stream_appearance_updated_by ?? null,
+  });
+}
+
 function readSession(value) {
   if (
     !value ||
@@ -409,7 +543,10 @@ function readSession(value) {
   ) {
     throw new Error("Supabase returned an invalid live-session state.");
   }
-  return value;
+  return {
+    ...value,
+    appearance: readStreamAppearance(value.appearance),
+  };
 }
 
 function readHistoryEntry(row) {

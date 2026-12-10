@@ -77,7 +77,7 @@ test("customer live entry follows the backend-verified session and active playba
   );
   assert.equal(
     canCustomerEnterLiveSession({ ...session, playbackStatus: "buffering" }),
-    false,
+    true,
   );
   assert.equal(
     canCustomerEnterLiveSession({ ...session, entryVerification: null }),
@@ -303,6 +303,18 @@ test("Supabase stores use server-only credentials and retain Developer actor att
           endedAt: null,
           updatedAt: now,
           updatedBy: "developer",
+          appearance: {
+            saturation: 100,
+            clarity: 100,
+            updatedAt: null,
+            updatedBy: null,
+          },
+          appearance: {
+            saturation: 100,
+            clarity: 100,
+            updatedAt: null,
+            updatedBy: null,
+          },
           updatedByIdentity: "websterdeveloper",
         },
         changed: true,
@@ -484,6 +496,12 @@ test("Supabase stores use server-only credentials and retain Developer actor att
     endedAt: null,
     updatedAt: now,
     updatedBy: "developer",
+    appearance: {
+      saturation: 100,
+      clarity: 100,
+      updatedAt: null,
+      updatedBy: null,
+    },
   });
   const savedConnection = await roomStore.getYouTubeConnection();
   assert.equal(savedConnection.status, "live");
