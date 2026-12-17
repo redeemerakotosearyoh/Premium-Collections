@@ -20,6 +20,11 @@ import { SupabaseLiveRoomStore } from "./supabaseLiveRoomStore.js";
 import { assertSafeSupabaseProjectReference } from "./supabaseEnvironment.js";
 import { SupabaseRestError } from "./supabaseRestClient.js";
 import { createYouTubeLiveVerifier } from "./youtubeLiveVerifier.js";
+import {
+  YouTubeLiveService,
+  YouTubeLiveApiError,
+  YouTubeOAuthError,
+} from "./youtubeLiveService.js";
 import { createYouTubeReadinessExpiryScheduler } from "./youtubeReadinessExpiryScheduler.js";
 import { extractYouTubeVideoId } from "./youtubeLiveUrl.js";
 import {
@@ -61,6 +66,91 @@ const developerSubject = "daavis-live-developer";
 
 function logDashboardAuthEvent(event) {
   console.info("Dashboard authentication event.", JSON.stringify(event));
+}
+
+function createYouTubeOAuthStateCookie(state, secure) {
+  const cookieName = "pc_youtube_oauth_state";
+  const secureAttribute = secure ? "; Secure" : "";
+  if (typeof state === "string" && state) {
+    return `${cookieName}=${encodeURIComponent(state)}; Path=/api/youtube/oauth/callback; Max-Age=600; HttpOnly; SameSite=Lax${secureAttribute}`;
+  }
+  return `${cookieName}=; Path=/api/youtube/oauth/callback; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax${secureAttribute}`;
+}
+
+function readYouTubeOAuthStateCookie(cookieHeader) {
+  if (typeof cookieHeader !== "string") {
+    return null;
+  }
+  for (const entry of cookieHeader.split(";")) {
+    const separator = entry.indexOf("=");
+    if (separator < 0 || entry.slice(0, separator).trim() !== "pc_youtube_oauth_state") {
+      continue;
+    }
+    try {
+      return decodeURIComponent(entry.slice(separator + 1).trim());
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function getYouTubeOAuthCallbackCode(error) {
+  if (error instanceof SupabaseRestError) {
+    return "supabase_persistence_failed";
+  }
+  if (error instanceof YouTubeLiveApiError) {
+    const reason = String(error.reason).toLowerCase();
+    if (
+      ["accessnotconfigured", "service_disabled", "servicedisabled"].includes(
+        reason,
+      )
+    ) {
+      return "youtube_data_api_disabled";
+    }
+    if (
+      ["insufficientpermissions", "forbidden", "insufficient_scope"].includes(
+        reason,
+      )
+    ) {
+      return "insufficient_youtube_permissions";
+    }
+    if (
+      error.status === 429 ||
+      [
+        "quotaexceeded",
+        "dailylimitexceeded",
+        "userratelimitexceeded",
+        "ratelimitexceeded",
+      ].includes(reason)
+    ) {
+      return "youtube_quota_exceeded";
+    }
+    return "youtube_service_error";
+  }
+  if (error instanceof YouTubeOAuthError) {
+    if (error.code === "access_denied") {
+      return "google_authorization_denied";
+    }
+    const knownCodes = new Set([
+      "missing_google_oauth_configuration",
+      "invalid_google_oauth_redirect_uri",
+      "missing_encryption_key",
+      "persistent_storage_unavailable",
+      "missing_refresh_token",
+      "insufficient_youtube_permissions",
+      "no_eligible_channel",
+      "multiple_channels",
+      "channel_selection_required",
+      "selected_channel_unavailable",
+      "selected_channel_mismatch",
+      "invalid_channel_selection",
+      "active_broadcast",
+      "channel_list_incomplete",
+    ]);
+    return knownCodes.has(error.code) ? error.code : "authorization_failed";
+  }
+  return "authorization_failed";
 }
 
 export function createViewerPresenceExpiryScheduler(
@@ -145,6 +235,7 @@ export function createApp({
   pushSubscriptionStore: providedPushSubscriptionStore,
   pushClient,
   startPushDeliveryWorker,
+  youtubeLiveService: providedYouTubeLiveService,
   youtubeLiveVerifier: providedYouTubeLiveVerifier,
   dashboardAuthLogger = logDashboardAuthEvent,
   frontendDistDirectory,
@@ -240,6 +331,7 @@ export function createApp({
   let liveRoomStore = providedLiveRoomStore;
   let customerIdentityStore = providedCustomerIdentityStore;
   let sharedLiveOperationsStore = providedSharedLiveOperationsStore;
+  let youtubeLiveService = providedYouTubeLiveService ?? null;
 
   if (!expectedBusinessUsername || !isStrongBcryptHash(businessPasswordHash)) {
     throw new Error(
@@ -392,12 +484,15 @@ export function createApp({
   app.use((_request, response, next) => {
     response.set("X-Content-Type-Options", "nosniff");
     response.set("Referrer-Policy", "strict-origin-when-cross-origin");
-    response.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    response.set(
+      "Permissions-Policy",
+      "camera=(self), microphone=(), geolocation=()",
+    );
     if (isHostedEnvironment) {
       response.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
       response.set(
         "Content-Security-Policy",
-        "default-src 'self'; base-uri 'self'; object-src 'none'; frame-src 'self' https://www.youtube-nocookie.com https://www.youtube.com; frame-ancestors 'none'; img-src 'self' data: https://i.ytimg.com; media-src 'self' https://*.googlevideo.com; script-src 'self' https://www.youtube.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://*.supabase.co; worker-src 'self'; manifest-src 'self'",
+        "default-src 'self'; base-uri 'self'; object-src 'none'; frame-src 'self' https://www.youtube-nocookie.com https://www.youtube.com; frame-ancestors 'none'; img-src 'self' data:; media-src 'self' https://*.googlevideo.com; script-src 'self' https://www.youtube.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://*.supabase.co; worker-src 'self'; manifest-src 'self'",
       );
     }
     next();
@@ -752,6 +847,7 @@ export function createApp({
     if (!claims && await rejectBlockedCustomer(response, session, customer)) {
       return;
     }
+    response.set("Cache-Control", "no-store");
     response.json({ session: await getCustomerFacingLiveSession(session) });
   });
 
@@ -941,7 +1037,12 @@ export function createApp({
           connection.connectionGeneration ?? 1,
           readinessSessionId,
         );
-      if (readinessStatus !== "playing") {
+      const currentPublisherBroadcast =
+        await getYouTubeLiveService().getCurrentBroadcast();
+      const isConfirmedNativeBroadcast =
+        currentPublisherBroadcast?.broadcastId === connection.videoId &&
+        currentPublisherBroadcast.status === "live";
+      if (readinessStatus !== "playing" && !isConfirmedNativeBroadcast) {
         return {
           error:
             "The connected YouTube player is not currently playing the saved video. Play the matching preview, wait for readiness to update, then start the Premium Collections session.",
@@ -1198,23 +1299,41 @@ export function createApp({
       return;
     }
 
+    const expectedSessionId = validateUuid(request.body?.sessionId);
+    if (!expectedSessionId) {
+      response.status(400).json({
+        error: "A valid current Premium Collections session ID is required.",
+      });
+      return;
+    }
+
     const updatedBy = getDashboardRole(claims.sub, businessSubject);
-    const currentConnection = await getLiveRoomStore().getYouTubeConnection();
+    const updatedByIdentity = getDashboardIdentity(
+      claims.sub,
+      businessSubject,
+      expectedBusinessUsername,
+      developerUsername,
+    );
     const result = await runLiveStateMutation(() =>
       getLiveRoomStore().setLiveSession(
         false,
         updatedBy,
         null,
-        getDashboardIdentity(
-        claims.sub,
-        businessSubject,
-        expectedBusinessUsername,
-        developerUsername,
-        ),
-        currentConnection?.connectionGeneration ?? 1,
+        updatedByIdentity,
+        1,
+        expectedSessionId,
       ),
     );
     const customerSession = await getCustomerFacingLiveSession(result.session);
+    if (result.stale) {
+      response.status(409).json({
+        error:
+          "The Premium Collections session changed before it could be ended. Refresh and try again.",
+        session: customerSession,
+        changed: false,
+      });
+      return;
+    }
     const endedSessionId =
       result.session.status === "offline" ? result.session.sessionId : null;
     const operationsStore = getSharedLiveOperationsStore();
@@ -1261,7 +1380,480 @@ export function createApp({
         );
       }
     }
+    let youtubeBroadcastEnd = null;
+    if (result.changed) {
+      try {
+        const youtubeStatus = await getYouTubeLiveService().getStatus();
+        if (youtubeStatus.broadcast?.broadcastId) {
+          youtubeBroadcastEnd =
+            await getYouTubeLiveService().endBroadcast(
+              youtubeStatus.broadcast.broadcastId,
+            );
+        }
+      } catch (error) {
+        console.error(
+          "The Premium Collections session ended, but YouTube broadcast ending failed.",
+          error instanceof Error ? error.name : "UnknownError",
+        );
+        youtubeBroadcastEnd = {
+          status: "failed",
+          error: "YouTube broadcast could not be ended. End it in YouTube Studio.",
+        };
+      }
+    }
+    if (youtubeBroadcastEnd?.error) {
+      response.status(207).json({
+        session: customerSession,
+        changed: result.changed,
+        youtubeBroadcastEnd,
+      });
+      return;
+    }
     response.json({ session: customerSession, changed: result.changed });
+  });
+
+  app.get("/api/youtube/live/publisher-readiness", async (request, response) => {
+    const claims = getDashboardClaims(request, signingSecret);
+    if (!claims) {
+      response.status(401).json({ error: "Dashboard authentication is required." });
+      return;
+    }
+    const role = getDashboardRole(claims.sub, businessSubject);
+    if (!["business-owner", "developer"].includes(role)) {
+      response.status(403).json({ error: "YouTube publisher readiness is unavailable." });
+      return;
+    }
+
+    try {
+      const status = await getYouTubeLiveService().getStatus();
+      const connected = Boolean(
+        status?.connectionStatus === "connected" &&
+        status.connected === true &&
+        typeof status.channel?.title === "string" &&
+        status.channel.title.trim(),
+      );
+      response.set("Cache-Control", "no-store");
+      response.json({
+        ready: connected,
+        connectionStatus:
+          typeof status?.connectionStatus === "string"
+            ? status.connectionStatus
+            : "error",
+        channel: connected ? { title: status.channel.title } : null,
+        errorCode:
+          typeof status?.errorCode === "string" ? status.errorCode : null,
+      });
+    } catch (error) {
+      console.error(
+        "YouTube publishing readiness could not be checked.",
+        error instanceof Error ? error.name : "UnknownError",
+      );
+      response.set("Cache-Control", "no-store");
+      response.status(503).json({
+        ready: false,
+        connectionStatus: "error",
+        channel: null,
+        errorCode: "publisher_readiness_unavailable",
+      });
+    }
+  });
+
+  app.get("/api/youtube/oauth/status", async (request, response) => {
+    const claims = getDashboardClaims(request, signingSecret);
+    if (!claims) {
+      response.status(401).json({ error: "Dashboard authentication is required." });
+      return;
+    }
+    if (getDashboardRole(claims.sub, businessSubject) !== "developer") {
+      response.status(403).json({ error: "YouTube connection management is developer-only." });
+      return;
+    }
+    try {
+      const status = await getYouTubeLiveService().getStatus();
+      response.json(status);
+    } catch (error) {
+      console.error(
+        "YouTube OAuth status could not be read.",
+        error instanceof Error ? error.name : "UnknownError",
+      );
+      response.status(503).json({
+        error: "YouTube account status is temporarily unavailable.",
+        errorCode: getYouTubeOAuthCallbackCode(error),
+      });
+    }
+  });
+
+  app.post("/api/youtube/oauth/authorize", async (request, response) => {
+    const claims = getDashboardClaims(request, signingSecret);
+    if (!claims) {
+      response.status(401).json({ error: "Dashboard authentication is required." });
+      return;
+    }
+    if (getDashboardRole(claims.sub, businessSubject) !== "developer") {
+      response.status(403).json({ error: "YouTube authorization is developer-only." });
+      return;
+    }
+    try {
+      const signedState = createSignedSession(
+        developerSubject,
+        signingSecret,
+        600,
+      );
+      const service = getYouTubeLiveService();
+      const authorizationUrl = service.createAuthorizationUrl(
+        signedState.token,
+      );
+      const currentBroadcast = await service.getCurrentBroadcast();
+      if (["testing", "live"].includes(currentBroadcast?.status)) {
+        response.status(409).json({
+          error: "YouTube account authorization cannot change during an active broadcast.",
+          errorCode: "active_broadcast",
+        });
+        return;
+      }
+      response.setHeader(
+        "Set-Cookie",
+        createYouTubeOAuthStateCookie(signedState.token, isHostedEnvironment),
+      );
+      response.json({
+        authorizationUrl,
+      });
+    } catch (error) {
+      console.error(
+        "YouTube authorization could not start.",
+        error instanceof Error ? error.name : "UnknownError",
+      );
+      response.status(503).json({
+        error:
+          error instanceof YouTubeOAuthError
+            ? error.message
+            : "YouTube authorization could not start. Check the backend configuration and persistent storage.",
+        errorCode: getYouTubeOAuthCallbackCode(error),
+      });
+    }
+  });
+
+  app.get("/api/youtube/oauth/callback", async (request, response) => {
+    response.setHeader(
+      "Set-Cookie",
+      createYouTubeOAuthStateCookie(null, isHostedEnvironment),
+    );
+    const redirectWithResult = (result) =>
+      response.redirect(
+        303,
+        `/developer/dashboard/app-management?youtube_oauth=${encodeURIComponent(result)}`,
+      );
+    const state = typeof request.query.state === "string"
+      ? request.query.state
+      : null;
+    const code = typeof request.query.code === "string"
+      ? request.query.code
+      : null;
+    const developerClaims = state
+      ? verifySignedSession(state, signingSecret, developerSubject)
+      : null;
+    if (
+      !developerClaims ||
+      !constantTimeMatches(
+        state ?? "",
+        readYouTubeOAuthStateCookie(request.headers.cookie) ?? "",
+      )
+    ) {
+      redirectWithResult("invalid_state");
+      return;
+    }
+    const googleError = typeof request.query.error === "string"
+      ? request.query.error
+      : null;
+    if (googleError) {
+      redirectWithResult(
+        googleError === "access_denied"
+          ? "cancelled"
+          : "authorization_failed",
+      );
+      return;
+    }
+    if (!code) {
+      redirectWithResult("authorization_failed");
+      return;
+    }
+    try {
+      const currentBroadcast =
+        await getYouTubeLiveService().getCurrentBroadcast();
+      if (["testing", "live"].includes(currentBroadcast?.status)) {
+        redirectWithResult("active_broadcast");
+        return;
+      }
+      const status =
+        await getYouTubeLiveService().exchangeAuthorizationCode(code);
+      redirectWithResult(
+        status.connected
+          ? "connected"
+          : status.connectionStatus === "channel_selection_required"
+            ? "channel_selection_required"
+            : status.errorCode ?? "authorization_failed",
+      );
+    } catch (error) {
+      console.error(
+        "YouTube OAuth callback could not be completed.",
+        error instanceof Error ? error.name : "UnknownError",
+      );
+      redirectWithResult(getYouTubeOAuthCallbackCode(error));
+    }
+  });
+
+  app.post("/api/youtube/oauth/channel", async (request, response) => {
+    const claims = getDashboardClaims(request, signingSecret);
+    if (!claims) {
+      response.status(401).json({ error: "Dashboard authentication is required." });
+      return;
+    }
+    if (getDashboardRole(claims.sub, businessSubject) !== "developer") {
+      response.status(403).json({
+        error: "YouTube channel selection is developer-only.",
+      });
+      return;
+    }
+    const channelId = request.body?.channelId;
+    if (typeof channelId !== "string" || !channelId.trim()) {
+      response.status(400).json({
+        error: "A YouTube channel ID is required.",
+        errorCode: "invalid_channel_selection",
+      });
+      return;
+    }
+    try {
+      const currentBroadcast =
+        await getYouTubeLiveService().getCurrentBroadcast();
+      if (["testing", "live"].includes(currentBroadcast?.status)) {
+        response.status(409).json({
+          error: "The designated channel cannot change during an active broadcast.",
+          errorCode: "active_broadcast",
+        });
+        return;
+      }
+      const status =
+        await getYouTubeLiveService().selectChannel(channelId.trim());
+      response.json(status);
+    } catch (error) {
+      console.error(
+        "YouTube channel selection failed.",
+        error instanceof Error ? error.name : "UnknownError",
+      );
+      response.status(
+        error instanceof YouTubeOAuthError &&
+          error.code === "active_broadcast"
+          ? 409
+          : error instanceof YouTubeOAuthError &&
+              error.code === "invalid_channel_selection"
+            ? 400
+            : 503,
+      ).json({
+        error:
+          error instanceof YouTubeOAuthError
+            ? error.message
+            : "The YouTube channel could not be selected. Check YouTube and Supabase availability.",
+        errorCode: getYouTubeOAuthCallbackCode(error),
+      });
+    }
+  });
+
+  app.post("/api/youtube/oauth/disconnect", async (request, response) => {
+    const claims = getDashboardClaims(request, signingSecret);
+    if (!claims) {
+      response.status(401).json({ error: "Dashboard authentication is required." });
+      return;
+    }
+    if (getDashboardRole(claims.sub, businessSubject) !== "developer") {
+      response.status(403).json({ error: "YouTube connection management is developer-only." });
+      return;
+    }
+    try {
+      const currentBroadcast =
+        await getYouTubeLiveService().getCurrentBroadcast();
+      if (["testing", "live"].includes(currentBroadcast?.status)) {
+        response.status(409).json({
+          error: "YouTube cannot be disconnected during an active broadcast.",
+        });
+        return;
+      }
+      const result = await getYouTubeLiveService().disconnect();
+      response.json({ authorized: false, ...result });
+    } catch (error) {
+      console.error(
+        "YouTube account could not be disconnected.",
+        error instanceof Error ? error.name : "UnknownError",
+      );
+      response.status(503).json({
+        error: "YouTube account could not be disconnected from Premium Collections.",
+        errorCode: getYouTubeOAuthCallbackCode(error),
+      });
+    }
+  });
+
+  app.post("/api/youtube/live/broadcast", async (request, response) => {
+    const claims = getDashboardClaims(request, signingSecret);
+    if (!claims) {
+      response.status(401).json({ error: "Dashboard authentication is required." });
+      return;
+    }
+    const role = getDashboardRole(claims.sub, businessSubject);
+    if (!["business-owner", "developer"].includes(role)) {
+      response.status(403).json({ error: "YouTube broadcast creation is not permitted." });
+      return;
+    }
+    const title = validateText(request.body?.title, 100, false);
+    if (!title) {
+      response.status(400).json({ error: "A live broadcast title is required." });
+      return;
+    }
+    try {
+      const broadcast = await runLiveStateMutation(() =>
+        getYouTubeLiveService().createBroadcast({
+          title,
+          scheduledStartTime: new Date().toISOString(),
+        }),
+      );
+      response.json(broadcast);
+    } catch (error) {
+      console.error(
+        "YouTube broadcast could not be created.",
+        error instanceof Error ? error.name : "UnknownError",
+      );
+      const statusCode =
+        error instanceof YouTubeLiveApiError && error.status === 409
+          ? 409
+          : 502;
+      response.status(statusCode).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : "YouTube broadcast creation failed.",
+      });
+    }
+  });
+
+  app.post("/api/youtube/live/broadcast/transition", async (request, response) => {
+    const claims = getDashboardClaims(request, signingSecret);
+    if (!claims) {
+      response.status(401).json({ error: "Dashboard authentication is required." });
+      return;
+    }
+    const role = getDashboardRole(claims.sub, businessSubject);
+    if (!["business-owner", "developer"].includes(role)) {
+      response.status(403).json({ error: "YouTube broadcast transition is not permitted." });
+      return;
+    }
+    const broadcastId = typeof request.body?.broadcastId === "string"
+      ? request.body.broadcastId
+      : null;
+    const status = typeof request.body?.status === "string"
+      ? request.body.status
+      : null;
+    if (!broadcastId || !status) {
+      response.status(400).json({ error: "Broadcast ID and status are required." });
+      return;
+    }
+    try {
+      response.json(
+        await runLiveStateMutation(() =>
+          getYouTubeLiveService().transitionBroadcast(broadcastId, status),
+        ),
+      );
+    } catch (error) {
+      const statusCode =
+        error instanceof YouTubeLiveApiError && error.status
+          ? error.status
+          : 502;
+      response.status(statusCode).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : "YouTube broadcast transition failed.",
+      });
+    }
+  });
+
+  app.get("/api/youtube/live/publisher-config", async (request, response) => {
+    const claims = getDashboardClaims(request, signingSecret);
+    const hasBrowserRequestMetadata = [
+      "origin",
+      "sec-fetch-site",
+      "sec-fetch-mode",
+      "sec-fetch-dest",
+    ].some((header) => request.get(header));
+    if (
+      !claims ||
+      hasBrowserRequestMetadata ||
+      request.get("x-premium-collections-publisher") !== "android-native"
+    ) {
+      response.status(404).json({
+        error: "The native publisher configuration is unavailable.",
+      });
+      return;
+    }
+    const role = getDashboardRole(claims.sub, businessSubject);
+    if (!["business-owner", "developer"].includes(role)) {
+      response.status(404).json({
+        error: "The native publisher configuration is unavailable.",
+      });
+      return;
+    }
+    const broadcastId =
+      typeof request.query.broadcastId === "string"
+        ? request.query.broadcastId
+        : null;
+    if (!broadcastId) {
+      response.status(400).json({ error: "A broadcast ID is required." });
+      return;
+    }
+    try {
+      response.set("Cache-Control", "no-store");
+      response.json(
+        await getYouTubeLiveService().getPublisherConfig(broadcastId),
+      );
+    } catch (error) {
+      response.status(404).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : "The native publisher configuration is unavailable.",
+      });
+    }
+  });
+
+  app.post("/api/youtube/live/broadcast/end", async (request, response) => {
+    const claims = getDashboardClaims(request, signingSecret);
+    if (!claims) {
+      response.status(401).json({ error: "Dashboard authentication is required." });
+      return;
+    }
+    const role = getDashboardRole(claims.sub, businessSubject);
+    if (!["business-owner", "developer"].includes(role)) {
+      response.status(403).json({ error: "YouTube broadcast ending is not permitted." });
+      return;
+    }
+    const broadcastId = typeof request.body?.broadcastId === "string"
+      ? request.body.broadcastId
+      : null;
+    if (!broadcastId) {
+      response.status(400).json({ error: "A broadcast ID is required." });
+      return;
+    }
+    try {
+      response.json(
+        await runLiveStateMutation(() =>
+          getYouTubeLiveService().endBroadcast(broadcastId),
+        ),
+      );
+    } catch (error) {
+      response.status(502).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : "YouTube broadcast could not be ended.",
+      });
+    }
   });
 
   app.put(["/api/live/youtube", "/api/live-room/youtube"], async (request, response) => {
@@ -3407,6 +3999,24 @@ export function createApp({
       });
   });
 
+  function getYouTubeLiveService() {
+    if (!youtubeLiveService) {
+      const youtubeEnvironment =
+        env.LOCAL_ONLY === "1"
+          ? {
+              ...env,
+              SUPABASE_URL: "",
+              SUPABASE_SERVICE_ROLE_KEY: "",
+            }
+          : env;
+      youtubeLiveService = new YouTubeLiveService({
+        env: youtubeEnvironment,
+        filePath: env.YOUTUBE_OAUTH_FILE,
+      });
+    }
+    return youtubeLiveService;
+  }
+
   function getPushStore() {
     if (!pushStore) {
       const storageMode = getPushStorageMode(env);
@@ -3515,19 +4125,35 @@ export function createApp({
     const store = getLiveRoomStore();
     const session =
       sessionOverride ?? (await store.getLiveSession());
-    const connection = connectionOverride ?? (await store.getYouTubeConnection());
+    let connection = connectionOverride ?? null;
+    if (connectionOverride === undefined) {
+      try {
+        connection = await store.getYouTubeConnection();
+      } catch (error) {
+        console.error(
+          "YouTube connection details could not be loaded for the live-session response.",
+          error instanceof Error ? error.name : "UnknownError",
+        );
+      }
+    }
     let playbackStatus = "unknown";
     const readinessVideoId =
       session.status === "live"
         ? session.videoId
         : connection?.videoId ?? null;
     if (readinessVideoId) {
-      playbackStatus =
-        await getYouTubeReadinessStatus(
+      try {
+        playbackStatus = await getYouTubeReadinessStatus(
           readinessVideoId,
           connection?.connectionGeneration ?? 1,
           session.status === "live" ? session.sessionId : null,
         );
+      } catch (error) {
+        console.error(
+          "YouTube playback readiness could not be loaded for the live-session response.",
+          error instanceof Error ? error.name : "UnknownError",
+        );
+      }
     }
     let entryVerification = null;
     if (

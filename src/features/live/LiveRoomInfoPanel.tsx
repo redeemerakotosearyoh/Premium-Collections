@@ -19,6 +19,7 @@ type LiveRoomInfoPanelProps = {
   className?: string;
   liveStatus: "live" | "offline" | "checking" | "unavailable" | "ended";
   likeCount: number | null;
+  likeAggregationAvailable?: boolean;
   viewerCount?: number | null;
   viewers?: readonly SharedLiveViewer[];
   roseCount?: number | null;
@@ -38,6 +39,7 @@ export function LiveRoomInfoPanel({
   className = "",
   liveStatus,
   likeCount,
+  likeAggregationAvailable = true,
   viewerCount = null,
   viewers = [],
   overlays = [],
@@ -65,7 +67,11 @@ export function LiveRoomInfoPanel({
 
   const likeCountControl = onLike ? (
     <button
-      aria-label={`Like this live. ${likeCount?.toLocaleString() ?? "Count unavailable"} total likes`}
+      aria-label={
+        likeAggregationAvailable
+          ? `Like this live. ${likeCount?.toLocaleString() ?? "Count unavailable"} total likes`
+          : "Like this live. The total is temporarily unavailable and will retry."
+      }
       className="live-room-profile__likes"
       onClick={() => {
         setLikeBurst((current) => current + 1);
@@ -77,9 +83,21 @@ export function LiveRoomInfoPanel({
             ),
           );
       }}
+      title={
+        likeAggregationAvailable
+          ? undefined
+          : "Live like totals are temporarily unavailable. The app will retry."
+      }
       type="button"
     >
-      <Heart aria-hidden="true" fill="currentColor" size={14} />
+      <Heart
+        aria-hidden="true"
+        className="live-room-profile__like-icon"
+        data-live-like-exclusion
+        fill="currentColor"
+        size={18}
+        strokeWidth={2.2}
+      />
       <span>Like</span>
       <span>{formattedLikeCount}</span>
       {likeBurst > 0 && (
@@ -102,14 +120,22 @@ export function LiveRoomInfoPanel({
   ) : (
     <span
       aria-label={
-        likeCount === null
+        !likeAggregationAvailable
+          ? "Live like total is temporarily unavailable"
+          : likeCount === null
           ? "Like count loading or unavailable"
           : `${likeCount} total likes`
       }
       className="live-room-profile__likes live-room-profile__likes--static"
       role="status"
     >
-      <Heart aria-hidden="true" fill="currentColor" size={14} />
+      <Heart
+        aria-hidden="true"
+        className="live-room-profile__like-icon"
+        fill="currentColor"
+        size={18}
+        strokeWidth={2.2}
+      />
       <span>Like</span>
       <span>{formattedLikeCount}</span>
     </span>
@@ -129,7 +155,18 @@ export function LiveRoomInfoPanel({
         />
         <div className="live-room-profile__identity">
           <h2 className="font-heading text-sm font-semibold">
-            Premium Collections
+            <span className="live-room-profile__title">
+              Premium Collections
+            </span>
+            {liveStatus === "live" && (
+              <span
+                aria-label="Live now"
+                className="live-room-profile__live-indicator"
+              >
+                <span aria-hidden="true" />
+                LIVE
+              </span>
+            )}
           </h2>
         </div>
         <div className="live-room-profile__stats">
@@ -151,6 +188,7 @@ export function LiveRoomInfoPanel({
             )}
           </div>
           <LiveAudiencePanel
+            likeAggregationAvailable={likeAggregationAvailable}
             viewerCount={viewerCount}
             viewers={viewers}
             showViewerSlot

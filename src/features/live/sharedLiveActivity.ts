@@ -27,6 +27,19 @@ export function createLiveActivityCursor(): LiveActivityCursor {
   };
 }
 
+export function markOwnLikeActivityEvents(
+  events: SharedLiveActivityEvent[],
+  ownRequestIds: ReadonlySet<string>,
+) {
+  return events.map((event) =>
+    event.type === "like" &&
+    event.requestId &&
+    ownRequestIds.has(event.requestId)
+      ? { ...event, isOwn: true }
+      : event,
+  );
+}
+
 export function collectNewLiveActivity(
   snapshot: LiveActivitySnapshot | null,
   cursor: LiveActivityCursor,

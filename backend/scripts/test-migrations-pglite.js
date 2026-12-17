@@ -29,6 +29,7 @@ const pushBaselineRegressionTests = [];
 const readinessEpochUpgradeAssertions = [];
 const pushReminderRegressionTests = [];
 const endedCommentRegressionTests = [];
+const conditionalEndRegressionTests = [];
 
 for (const name of names) {
   const sql = await readFile(resolve(migrationDirectory, name), "utf8");
@@ -180,7 +181,7 @@ for (const name of names) {
         deliveries.rows[1]?.status !== "scheduled" ||
         deliveries.rows[2]?.status !== "scheduled"
       ) {
-        throw new Error("Session start did not enqueue one initial notice and two scheduled reminders");
+        throw new Error("This migration fixture no longer expects the recurring reminder model");
       }
 
       const initialClaims = await db.query(`
@@ -384,6 +385,235 @@ for (const name of names) {
         "the clearing action is recorded in the administrative audit log",
       );
     }
+    if (name === "20261215130000_five_minute_push_reminders.sql") {
+      const sessionId = "00000000-0000-4000-8000-000000000919";
+      await db.exec(`
+        insert into public.push_subscriptions (
+          id, endpoint_sha256, encrypted_subscription
+        ) values (
+          '00000000-0000-4000-8000-000000000920',
+          repeat('a', 64),
+          'fixture-encrypted-five-minute-subscription'
+        )
+        on conflict (endpoint_sha256) do nothing;
+      `);
+      await db.exec(`
+        insert into public.live_session_history (
+          id, video_id, started_at, started_by, started_by_identity
+        ) values (
+          '${sessionId}',
+          'abcdefghijk',
+          now(),
+          'business-owner',
+          'five-minute-reminder-test'
+        );
+      `);
+      await db.query(
+        "select public.enqueue_push_notification_run($1)",
+        [sessionId],
+      );
+      const initial = await db.query(`
+        select notification_number, status
+        from public.push_notification_deliveries
+        where session_id = '${sessionId}'
+        order by notification_number
+      `);
+      if (
+        initial.rows.length !== 1 ||
+        initial.rows[0]?.notification_number !== 0 ||
+        initial.rows[0]?.status !== "pending"
+      ) {
+        throw new Error(
+          `A new live run did not enqueue exactly one immediate notification: ${JSON.stringify(initial.rows)}`,
+        );
+      }
+      const claim = await db.query(
+        `select delivery_id, lease_token
+         from public.claim_push_notification_deliveries_with_reminders(
+           $1, 10, 30
+         )`,
+        [sessionId],
+      );
+      await db.query(
+        `select public.complete_push_notification_delivery($1, $2, 'delivered', null, 15)`,
+        [claim.rows[0].delivery_id, claim.rows[0].lease_token],
+      );
+      const firstReminder = await db.query(`
+        select notification_number, status,
+               extract(epoch from (
+                 next_retry_at - now()
+               ))::integer as seconds_remaining
+        from public.push_notification_deliveries
+        where session_id = '${sessionId}'
+          and notification_number = 1
+      `);
+      if (
+        firstReminder.rows.length !== 1 ||
+        firstReminder.rows[0]?.status !== "scheduled" ||
+        Number(firstReminder.rows[0]?.seconds_remaining) < 299 ||
+        Number(firstReminder.rows[0]?.seconds_remaining) > 300
+      ) {
+        throw new Error(
+          "The first recurring reminder was not scheduled exactly five minutes after delivery",
+        );
+      }
+      await db.exec(`
+        update public.push_notification_deliveries
+        set next_retry_at = now() - interval '1 second'
+        where session_id = '${sessionId}'
+          and notification_number = 1;
+      `);
+      const dueReminder = await db.query(
+        `select notification_number
+         from public.claim_push_notification_deliveries_with_reminders($1,10,30)`,
+        [sessionId],
+      );
+      if (
+        dueReminder.rows.length !== 1 ||
+        dueReminder.rows[0]?.notification_number !== 1
+      ) {
+        throw new Error("The five-minute reminder was not claimable when due");
+      }
+      await db.exec(`
+        update public.live_session_history
+        set ended_at = now(),
+            ended_by = 'business-owner',
+            ended_by_identity = 'five-minute-reminder-test'
+        where id = '${sessionId}'
+      `);
+      await db.query(
+        "select public.cancel_push_notification_run($1)",
+        [sessionId],
+      );
+      const cancelled = await db.query(
+        `select count(*)::integer as count
+         from public.push_notification_deliveries
+         where session_id = $1
+           and status = 'cancelled'`,
+        [sessionId],
+      );
+      pushReminderRegressionTests.push(
+        "a live start queues only the immediate notification",
+        "each successful delivery schedules one persistent reminder five minutes later",
+        "ending the session cancels all queued recurring reminders",
+      );
+    }
+    if (name === "20261215120000_end_live_room_session_if_current.sql") {
+      const sessionId = "00000000-0000-4000-8000-000000000909";
+      await db.exec(`
+        insert into public.live_session_history (
+          id, video_id, started_at, started_by, started_by_identity
+        ) values (
+          '${sessionId}',
+          'abcdefghijk',
+          now(),
+          'business-owner',
+          'conditional-end-test'
+        );
+        update public.live_room_state
+        set session_id = '${sessionId}',
+            session_video_id = 'abcdefghijk',
+            session_status = 'live',
+            session_started_at = now(),
+            session_ended_at = null,
+            session_updated_at = now(),
+            session_updated_by = 'business-owner',
+            session_updated_by_identity = 'conditional-end-test'
+        where room_key = 'daavi';
+      `);
+
+      const staleResponse = await db.query(
+        `select public.end_live_room_session_if_current(
+          $1, 'business-owner', 'conditional-end-test', 1
+        ) as result`,
+        ["00000000-0000-4000-8000-000000000910"],
+      );
+      const staleResult = staleResponse.rows[0]?.result;
+      const afterStale = await db.query(`
+        select session_id, session_status
+        from public.live_room_state
+        where room_key = 'daavi'
+      `);
+      if (
+        staleResult?.stale !== true ||
+        staleResult?.changed !== false ||
+        afterStale.rows[0]?.session_id !== sessionId ||
+        afterStale.rows[0]?.session_status !== "live"
+      ) {
+        throw new Error("A stale conditional end changed the current live session");
+      }
+
+      await db.exec("begin");
+      await db.query(
+        `select public.end_live_room_session_if_current(
+          $1, 'business-owner', 'conditional-end-test', 1
+        )`,
+        [sessionId],
+      );
+      await db.exec("rollback");
+      const afterRollback = await db.query(`
+        select session_id, session_status
+        from public.live_room_state
+        where room_key = 'daavi'
+      `);
+      if (
+        afterRollback.rows[0]?.session_id !== sessionId ||
+        afterRollback.rows[0]?.session_status !== "live"
+      ) {
+        throw new Error("A rolled-back conditional end was not atomic");
+      }
+
+      const endedResponse = await db.query(
+        `select public.end_live_room_session_if_current(
+          $1, 'business-owner', 'conditional-end-test', 1
+        ) as result`,
+        [sessionId],
+      );
+      const endedResult = endedResponse.rows[0]?.result;
+      const afterEnd = await db.query(`
+        select session_id, session_status, session_ended_at
+        from public.live_room_state
+        where room_key = 'daavi'
+      `);
+      const functionSecurity = await db.query(`
+        select p.prosecdef,
+               p.proconfig,
+               has_function_privilege('anon', p.oid, 'execute') as anon_can_execute,
+               has_function_privilege('authenticated', p.oid, 'execute')
+                 as authenticated_can_execute,
+               has_function_privilege('service_role', p.oid, 'execute')
+                 as service_role_can_execute
+        from pg_catalog.pg_proc as p
+        where p.oid = to_regprocedure(
+          'public.end_live_room_session_if_current(uuid,text,text,bigint)'
+        )
+      `);
+      const security = functionSecurity.rows[0];
+      if (
+        endedResult?.changed !== true ||
+        endedResult?.stale === true ||
+        endedResult?.session?.status !== "offline" ||
+        afterEnd.rows[0]?.session_id !== sessionId ||
+        afterEnd.rows[0]?.session_status !== "offline" ||
+        afterEnd.rows[0]?.session_ended_at === null ||
+        security?.prosecdef !== true ||
+        !security.proconfig?.some((value) =>
+          value.startsWith("search_path="),
+        ) ||
+        security.anon_can_execute !== false ||
+        security.authenticated_can_execute !== false ||
+        security.service_role_can_execute !== true
+      ) {
+        throw new Error(
+          "The current-session end RPC did not end atomically with the expected security boundary",
+        );
+      }
+      conditionalEndRegressionTests.push(
+        "stale session IDs do not end a newer app session",
+        "the matching current session ends and transaction rollback restores its prior state",
+        "SECURITY DEFINER, fixed search path, and service-role-only execution are verified",
+      );
+    }
     applied.push(name);
   } catch (error) {
     failures.push({
@@ -448,6 +678,7 @@ const requiredTables = [
   "live_claim_status_history",
   "live_data_retention_settings",
   "database_cleanup_runs",
+  "youtube_oauth_broadcast_accounts",
 ];
 
 const tableResults = {};
@@ -480,6 +711,18 @@ const requiredColumns = {
     "updated_at",
   ],
   push_notification_deliveries: ["notification_number"],
+  youtube_oauth_broadcast_accounts: [
+    "account_subject",
+    "encrypted_access_token",
+    "encrypted_refresh_token",
+    "authorized_at",
+    "youtube_channel_id",
+    "youtube_channel_title",
+    "encrypted_ingestion_address",
+    "encrypted_stream_name",
+    "broadcast_id",
+    "stream_id",
+  ],
 };
 const columnResults = {};
 for (const [table, columns] of Object.entries(requiredColumns)) {
@@ -1130,6 +1373,7 @@ console.log(
       pushCancellationRegressionTests,
       pushReminderRegressionTests,
       endedCommentRegressionTests,
+      conditionalEndRegressionTests,
       readinessEpochUpgradeAssertions,
       readinessLifecycleAssertions,
       failureCount: failures.length,

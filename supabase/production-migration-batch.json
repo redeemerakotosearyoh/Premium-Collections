@@ -1,12 +1,13 @@
 {
-  "batchId": "premium-collections-stream-appearance-20261210",
+  "batchId": "premium-collections-youtube-oauth-20261215",
   "projectRef": "drqjlayhoxpmvkworyyu",
   "environment": "production",
   "status": "authorized-pending-preflight-safety-gates",
   "migrations": [
-    "20261210140000_stream_appearance.sql"
+    "20261215210000_youtube_channel_identity.sql"
   ],
+  "candidateMigrations": [],
   "excludedFromBatch": [],
   "supplementalRequiredMigrations": [],
-  "authorization": "The project owner explicitly approved only the Stream Appearance migration, conditional on verified project identity, complete backup/restore, migration history, dependencies, production schema verification, and exact dry-run."
+  "authorization": "The project owner explicitly approved only 20261215210000_youtube_channel_identity.sql at SHA-256 C63254C0B16146BF0E8E743738D137D2BF559DF741DBE8B8AE0F9BF16A40B84A, conditional on verified project identity, backup and restore checks, migration history, dependencies, production schema verification, and an exact isolated dry-run. Migration 20261215140000 is already recorded as applied and is excluded from this run. No other migration is authorized."
 }

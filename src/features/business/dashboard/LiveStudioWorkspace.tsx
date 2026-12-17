@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useRef,
@@ -7,16 +8,22 @@ import {
   type MouseEvent,
 } from "react";
 import {
-  Pencil,
+  Camera,
+  Radio,
   ShieldAlert,
   SlidersHorizontal,
   X,
 } from "lucide-react";
 import { Button } from "../../../components/ui/Button";
 import { useVisualViewport } from "../../../hooks/useVisualViewport";
-import { CustomerCommentsPanel } from "../../customer/components/CustomerCommentsPanel";
-import { LiveShareButton } from "../../customer/components/LiveShareButton";
 import { setPwaUpdateDeferred } from "../../pwa/registerServiceWorker";
+import { CustomerCommentsPanel } from "../../customer/components/CustomerCommentsPanel";
+import {
+  REACTION_OPTIONS,
+  type LiveComment,
+  type LiveReaction,
+  type ReactionEmoji,
+} from "../../customer/types";
 import { LiveBroadcastFrame } from "../../live/LiveBroadcastFrame";
 import { LiveRoomInfoPanel } from "../../live/LiveRoomInfoPanel";
 import { getDemoSessionToken } from "../devAuth";
@@ -33,22 +40,11 @@ import {
   type YouTubePlaybackState,
 } from "../../live/youtubePlayback";
 import {
-  REACTION_OPTIONS,
-  type ReactionEmoji,
-} from "../../customer/types";
-import {
   useSharedLiveOperations,
-  type SharedLiveClaim,
 } from "../../live/useSharedLiveOperations";
-import { SessionOverlaysWorkspace } from "../../live/SessionOverlaysWorkspace";
-import {
-  LivePowerControl,
-  LiveYouTubeConnectControl,
-} from "../../live/LiveRoomToolbarActions";
 import { reportYouTubePlayerReadiness } from "../../live/youtubePlayerReadiness";
 import { LiveViewerModerationWorkspace } from "../../live/LiveViewerModerationWorkspace";
 import { useDashboardLivePresence } from "../../live/useDashboardLivePresence";
-import { OwnerBusinessContentPanel } from "./OwnerBusinessContentPanel";
 import type { YouTubePlayer } from "../../live/youtubeIframeApi";
 import { LiveControlDrawer } from "../../live/LiveControlDrawer";
 import {
@@ -58,6 +54,19 @@ import {
 import { normalizeUserFacingError } from "../../../shared/userFacingError.js";
 import { StreamAppearancePanel } from "../../live/StreamAppearancePanel";
 import { DEFAULT_STREAM_APPEARANCE } from "../../live/sharedLiveSessionContext";
+import { LiveShareButton } from "../../customer/components/LiveShareButton";
+import { LocalCameraPreview } from "./LocalCameraPreview";
+import {
+  isNativePublisherAvailable,
+  nativePublisher,
+  type NativePublishingStatus,
+} from "../../live/nativePublisher";
+import {
+  getYouTubePublisherReadiness,
+  startNativeLiveBroadcast,
+  stopNativePublishing,
+  type YouTubePublisherReadiness,
+} from "../../live/nativeLiveBroadcast";
 
 type LiveStudioWorkspaceProps = {
   onLogout: () => void;
@@ -71,14 +80,15 @@ export function LiveStudioWorkspace({
   const {
     connection,
     error: backendError,
-    disconnect,
     markEnded,
+    updateConnection,
   } = useSharedYouTubeConnection();
   const liveSession = useSharedLiveSession();
   const videoId = connection?.videoId ?? null;
   const sessionStartBlockedReason =
     getSessionStartBlockedReason(connection);
   const [isUpdatingSession, setIsUpdatingSession] = useState(false);
+  const sessionActionInFlightRef = useRef(false);
   const [connectionActionError, setConnectionActionError] = useState<string | null>(
     null,
   );
@@ -86,6 +96,55 @@ export function LiveStudioWorkspace({
   const [sessionActionError, setSessionActionError] = useState<string | null>(
     null,
   );
+  const [publisherStatus, setPublisherStatus] =
+    useState<NativePublishingStatus>({
+      status: "idle",
+      message: "Native publisher is idle.",
+    });
+  useEffect(() => {
+    if (!isNativePublisherAvailable()) return;
+    let active = true;
+    let subscription: { remove(): Promise<void> } | null = null;
+    void nativePublisher
+      .addListener("publishingStatus", (status) => {
+        if (active) setPublisherStatus(status);
+      })
+      .then((registered) => {
+        subscription = registered;
+        if (!active) void registered.remove();
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setPublisherStatus({
+            status: "failed",
+            message: normalizeUserFacingError(
+              error,
+              "Native publisher status could not be monitored.",
+            ),
+          });
+        }
+      });
+    void nativePublisher
+      .getStatus()
+      .then((status) => {
+        if (active) setPublisherStatus(status);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setPublisherStatus({
+            status: "failed",
+            message: normalizeUserFacingError(
+              error,
+              "Native publisher status could not be read.",
+            ),
+          });
+        }
+      });
+    return () => {
+      active = false;
+      if (subscription) void subscription.remove();
+    };
+  }, []);
   useEffect(() => {
     setPwaUpdateDeferred("business-studio", Boolean(videoId));
     return () => setPwaUpdateDeferred("business-studio", false);
@@ -93,7 +152,8 @@ export function LiveStudioWorkspace({
 
   const handleSessionAction = async (
     action: "start" | "end",
-  ) => {
+  ): Promise<boolean> => {
+    if (sessionActionInFlightRef.current) return false;
     setSessionActionError(null);
     if (
       liveSession.isLoading ||
@@ -103,66 +163,125 @@ export function LiveStudioWorkspace({
       setSessionActionError(
         "The Premium Collections app-session status is unavailable. Refresh it before changing the session.",
       );
-      return;
+      return false;
     }
-    if (action === "start" && sessionStartBlockedReason) {
+    const nativeAndroidStart =
+      action === "start" && isNativePublisherAvailable();
+    if (action === "start" && !nativeAndroidStart && sessionStartBlockedReason) {
       setSessionActionError(sessionStartBlockedReason);
-      return;
+      return false;
     }
+    sessionActionInFlightRef.current = true;
     setIsUpdatingSession(true);
     try {
       if (action === "start") {
-        await liveSession.startSession(getDemoSessionToken());
+        if (nativeAndroidStart) {
+          const token = getDemoSessionToken();
+          const appearance =
+            liveSession.session?.appearance ?? DEFAULT_STREAM_APPEARANCE;
+          setPublisherStatus({
+            status: "connecting",
+            message: "Preparing native camera and microphone publishing.",
+          });
+          await new Promise<void>((resolve) => {
+            window.requestAnimationFrame(() => {
+              window.requestAnimationFrame(() => resolve());
+            });
+          });
+          const broadcast = await startNativeLiveBroadcast(
+            token,
+            appearance,
+            setPublisherStatus,
+          );
+          try {
+            const updated = await updateConnection(
+              `https://youtu.be/${broadcast.videoId}`,
+              token,
+            );
+            if (updated.verification.status !== "live") {
+              throw new Error(
+                "YouTube has not confirmed the new broadcast is live yet.",
+              );
+            }
+            await liveSession.startSession(token);
+          } catch (error) {
+            let cleanupFailure: string | null = null;
+            try {
+              await stopNativePublishing();
+              const origin = window.location.origin;
+              const response = await fetch(
+                `${origin}/api/youtube/live/broadcast/end`,
+                {
+                  method: "POST",
+                  headers: {
+                    Authorization: `Bearer ${token}`,
+                    "Content-Type": "application/json",
+                  },
+                  body: JSON.stringify({
+                    broadcastId: broadcast.broadcastId,
+                  }),
+                },
+              );
+              if (!response.ok) {
+                cleanupFailure =
+                  "The unused YouTube broadcast could not be closed.";
+              }
+            } catch (cleanupError) {
+              cleanupFailure = normalizeUserFacingError(
+                cleanupError,
+                "Publishing cleanup failed.",
+              );
+            }
+            if (cleanupFailure) {
+              throw new Error(
+                `${normalizeUserFacingError(
+                  error,
+                  "The Premium Collections session could not be started.",
+                )} ${cleanupFailure}`,
+                { cause: error },
+              );
+            }
+            throw error;
+          }
+        } else {
+          await liveSession.startSession(getDemoSessionToken());
+        }
       } else {
-        await liveSession.endSession(getDemoSessionToken());
+        if (isNativePublisherAvailable()) {
+          await stopNativePublishing();
+        }
+        const ended = await liveSession.endSession(
+          getDemoSessionToken(),
+          liveSession.session.sessionId,
+        );
+        if (ended.youtubeBroadcastEnd?.status === "failed") {
+          setSessionActionError(
+            ended.youtubeBroadcastEnd.error ??
+              "The app session ended, but YouTube could not confirm broadcast termination. End it in YouTube Studio.",
+          );
+        }
       }
+      return true;
     } catch (error) {
+      if (nativeAndroidStart) {
+        setPublisherStatus({
+          status: "failed",
+          message: normalizeUserFacingError(
+            error,
+            "The native broadcast could not be started.",
+          ),
+        });
+      }
       setSessionActionError(
         normalizeUserFacingError(
           error,
           "The Premium Collections session could not be updated.",
         ),
       );
+      return false;
     } finally {
+      sessionActionInFlightRef.current = false;
       setIsUpdatingSession(false);
-    }
-  };
-
-  const handleDisconnect = async () => {
-    setConnectionActionError(null);
-    if (
-      liveSession.isLoading ||
-      liveSession.error ||
-      !liveSession.session
-    ) {
-      const error = new Error(
-        "Check the Premium Collections shopping-session status before disconnecting this stream.",
-      );
-      setConnectionActionError(error.message);
-      throw error;
-    }
-    if (liveSession.session?.status === "live") {
-      const error = new Error(
-        "End the active Premium Collections shopping session before disconnecting its YouTube stream.",
-      );
-      setConnectionActionError(error.message);
-      throw error;
-    }
-    try {
-      await disconnect(getDemoSessionToken());
-      setConnectionActionError(null);
-    } catch (error) {
-      const disconnectError =
-        error instanceof Error
-          ? error
-          : new Error("The shared YouTube connection could not be disconnected.");
-      setConnectionActionError(
-        normalizeUserFacingError(
-          disconnectError,
-          "The shared YouTube connection could not be disconnected.",
-        ),
-      );
-      throw disconnectError;
     }
   };
 
@@ -210,18 +329,13 @@ export function LiveStudioWorkspace({
         connection,
         liveSession.session,
       )}
-      canDisconnectStream={Boolean(
-        videoId &&
-          liveSession.session &&
-          !liveSession.isLoading &&
-          !liveSession.error &&
-          liveSession.session.status !== "live" &&
-          !isUpdatingSession,
-      )}
       onSessionAction={handleSessionAction}
-      onDisconnectStream={() => handleDisconnect()}
+      onClearSessionActionError={() => setSessionActionError(null)}
+      onSetSessionActionError={setSessionActionError}
+      onNavigate={onNavigate}
       connectionActionError={connectionActionError ?? backendError}
       onPlaybackStatusChange={handlePlaybackStatusChange}
+      publisherStatus={publisherStatus}
       connectionGeneration={connection?.connectionGeneration ?? 1}
       isLiveBroadcast={canReportLivePlaybackReadiness(
         connection,
@@ -232,27 +346,35 @@ export function LiveStudioWorkspace({
       sessionError={liveSession.error}
       sessionLoading={liveSession.isLoading}
       videoId={videoId}
-      onNavigate={onNavigate}
-      onUpdateAppearance={(appearance) =>
-        liveSession.updateAppearance(
+      onUpdateAppearance={async (appearance) => {
+        if (
+          isNativePublisherAvailable() &&
+          ["connecting", "publishing", "reconnecting"].includes(
+            publisherStatus.status,
+          )
+        ) {
+          await nativePublisher.updateAppearance(appearance);
+        }
+        await liveSession.updateAppearance(
           appearance,
           getDemoSessionToken(),
-        )
-      }
+        );
+      }}
     />
   );
 }
 
-function ConnectedLiveStudio({
+export function ConnectedLiveStudio({
   isUpdatingSession,
   canStartSession,
-  canDisconnectStream,
   onSessionAction,
-  onDisconnectStream,
+  onClearSessionActionError,
+  onSetSessionActionError,
   onNavigate,
   connectionActionError,
   onPlaybackStatusChange,
   connectionGeneration,
+  publisherStatus,
   isLiveBroadcast,
   session,
   sessionActionError,
@@ -263,9 +385,7 @@ function ConnectedLiveStudio({
 }: {
   isUpdatingSession: boolean;
   canStartSession: boolean;
-  canDisconnectStream: boolean;
-  onSessionAction: (action: "start" | "end") => void;
-  onDisconnectStream: () => Promise<void>;
+  onSessionAction: (action: "start" | "end") => Promise<boolean>;
   onNavigate: (path: string) => void;
   connectionActionError: string | null;
   onPlaybackStatusChange: (
@@ -276,12 +396,15 @@ function ConnectedLiveStudio({
     readinessEpoch?: number,
   ) => void;
   connectionGeneration: number;
+  publisherStatus: NativePublishingStatus;
   isLiveBroadcast: boolean;
   session: ReturnType<typeof useSharedLiveSession>["session"];
   sessionActionError: string | null;
   sessionError: string | null;
   sessionLoading: boolean;
   videoId: string | null;
+  onClearSessionActionError?: () => void;
+  onSetSessionActionError?: (error: string) => void;
   onUpdateAppearance: (appearance: {
     saturation: number;
     clarity: number;
@@ -295,38 +418,108 @@ function ConnectedLiveStudio({
   });
 
   const [playback, setPlayback] = useState(INITIAL_YOUTUBE_PLAYBACK);
+  const [publisherReadiness, setPublisherReadiness] =
+    useState<YouTubePublisherReadiness>({
+      ready: false,
+      connectionStatus: "checking",
+      channelTitle: null,
+      errorCode: null,
+      message: "Checking YouTube publishing readiness.",
+    });
+  const nativePreviewRef = useRef<HTMLDivElement>(null);
+  const [playerReady, setPlayerReady] = useState(false);
+  const [isEndConfirmationOpen, setIsEndConfirmationOpen] = useState(false);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
   const [tapLikeError, setTapLikeError] = useState<string | null>(null);
   const [tapHearts, setTapHearts] = useState<
-    Array<{ id: number; x: number; y: number; style: CSSProperties }>
+    Array<{
+      id: number;
+      x: number;
+      y: number;
+      symbol: "❤️" | "💸";
+      style: CSSProperties;
+    }>
   >([]);
   const nextTapHeartId = useRef(0);
-  const playerRef = useRef<YouTubePlayer | null>(null);
-  const [playerReady, setPlayerReady] = useState(false);
-  const [playerMuted, setPlayerMuted] = useState(false);
+  useEffect(() => {
+    if (!isEndConfirmationOpen) return undefined;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !isUpdatingSession) {
+        event.preventDefault();
+        setIsEndConfirmationOpen(false);
+        closeButtonRef.current?.focus();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [isEndConfirmationOpen, isUpdatingSession]);
   const operations = useSharedLiveOperations({
     token: getDemoSessionToken(),
+    enabled: true,
   });
   const [isSavingContent, setIsSavingContent] = useState(false);
   const [activePanel, setActivePanel] = useState<
-    "overlay" | "moderation" | "claims" | "announcements" | "appearance" | null
+    "moderation" | "appearance" | null
   >(null);
   const [appearanceDraft, setAppearanceDraft] = useState(
     session?.appearance ?? DEFAULT_STREAM_APPEARANCE,
   );
   const [appearanceDirty, setAppearanceDirty] = useState(false);
-  const [appearanceImmersiveControl, setAppearanceImmersiveControl] =
-    useState<"saturation" | "clarity" | null>(null);
   const [appearanceSaving, setAppearanceSaving] = useState(false);
   const [appearanceError, setAppearanceError] = useState<string | null>(null);
-  const appearanceReturnTimer = useRef<number | null>(null);
+  const [focusedAppearanceControl, setFocusedAppearanceControl] = useState<
+    "saturation" | "clarity" | null
+  >(null);
+  const appearanceRestoreTimer = useRef<number | null>(null);
   const panelGroupId = useId();
   const activePanelId = activePanel
     ? `${panelGroupId}-${activePanel}`
     : `${panelGroupId}-closed`;
+  const clearAppearanceRestoreTimer = useCallback(() => {
+    if (appearanceRestoreTimer.current !== null) {
+      window.clearTimeout(appearanceRestoreTimer.current);
+      appearanceRestoreTimer.current = null;
+    }
+  }, []);
+  const closeActivePanel = useCallback(() => {
+    clearAppearanceRestoreTimer();
+    setFocusedAppearanceControl(null);
+    setActivePanel(null);
+  }, [clearAppearanceRestoreTimer]);
   useCloseWhenAnotherLiveControlPanelOpens(
     activePanelId,
     activePanel !== null,
-    () => setActivePanel(null),
+    closeActivePanel,
+  );
+  useEffect(() => {
+    let active = true;
+    void getYouTubePublisherReadiness(getDemoSessionToken())
+      .then((readiness) => {
+        if (active) setPublisherReadiness(readiness);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setPublisherReadiness({
+            ready: false,
+            connectionStatus: "error",
+            channelTitle: null,
+            errorCode: null,
+            message: normalizeUserFacingError(
+              error,
+              "YouTube publishing readiness could not be checked. Try again or contact the Developer.",
+            ),
+          });
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+  useEffect(
+    () => () => clearAppearanceRestoreTimer(),
+    [clearAppearanceRestoreTimer],
   );
   useEffect(() => {
     if (!appearanceDirty && session?.appearance) {
@@ -337,15 +530,7 @@ function ConnectedLiveStudio({
     }
     return undefined;
   }, [appearanceDirty, session?.appearance]);
-  useEffect(
-    () => () => {
-      if (appearanceReturnTimer.current !== null) {
-        window.clearTimeout(appearanceReturnTimer.current);
-      }
-    },
-    [],
-  );
-  const comments = (operations.snapshot?.messages ?? [])
+  const comments: LiveComment[] = (operations.snapshot?.messages ?? [])
     .filter((message) => message.removedAt === null)
     .map((message) => ({
       id: message.id,
@@ -354,7 +539,9 @@ function ConnectedLiveStudio({
       createdAt: Date.parse(message.createdAt),
       isOwn: message.actorRole === "business-owner",
     }));
-  const reactions = (operations.snapshot?.reactions ?? []).flatMap((reaction) =>
+  const reactions: LiveReaction[] = (
+    operations.snapshot?.reactions ?? []
+  ).flatMap((reaction) =>
     isReactionEmoji(reaction.emoji)
       ? [
           {
@@ -367,89 +554,166 @@ function ConnectedLiveStudio({
         ]
       : [],
   );
-  const addComment = async (message: string) => {
-    await operations.sendMessage(message);
-    return true;
-  };
   const isSessionVerified = Boolean(
     session && !sessionLoading && !sessionError,
   );
   const isSessionLive = isSessionVerified && session?.status === "live";
-  const canShowCustomerEngagement = isSessionLive;
-  const pinnedOverlays =
-    isSessionLive
-      ? (operations.snapshot?.sessionOverlays ?? [])
-          .filter((overlay) => overlay.isActive && overlay.isPinned)
-          .map((overlay) => ({
-            id: `session-${overlay.id}`,
-            message: overlay.message,
-            position: overlay.position,
-            textSize: overlay.textSize,
-          }))
-      : [];
-  const engagementStatusMessage = sessionLoading
-    ? "Checking the shared Premium Collections app session."
-    : sessionError || !session
-      ? "The shared Premium Collections app-session status is unavailable."
-      : session.status !== "live"
-        ? "Comments will open when the live room starts."
-        : `The Premium Collections live room is active. ${playback.message}`;
+  const isLiveInterface = isSessionLive;
+  const nativePreviewVisible =
+    isNativePublisherAvailable() &&
+    !isLiveInterface &&
+    ["connecting", "publishing", "reconnecting"].includes(
+      publisherStatus.status,
+    );
 
-  const handleVideoTap = async (event: MouseEvent<HTMLElement>) => {
-    const target = event.target;
-    if (
-      !(target instanceof Element) ||
-      !target.closest(".studio-video-frame") ||
-      target.closest(
-        "button, a, input, textarea, select, form, [role='button'], [contenteditable='true']",
-      ) ||
-      !isSessionLive ||
-      operations.isLoading
-    ) {
-      return;
-    }
+  useEffect(() => {
+    if (!nativePreviewVisible) return undefined;
+    document.documentElement.classList.add("pc-native-camera-preview");
+    return () =>
+      document.documentElement.classList.remove("pc-native-camera-preview");
+  }, [nativePreviewVisible]);
 
-    const hearts = Array.from({ length: 8 }, (_, index) => {
-      const id = ++nextTapHeartId.current;
-      return {
-        id,
-        x: event.clientX + (Math.random() - 0.5) * 24,
-        y: event.clientY + (Math.random() - 0.5) * 18,
-        style: {
-          "--tap-heart-drift": `${Math.round((Math.random() - 0.5) * 90)}px`,
-          "--tap-heart-delay": `${index * 45}ms`,
-          "--tap-heart-scale": (0.72 + Math.random() * 0.65).toFixed(2),
-        } as CSSProperties,
-      };
-    });
-    setTapHearts((current) => [...current, ...hearts].slice(-56));
-    setTapLikeError(null);
-    try {
-      await operations.sendLike();
-    } catch (error) {
-      setTapLikeError(
-        normalizeUserFacingError(error, "Your like could not be sent."),
-      );
-    }
-  };
+  useEffect(() => {
+    if (!isNativePublisherAvailable()) return undefined;
+    const updatePreviewBounds = () => {
+      const element = nativePreviewRef.current;
+      if (!element || !nativePreviewVisible) {
+        void nativePublisher
+          .updatePreviewBounds({
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            visible: false,
+          })
+          .catch((error: unknown) =>
+            onSetSessionActionError?.(
+              normalizeUserFacingError(
+                error,
+                "The native camera preview could not be hidden.",
+              ),
+            ),
+          );
+        return;
+      }
+      const bounds = element.getBoundingClientRect();
+      if (bounds.width <= 0 || bounds.height <= 0) return;
+      void nativePublisher
+        .updatePreviewBounds({
+          x: bounds.left,
+          y: bounds.top,
+          width: bounds.width,
+          height: bounds.height,
+          visible: true,
+        })
+        .catch((error: unknown) =>
+          onSetSessionActionError?.(
+            normalizeUserFacingError(
+              error,
+              "The native camera preview could not be displayed.",
+            ),
+          ),
+        );
+    };
+    const element = nativePreviewRef.current;
+    const resizeObserver = element ? new ResizeObserver(updatePreviewBounds) : null;
+    if (element && resizeObserver) resizeObserver.observe(element);
+    window.addEventListener("resize", updatePreviewBounds);
+    window.addEventListener("scroll", updatePreviewBounds, true);
+    window.visualViewport?.addEventListener("resize", updatePreviewBounds);
+    window.visualViewport?.addEventListener("scroll", updatePreviewBounds);
+    updatePreviewBounds();
+    return () => {
+      resizeObserver?.disconnect();
+      window.removeEventListener("resize", updatePreviewBounds);
+      window.removeEventListener("scroll", updatePreviewBounds, true);
+      window.visualViewport?.removeEventListener("resize", updatePreviewBounds);
+      window.visualViewport?.removeEventListener("scroll", updatePreviewBounds);
+      void nativePublisher
+        .updatePreviewBounds({
+          x: 0,
+          y: 0,
+          width: 0,
+          height: 0,
+          visible: false,
+        })
+        .catch((error: unknown) =>
+          onSetSessionActionError?.(
+            normalizeUserFacingError(
+              error,
+              "The native camera preview could not be hidden.",
+            ),
+          ),
+        );
+    };
+  }, [nativePreviewVisible, onSetSessionActionError]);
+  const useLegacyYouTubePreview =
+    new URLSearchParams(window.location.search).get("preview") === "youtube";
+  const backendPlaybackReady =
+    session?.playbackStatus === "playing" ||
+    session?.playbackStatus === "ready";
+  const nativeAndroidPublisherAvailable = isNativePublisherAvailable();
+  const canStartNativeBroadcast = Boolean(
+    nativeAndroidPublisherAvailable &&
+      publisherReadiness.ready &&
+      isSessionVerified &&
+      session?.status === "offline",
+  );
+  const canOpenExistingLiveSession = Boolean(
+    canStartSession &&
+      playerReady &&
+      playback.status === "playing" &&
+      backendPlaybackReady,
+  );
+  const canGoLive =
+    (canStartNativeBroadcast || canOpenExistingLiveSession) &&
+    !sessionLoading &&
+    !sessionError &&
+    !isUpdatingSession;
+  const displayedViewerCount = operations.snapshot?.viewerCount ?? null;
+  const studioAppearance = appearanceDraft;
+  const liveStatus =
+    playback.status === "ended"
+      ? "ended"
+      : sessionLoading
+        ? "checking"
+        : sessionError || !session
+          ? "unavailable"
+          : session.status;
+  const connectedChannelLabel = publisherReadiness.channelTitle
+    ? `YouTube is connected to ${publisherReadiness.channelTitle}.`
+    : publisherReadiness.message;
+  const browserPublishingGuidance =
+    "This browser cannot publish a new camera and microphone broadcast. Open Premium Collections on the Android app to go live.";
+  const browserStartStatus = canOpenExistingLiveSession
+    ? `${connectedChannelLabel} GO LIVE opens the shopping session for the verified broadcast; it does not start YouTube. ${browserPublishingGuidance}`
+    : videoId
+      ? `${connectedChannelLabel} ${
+          !canStartSession
+            ? "The existing YouTube broadcast must be verified before opening the shopping room."
+            : !playerReady || playback.status !== "playing"
+              ? "The existing YouTube playback must be confirmed before opening the shopping room."
+              : "Waiting for YouTube playback readiness confirmation."
+        } ${browserPublishingGuidance}`
+      : `${connectedChannelLabel} ${browserPublishingGuidance}`;
+  const startStatus = sessionLoading
+    ? "Checking your live session…"
+    : sessionError
+      ? "Live session status is unavailable."
+      : nativeAndroidPublisherAvailable
+        ? publisherReadiness.connectionStatus === "checking"
+          ? "Checking the designated YouTube channel before preparing publishing."
+          : !publisherReadiness.ready
+            ? publisherReadiness.message
+            : publisherStatus.status === "failed"
+              ? publisherStatus.message
+              : publisherStatus.status === "publishing"
+                ? "Native publishing is connected. Waiting for YouTube to confirm the broadcast."
+                : `GO LIVE starts a fresh YouTube broadcast on the developer-connected channel${publisherReadiness.channelTitle ? ` ${publisherReadiness.channelTitle}` : ""}.`
+        : browserStartStatus;
 
   const handlePlayerReady = (player: YouTubePlayer | null) => {
-    playerRef.current = player;
     setPlayerReady(Boolean(player));
-    if (player) {
-      setPlayerMuted(player.isMuted());
-    }
-  };
-
-  const handleTogglePlayerMute = () => {
-    const player = playerRef.current;
-    if (!player) return;
-    if (player.isMuted()) {
-      player.unMute();
-    } else {
-      player.mute();
-    }
-    setPlayerMuted(player.isMuted());
   };
 
   async function runContentAction<T>(action: () => Promise<T>): Promise<T> {
@@ -461,12 +725,14 @@ function ConnectedLiveStudio({
     }
   }
 
-  const togglePanel = (
-    panel: "overlay" | "moderation" | "claims" | "announcements" | "appearance",
-  ) => {
+  const togglePanel = (panel: "moderation" | "appearance") => {
     const nextPanel = activePanel === panel ? null : panel;
     if (nextPanel) {
       announceLiveControlPanel(`${panelGroupId}-${nextPanel}`);
+    }
+    if (nextPanel !== "appearance") {
+      clearAppearanceRestoreTimer();
+      setFocusedAppearanceControl(null);
     }
     setActivePanel(nextPanel);
   };
@@ -474,21 +740,20 @@ function ConnectedLiveStudio({
   const startAppearanceAdjustment = (
     control: "saturation" | "clarity",
   ) => {
-    setAppearanceImmersiveControl(control);
-    if (appearanceReturnTimer.current !== null) {
-      window.clearTimeout(appearanceReturnTimer.current);
-      appearanceReturnTimer.current = null;
-    }
+    clearAppearanceRestoreTimer();
+    setFocusedAppearanceControl(control);
   };
 
-  const endAppearanceAdjustment = () => {
-    if (appearanceReturnTimer.current !== null) {
-      window.clearTimeout(appearanceReturnTimer.current);
-    }
-    appearanceReturnTimer.current = window.setTimeout(() => {
-      setAppearanceImmersiveControl(null);
-      appearanceReturnTimer.current = null;
-    }, 3_000);
+  const endAppearanceAdjustment = (
+    control: "saturation" | "clarity",
+  ) => {
+    clearAppearanceRestoreTimer();
+    appearanceRestoreTimer.current = window.setTimeout(() => {
+      setFocusedAppearanceControl((current) =>
+        current === control ? null : current,
+      );
+      appearanceRestoreTimer.current = null;
+    }, 2_000);
   };
 
   const updateAppearancePreview = (appearance: {
@@ -543,29 +808,77 @@ function ConnectedLiveStudio({
     }));
   };
 
-  return (
-    <div className="studio-live-shell bg-charcoal text-white">
-      {!appearanceImmersiveControl && (
-      <header className="studio-live-header absolute inset-x-0 top-0 z-30 flex min-h-14 items-center justify-end gap-2 bg-gradient-to-b from-black/80 via-black/40 to-transparent px-3 sm:px-5">
-        <button
-          aria-label="Exit live interface"
-          className="live-room-icon-button inline-flex size-10 shrink-0 items-center justify-center rounded-full border border-white/20 bg-black/45 text-white/90 backdrop-blur-md transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
-          onClick={() => onNavigate("/live/connect?role=business-owner")}
-          title="Exit the live interface. The shopping session remains open until ended in Power controls."
-          type="button"
-        >
-          <X aria-hidden="true" size={20} />
-        </button>
-      </header>
-      )}
+  const pinnedOverlays =
+    isSessionLive
+      ? (operations.snapshot?.sessionOverlays ?? [])
+          .filter((overlay) => overlay.isActive && overlay.isPinned)
+          .map((overlay) => ({
+            id: `session-${overlay.id}`,
+            message: overlay.message,
+            position: overlay.position,
+            textSize: overlay.textSize,
+          }))
+      : [];
+  const addComment = async (message: string, requestId: string) => {
+    await operations.sendMessage(message, "Premium Collections", requestId);
+    return true;
+  };
+  const handleLiveVideoTap = async (event: MouseEvent<HTMLElement>) => {
+    const target = event.target;
+    if (
+      !isSessionLive ||
+      operations.isLoading ||
+      !(target instanceof Element) ||
+      !target.closest(".studio-video-frame") ||
+      target.closest(
+        "button, a, input, textarea, select, form, [role='button'], [contenteditable='true']",
+      )
+    ) {
+      return;
+    }
 
-      {(connectionActionError || sessionActionError) && (
+    const id = ++nextTapHeartId.current;
+    const hearts = [{
+      id,
+      x: event.clientX + (Math.random() - 0.5) * 24,
+      y: event.clientY + (Math.random() - 0.5) * 18,
+      symbol: id % 2 === 1 ? "❤️" as const : "💸" as const,
+      style: {
+        "--tap-heart-drift": `${Math.round((Math.random() - 0.5) * 90)}px`,
+        "--tap-heart-scale": (0.72 + Math.random() * 0.65).toFixed(2),
+      } as CSSProperties,
+    }];
+    setTapHearts((current) => [...current, ...hearts].slice(-56));
+    setTapLikeError(null);
+    try {
+      await operations.sendLike();
+    } catch (error) {
+      setTapLikeError(
+        normalizeUserFacingError(error, "Your like could not be sent."),
+      );
+    }
+  };
+
+  return (
+    <div
+      className={`studio-live-shell owner-live-studio bg-charcoal text-white ${
+        isLiveInterface ? "owner-live-studio--active" : "owner-live-studio--prelive"
+      }${
+        focusedAppearanceControl
+          ? " owner-live-studio--appearance-adjusting"
+          : ""
+      }${nativePreviewVisible ? " owner-live-studio--native-publishing" : ""}`}
+      data-live-state={isSessionLive ? "active" : "prelive"}
+    >
+      {(connectionActionError ||
+        (!isEndConfirmationOpen && sessionActionError) ||
+        sessionError) && (
         <div
           className="absolute inset-x-3 top-16 z-30 mx-auto flex max-w-md items-start gap-2 rounded-control border border-red-200/15 bg-red-950/75 px-3 py-2 text-xs leading-4 text-red-50 shadow-soft backdrop-blur-md"
           role="alert"
         >
           <p className="min-w-0 flex-1">
-            {connectionActionError ?? sessionActionError}
+            {connectionActionError ?? sessionActionError ?? sessionError}
           </p>
         </div>
       )}
@@ -582,7 +895,11 @@ function ConnectedLiveStudio({
         <div aria-hidden="true" className="live-tap-hearts">
           {tapHearts.map((heart, index) => (
             <span
-              className={`live-tap-heart live-tap-heart--${(heart.id + index) % 4}`}
+              className={`live-tap-heart ${
+                heart.symbol === "💸"
+                  ? "live-tap-heart--money"
+                  : `live-tap-heart--${(heart.id + index) % 4}`
+              }`}
               key={heart.id}
               onAnimationEnd={() =>
                 setTapHearts((current) =>
@@ -591,7 +908,7 @@ function ConnectedLiveStudio({
               }
               style={{ ...heart.style, left: heart.x, top: heart.y }}
             >
-              ❤️
+              {heart.symbol}
             </span>
           ))}
         </div>
@@ -603,330 +920,408 @@ function ConnectedLiveStudio({
             {tapLikeError}
           </p>
         )}
-        <section
-          aria-label="Live video and customer comments"
-          className={`studio-live-layout${
-            appearanceImmersiveControl
-              ? " stream-appearance-immersive-layout"
-              : ""
-          }`}
-          onClick={(event) => void handleVideoTap(event)}
+        <button
+          aria-label={
+            isLiveInterface
+              ? "End your live"
+              : "Close live studio and return to Owner sign-in"
+          }
+          className="owner-live-studio__close"
+          ref={closeButtonRef}
+          onClick={() => {
+            if (isLiveInterface) {
+              onClearSessionActionError?.();
+              setIsEndConfirmationOpen(true);
+              return;
+            }
+            onNavigate("/business/login");
+          }}
+          type="button"
         >
-          <LiveBroadcastFrame
-            appearance={appearanceDraft}
-            className="studio-video-frame"
-            connectionGeneration={connectionGeneration}
-            isLiveBroadcast={isLiveBroadcast}
-            maintainReadinessLease
-            onPlayerReady={handlePlayerReady}
-            onPlaybackStatusChange={(
-              state,
-              playerInstanceId,
-              sequence,
-              reportedConnectionGeneration,
-              readinessEpoch,
-            ) => {
-              setPlayback(state);
-              onPlaybackStatusChange(
+          <X aria-hidden="true" size={16} />
+        </button>
+        <section
+          aria-label={
+            isLiveInterface
+              ? "Live host studio"
+              : "Prepare live studio"
+          }
+          className="studio-live-layout"
+          onClick={(event) => void handleLiveVideoTap(event)}
+        >
+          {isLiveInterface || useLegacyYouTubePreview ? (
+            <LiveBroadcastFrame
+              appearance={studioAppearance}
+              className="studio-video-frame"
+              connectionGeneration={connectionGeneration}
+              isLiveBroadcast={isLiveBroadcast}
+              maintainReadinessLease
+              onPlayerReady={handlePlayerReady}
+              onPlaybackStatusChange={(
                 state,
                 playerInstanceId,
                 sequence,
                 reportedConnectionGeneration,
                 readinessEpoch,
-              );
-            }}
-            placeholderMessage="Connect a YouTube Live stream to bring your broadcast into this room."
-            readinessEpoch={session?.readinessEpoch ?? 1}
-            title="YouTube Live video preview"
-            videoId={videoId}
-          />
-          {!appearanceImmersiveControl && (
-          <LiveRoomInfoPanel
-            announcements={operations.snapshot?.announcements ?? null}
-            className="studio-comments-panel"
-            liveStatus={
-              playback.status === "ended"
-                ? "ended"
-                : sessionLoading
-                ? "checking"
-                : sessionError || !session
-                  ? "unavailable"
-                  : session.status
-            }
-            onLike={
-              isSessionLive && !operations.isLoading
-                ? () => operations.sendLike().then(() => undefined)
-                : undefined
-            }
-            likeCount={operations.likeCount}
-            viewerCount={operations.snapshot?.viewerCount ?? null}
-            viewers={operations.snapshot?.viewers ?? []}
-            activitySnapshot={operations.snapshot}
-            statusMessage={null}
-            roseCount={operations.snapshot?.roseCount ?? null}
-            overlays={[
-              ...pinnedOverlays,
-
-            ]}
-            playbackLabel={getYouTubePlaybackLabel(playback.status)}
-          >
-            {operations.error && (
-              <p className="mb-2 text-sm text-red-100" role="alert">
-                {operations.error}
-              </p>
-            )}
-          <CustomerCommentsPanel
-            comments={comments}
-            customerName="Premium Collections"
-            identityLabel="Commenting as"
-            roseCount={operations.snapshot?.roseCount ?? null}
-            shareControl={
-              <LiveShareButton
-                sessionId={session?.status === "live" ? session.sessionId : null}
-                videoId={videoId}
+              ) => {
+                setPlayback(state);
+                onPlaybackStatusChange(
+                  state,
+                  playerInstanceId,
+                  sequence,
+                  reportedConnectionGeneration,
+                  readinessEpoch,
+                );
+              }}
+              placeholderMessage="Connect a YouTube Live stream to bring your broadcast into this room."
+              readinessEpoch={session?.readinessEpoch ?? 1}
+              title="YouTube Live video preview"
+              videoId={videoId}
+            />
+          ) : nativeAndroidPublisherAvailable ? (
+            <div
+              className="owner-local-camera-preview"
+              ref={nativePreviewRef}
+            >
+              {publisherStatus.status !== "publishing" && (
+                <div
+                  aria-live="polite"
+                  className="owner-local-camera-preview__state"
+                  role="status"
+                >
+                  <span aria-hidden="true" className="owner-local-camera-preview__icon">
+                    <Radio size={25} strokeWidth={1.6} />
+                  </span>
+                  <p>
+                    {publisherStatus.status === "idle"
+                      ? "Ready to publish from this Android device"
+                      : publisherStatus.status === "failed"
+                        ? "Native publisher needs attention"
+                        : publisherStatus.message}
+                  </p>
+                  <span>
+                    Camera and microphone are opened by the Android publisher
+                    only after you start a broadcast.
+                  </span>
+                </div>
+              )}
+              <div
+                aria-label="Native camera and appearance controls"
+                className="owner-local-camera-preview__controls"
+                role="group"
+              >
+                <div className="owner-local-camera-preview__control-slot owner-local-camera-preview__control-slot--switch">
+                  <button
+                    aria-label="Switch camera"
+                    className="owner-local-camera-preview__control owner-local-camera-preview__control--switch"
+                    disabled={
+                      !["connecting", "publishing", "reconnecting"].includes(
+                        publisherStatus.status,
+                      )
+                    }
+                    onClick={() =>
+                      void nativePublisher.switchCamera().catch((error: unknown) =>
+                        onSetSessionActionError?.(
+                          normalizeUserFacingError(
+                            error,
+                            "The native camera could not be switched.",
+                          ),
+                        ),
+                      )
+                    }
+                    title="Switch camera"
+                    type="button"
+                  >
+                    <Camera aria-hidden="true" size={20} />
+                  </button>
+                </div>
+                <div className="owner-local-camera-preview__control-slot owner-local-camera-preview__control-slot--appearance">
+                  <button
+                    aria-controls={`${panelGroupId}-appearance`}
+                    aria-expanded={activePanel === "appearance"}
+                    aria-label="Stream Appearance"
+                    className={`owner-local-camera-preview__control owner-local-camera-preview__control--appearance${
+                      activePanel === "appearance" ? " is-active" : ""
+                    }`}
+                    onClick={() => togglePanel("appearance")}
+                    title="Stream Appearance"
+                    type="button"
+                  >
+                    <SlidersHorizontal
+                      aria-hidden="true"
+                      size={20}
+                      strokeWidth={1.8}
+                    />
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <LocalCameraPreview
+              appearance={studioAppearance}
+              appearancePanelId={`${panelGroupId}-appearance`}
+              isAppearanceOpen={activePanel === "appearance"}
+              onOpenAppearance={() => togglePanel("appearance")}
+              showSetupControls
+            />
+          )}
+          {isLiveInterface && (
+            <LiveRoomInfoPanel
+              announcements={operations.snapshot?.announcements ?? null}
+              activitySnapshot={operations.snapshot}
+              className="studio-comments-panel"
+              liveStatus={liveStatus}
+              likeCount={operations.likeCount}
+              likeAggregationAvailable={
+                operations.snapshot?.likeAggregationAvailable ?? true
+              }
+              onLike={
+                !operations.isLoading
+                  ? () => operations.sendLike().then(() => undefined)
+                  : undefined
+              }
+              playbackLabel={getYouTubePlaybackLabel(playback.status)}
+              overlays={pinnedOverlays}
+              statusMessage={null}
+              viewerCount={operations.snapshot?.viewerCount ?? null}
+              viewers={operations.snapshot?.viewers ?? []}
+            >
+              {operations.error && (
+                <p className="mb-2 text-sm text-red-100" role="alert">
+                  {operations.error}
+                </p>
+              )}
+              <CustomerCommentsPanel
+                comments={comments}
+                customerName="Premium Collections"
+                identityLabel="Live comments"
+                roseCount={operations.snapshot?.roseCount ?? null}
+                isBusy={operations.isLoading || isSavingContent}
+                interactionDisabledMessage="Comments are read-only in the Business Owner live view."
+                onSendComment={addComment}
+                hasOlderComments={operations.hasOlderMessages}
+                isLoadingOlderComments={operations.isLoadingOlderMessages}
+                olderCommentsError={operations.olderMessagesError}
+                onLoadOlderComments={operations.loadOlderMessages}
+                previewLabel={
+                  operations.error
+                    ? "Sync unavailable"
+                    : operations.snapshot?.persistenceMode === "supabase"
+                      ? "Shared"
+                      : "Local backend"
+                }
+                reactions={reactions}
               />
-            }
-            isBusy={operations.isLoading || isSavingContent}
-            interactionDisabledMessage={
-              canShowCustomerEngagement ? null : engagementStatusMessage
-            }
-            interactionHint="Comment and react as the business owner."
-            showClaimHint={false}
-            onSendComment={addComment}
-            hasOlderComments={operations.hasOlderMessages}
-            isLoadingOlderComments={operations.isLoadingOlderMessages}
-            olderCommentsError={operations.olderMessagesError}
-            onLoadOlderComments={operations.loadOlderMessages}
-            previewLabel={
-              operations.error
-                ? "Sync unavailable"
-                : operations.snapshot?.persistenceMode === "supabase"
-                  ? "Shared"
-                  : "Local backend"
-            }
-            reactions={reactions}
-          />
-          </LiveRoomInfoPanel>
+            </LiveRoomInfoPanel>
+          )}
+          {!isSessionLive && useLegacyYouTubePreview && (
+            <p className="owner-live-studio__preview-note">
+              This is the existing YouTube playback preview, not your local camera.
+            </p>
           )}
         </section>
 
-        {!appearanceImmersiveControl && (
-        <nav
-          aria-label="Studio tools"
-          className="studio-tools-rail live-management-toolbar flex h-fit flex-col gap-2"
-        >
-          <LiveYouTubeConnectControl
-            canDisconnect={canDisconnectStream}
-            onDisconnect={onDisconnectStream}
-            token={getDemoSessionToken()}
-          />
-            <button
-              aria-controls={`${panelGroupId}-overlay`}
-              aria-expanded={activePanel === "overlay"}
-              aria-label={
-                activePanel === "overlay"
-                  ? "Close pinned live text tools"
-                  : "Pinned live text"
-              }
-              className={`live-management-toolbar__button ${
-                activePanel === "overlay" ? "is-active" : ""
-              } ${isSessionLive ? "is-ready" : ""}`}
-              data-label="Pin Text"
-              onClick={() => togglePanel("overlay")}
-              title={
-                activePanel === "overlay"
-                  ? "Close pinned live text tools"
-                  : "Pinned live text"
-              }
-              type="button"
-            >
-              {activePanel === "overlay" ? (
-                <X aria-hidden="true" size={19} />
-              ) : (
-                <Pencil aria-hidden="true" size={19} />
-              )}
-          </button>
-            <button
-              aria-controls={`${panelGroupId}-moderation`}
-              aria-expanded={activePanel === "moderation"}
-              aria-label={
-                activePanel === "moderation"
-                  ? "Close viewer moderation tools"
-                  : "Viewer moderation"
-              }
-              className={`live-management-toolbar__button ${
-                activePanel === "moderation" ? "is-active" : ""
-              } ${isSessionLive ? "is-ready" : ""}`}
-              data-label="Viewer Moderation"
-              onClick={() => togglePanel("moderation")}
-              title={
-                activePanel === "moderation"
-                  ? "Close viewer moderation tools"
-                  : "Mute or block a viewer"
-              }
-              type="button"
-            >
-              {activePanel === "moderation" ? (
-                <X aria-hidden="true" size={19} />
-              ) : (
-                <ShieldAlert aria-hidden="true" size={19} />
-              )}
-          </button>
-          <LivePowerControl
-            canStartSession={canStartSession}
-            isBusy={isUpdatingSession}
-            onTogglePlayerMute={handleTogglePlayerMute}
-            onSessionAction={onSessionAction}
-            previewPlaying={playback.status === "playing"}
-            playerMuted={playerMuted}
-            playerReady={playerReady}
-            sessionPlaybackReady={session?.playbackReady === true}
-            sessionPlaybackStatus={session?.playbackStatus ?? "unknown"}
-            sessionError={sessionError}
-            sessionLoading={sessionLoading}
-            sessionStatus={session?.status ?? null}
-          />
-          <button
-            aria-controls={`${panelGroupId}-appearance`}
-            aria-expanded={activePanel === "appearance"}
-            aria-label={
-              activePanel === "appearance"
-                ? "Close stream appearance"
-                : "Stream Appearance"
-            }
-            className={`live-management-toolbar__button ${
-              activePanel === "appearance" ? "is-active" : ""
-            } ${isSessionLive ? "is-ready" : ""}`}
-            data-label="Stream Appearance"
-            onClick={() => togglePanel("appearance")}
-            title="Enhance stream colours and clarity"
-            type="button"
+        {isLiveInterface && (
+          <div className="owner-live-studio__bottom-overlay">
+            <div className="owner-live-studio__bottom-row">
+              <nav
+                aria-label="Live controls"
+                className="owner-live-studio__settings"
+              >
+                <button
+                  aria-label="Moderation"
+                  data-tooltip="Moderation"
+                  aria-controls={`${panelGroupId}-moderation`}
+                  aria-expanded={activePanel === "moderation"}
+                  className={`owner-live-studio__setting ${
+                    activePanel === "moderation" ? "is-active" : ""
+                  }`}
+                  onClick={() => togglePanel("moderation")}
+                  title="Moderation"
+                  type="button"
+                >
+                  <ShieldAlert aria-hidden="true" size={19} />
+                </button>
+                <button
+                  aria-label="Stream Appearance"
+                  data-tooltip="Stream Appearance"
+                  aria-controls={`${panelGroupId}-appearance`}
+                  aria-expanded={activePanel === "appearance"}
+                  className={`owner-live-studio__setting ${
+                    activePanel === "appearance" ? "is-active" : ""
+                  }`}
+                  onClick={() => togglePanel("appearance")}
+                  title="Stream Appearance"
+                  type="button"
+                >
+                  <SlidersHorizontal aria-hidden="true" size={19} />
+                </button>
+                <div
+                  className="owner-live-studio__share-control"
+                  data-tooltip="Share Live"
+                  title="Share Live"
+                >
+                  <LiveShareButton
+                    sessionId={session?.sessionId ?? null}
+                    videoId={videoId}
+                  />
+                </div>
+              </nav>
+            </div>
+          </div>
+        )}
+
+        {!isSessionLive && useLegacyYouTubePreview && (
+          <nav
+            aria-label="Studio settings"
+            className="owner-live-studio__settings"
           >
-            {activePanel === "appearance" ? (
-              <X aria-hidden="true" size={19} />
-            ) : (
+            <button
+              aria-controls={`${panelGroupId}-appearance`}
+              aria-expanded={activePanel === "appearance"}
+              className={`owner-live-studio__setting ${
+                activePanel === "appearance" ? "is-active" : ""
+              }`}
+              onClick={() => togglePanel("appearance")}
+              type="button"
+            >
               <SlidersHorizontal aria-hidden="true" size={19} />
-            )}
-          </button>
-        </nav>
+              <span>Appearance</span>
+            </button>
+          </nav>
+        )}
+
+        {!isLiveInterface && (
+          <div className="owner-live-studio__action-bar">
+            <p
+              className="owner-live-studio__action-note"
+              id={`${panelGroupId}-go-live-status`}
+              role="status"
+            >
+              {startStatus}
+            </p>
+            <Button
+              aria-busy={isUpdatingSession}
+              aria-describedby={`${panelGroupId}-go-live-status`}
+              className="owner-live-studio__go-live"
+              disabled={!canGoLive}
+              onClick={() => void onSessionAction("start")}
+              type="button"
+            >
+              GO LIVE
+            </Button>
+          </div>
         )}
       </main>
-      {appearanceImmersiveControl && (
+      {isEndConfirmationOpen && (
         <div
-          className="stream-appearance-immersive pointer-events-none absolute inset-x-3 bottom-5 z-50 mx-auto max-w-lg"
-          role="dialog"
-          aria-label={
-            appearanceImmersiveControl === "saturation"
-              ? "Adjust Colour Saturation"
-              : "Adjust Stream Clarity"
-          }
+          className="owner-live-studio__confirmation-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !isUpdatingSession) {
+              setIsEndConfirmationOpen(false);
+              closeButtonRef.current?.focus();
+            }
+          }}
         >
-          <label className="pointer-events-auto grid gap-2 rounded-control bg-charcoal/75 px-4 py-3 text-white shadow-soft backdrop-blur-sm">
-            <span className="flex items-center justify-between gap-3 text-sm font-semibold">
-              <span>
-                {appearanceImmersiveControl === "saturation"
-                  ? "Colour Saturation"
-                  : "Stream Clarity"}
-              </span>
-              <span className="tabular-nums text-[#B8E65C]">
-                {appearanceImmersiveControl === "saturation"
-                  ? appearanceDraft.saturation
-                  : appearanceDraft.clarity}
-                %
-              </span>
-            </span>
-            <input
-              aria-label={
-                appearanceImmersiveControl === "saturation"
-                  ? "Colour Saturation"
-                  : "Stream Clarity"
-              }
-              autoFocus
-              className="stream-appearance-slider w-full"
-              max={appearanceImmersiveControl === "saturation" ? "200" : "150"}
-              min="50"
-              onChange={(event) => {
-                const value = Number(event.target.value);
-                updateAppearancePreview(
-                  appearanceImmersiveControl === "saturation"
-                    ? { ...appearanceDraft, saturation: value }
-                    : { ...appearanceDraft, clarity: value },
-                );
-              }}
-              onPointerDown={() => {
-                if (appearanceReturnTimer.current !== null) {
-                  window.clearTimeout(appearanceReturnTimer.current);
-                  appearanceReturnTimer.current = null;
+          <section
+            aria-labelledby={`${panelGroupId}-end-title`}
+            aria-modal="true"
+            aria-busy={isUpdatingSession}
+            className="owner-live-studio__confirmation"
+            role="dialog"
+          >
+            <h2 id={`${panelGroupId}-end-title`}>
+              Are you sure you want to end the live?
+            </h2>
+            <p>
+              Your Premium Collections live session will end and viewers will no
+              longer be able to watch it here. Native publishing will stop and
+              the app will request that the associated YouTube broadcast end.
+              If YouTube does not confirm, end it in YouTube Studio.
+            </p>
+            {sessionActionError && (
+              <p className="owner-live-studio__confirmation-error" role="alert">
+                {sessionActionError}
+              </p>
+            )}
+            <div className="owner-live-studio__confirmation-actions">
+              <Button
+                disabled={isUpdatingSession}
+                onClick={() => {
+                  setIsEndConfirmationOpen(false);
+                  closeButtonRef.current?.focus();
+                }}
+                autoFocus
+                type="button"
+                variant="secondary"
+              >
+                No, Keep Live
+              </Button>
+              <Button
+                aria-busy={isUpdatingSession}
+                className="owner-live-studio__confirm-end"
+                disabled={
+                  isUpdatingSession || sessionLoading || Boolean(sessionError)
                 }
-              }}
-              onPointerUp={() =>
-                endAppearanceAdjustment()
-              }
-              onTouchEnd={() =>
-                endAppearanceAdjustment()
-              }
-              type="range"
-              value={
-                appearanceImmersiveControl === "saturation"
-                  ? appearanceDraft.saturation
-                  : appearanceDraft.clarity
-              }
-            />
-          </label>
+                onClick={async () => {
+                  if (isUpdatingSession || sessionLoading || sessionError) {
+                    return;
+                  }
+                  if (await onSessionAction("end")) {
+                    setIsEndConfirmationOpen(false);
+                    closeButtonRef.current?.focus();
+                  }
+                }}
+                type="button"
+              >
+                {isUpdatingSession ? "Ending live…" : "Yes, End Live"}
+              </Button>
+            </div>
+          </section>
         </div>
       )}
-      {activePanel && !appearanceImmersiveControl && (
+      {activePanel && (
         <LiveControlDrawer
+          focusMode={
+            activePanel === "appearance" &&
+            focusedAppearanceControl !== null
+          }
           id={activePanelId}
           isOpen
-          onClose={() => setActivePanel(null)}
+          onClose={closeActivePanel}
+          panelClassName={
+            activePanel === "appearance"
+              ? "owner-live-studio__appearance-drawer"
+              : undefined
+          }
           title={
             activePanel === "appearance"
               ? "Stream Appearance"
-              : activePanel === "overlay"
-              ? "Text overlay"
-              : activePanel === "moderation"
-                ? "Viewer moderation"
-                : activePanel === "announcements"
-                  ? "Announcements and business information"
-                  : "Purchase claims"
+              : "Viewer moderation"
           }
         >
           {activePanel === "appearance" && (
             <StreamAppearancePanel
-              appearance={appearanceDraft}
+              appearance={studioAppearance}
+              appliesToNativeOutput={nativeAndroidPublisherAvailable}
+              className="owner-live-studio__appearance-panel"
+              compact
               editable
+              focusedControl={focusedAppearanceControl}
               isBusy={appearanceSaving}
               error={appearanceError}
+              onAdjustmentEnd={endAppearanceAdjustment}
+              onAdjustmentStart={startAppearanceAdjustment}
               onPreviewChange={updateAppearancePreview}
               onSave={saveAppearance}
               onDiscard={discardAppearance}
               onResetPreview={resetAppearancePreview}
-              onAdjustmentStart={startAppearanceAdjustment}
-              onAdjustmentEnd={endAppearanceAdjustment}
             />
           )}
-          {activePanel === "overlay" && (
-            <SessionOverlaysWorkspace
-              sessionId={session?.sessionId ?? null}
-              sessionStatus={session?.status ?? "offline"}
-              overlays={operations.snapshot?.sessionOverlays ?? []}
-              businessSettings={operations.snapshot?.businessSettings ?? null}
-              onSave={async (message, position, textSize) => {
-                await runContentAction(() =>
-                  operations.setPinnedText(message, position, textSize),
-                );
-              }}
-              isBusy={operations.isLoading || isUpdatingSession || isSavingContent}
-              error={operations.error}
-              dark
-            />
-          )}
-
           {activePanel === "moderation" && (
             <LiveViewerModerationWorkspace
               viewers={operations.snapshot?.viewers ?? []}
-              viewerCount={operations.snapshot?.viewerCount ?? null}
+              viewerCount={displayedViewerCount}
               moderation={operations.snapshot?.customerModeration ?? []}
               isBusy={operations.isLoading || isSavingContent}
               error={operations.error}
@@ -944,195 +1339,7 @@ function ConnectedLiveStudio({
               dark
             />
           )}
-
-          {activePanel === "announcements" &&
-            (operations.snapshot ? (
-              <OwnerBusinessContentPanel
-                announcements={operations.snapshot.announcements}
-                businessSettings={operations.snapshot.businessSettings}
-                isBusy={operations.isLoading || isSavingContent}
-                onSaveAnnouncement={(announcement) =>
-                  runContentAction(() =>
-                    operations.saveAnnouncement(announcement),
-                  )
-                }
-                onDeleteAnnouncement={(id) =>
-                  runContentAction(() => operations.deleteAnnouncement(id))
-                }
-                onSaveBusinessSettings={(settings) =>
-                  runContentAction(() =>
-                    operations.saveBusinessSettings(settings),
-                  )
-                }
-              />
-            ) : (
-              <p className="text-sm text-white/65" role="status">
-                {operations.error ??
-                  "Loading shared announcements and business information…"}
-              </p>
-            ))}
-
-          {activePanel === "claims" && (
-            <OwnerClaimsPanel
-              claims={operations.snapshot?.claims ?? []}
-              historyAvailable={
-                operations.snapshot?.claimStatusHistoryAvailable ?? true
-              }
-              onSave={(claim) =>
-                operations.updateClaim(claim.id, {
-                  status: claim.status,
-                  garmentLabel: claim.garmentLabel,
-                  size: claim.size,
-                  colour: claim.colour,
-                  notes: claim.notes,
-                })
-              }
-            />
-          )}
         </LiveControlDrawer>
-      )}
-    </div>
-  );
-}
-
-function OwnerClaimsPanel({
-  claims,
-  historyAvailable,
-  onSave,
-}: {
-  claims: SharedLiveClaim[];
-  historyAvailable: boolean;
-  onSave: (claim: SharedLiveClaim) => Promise<unknown>;
-}) {
-  const [drafts, setDrafts] = useState<Record<string, SharedLiveClaim>>({});
-  const [error, setError] = useState<string | null>(null);
-  const [savingClaimId, setSavingClaimId] = useState<string | null>(null);
-
-  function updateDraft(claim: SharedLiveClaim, patch: Partial<SharedLiveClaim>) {
-    setDrafts((current) => ({
-      ...current,
-      [claim.id]: { ...(current[claim.id] ?? claim), ...patch },
-    }));
-  }
-
-  async function save(claim: SharedLiveClaim) {
-    setError(null);
-    setSavingClaimId(claim.id);
-    try {
-      await onSave(drafts[claim.id] ?? claim);
-      setDrafts((current) => {
-        const next = { ...current };
-        delete next[claim.id];
-        return next;
-      });
-    } catch (requestError) {
-      setError(normalizeUserFacingError(requestError, "The claim could not be saved."));
-    } finally {
-      setSavingClaimId(null);
-    }
-  }
-
-  return (
-    <div className="grid gap-3 text-white">
-      <div>
-        <h3 className="font-heading text-sm font-semibold">W garment claims</h3>
-        <p className="mt-1 text-xs leading-5 text-white/60">
-          Claims remain available if their original comment expires.
-        </p>
-      </div>
-      {!historyAvailable && (
-        <p className="text-xs text-white/70" role="status">
-          Status history is awaiting the database follow-up migration.
-        </p>
-      )}
-      {error && <p className="text-xs text-red-100" role="alert">{error}</p>}
-      {claims.length === 0 ? (
-        <p className="text-xs text-white/60">No garment claims have been recorded.</p>
-      ) : (
-        <ul className="grid gap-3">
-          {claims.map((claim) => {
-            const draft = drafts[claim.id] ?? claim;
-            return (
-              <li className="rounded-control border border-white/10 bg-black/20 p-3" key={claim.id}>
-                <p className="text-sm font-semibold">{claim.tiktokName}</p>
-                <p className="mt-1 text-xs text-white/60">
-                  {claim.status}
-                  {claim.messageId === null
-                    ? " · original comment expired"
-                    : ""}
-                </p>
-                <select
-                  aria-label={`Claim status for ${claim.tiktokName}`}
-                  className="mt-3 min-h-9 w-full rounded-control border border-white/15 bg-charcoal px-2 text-xs text-white"
-                  onChange={(event) =>
-                    updateDraft(claim, {
-                      status: event.target.value as SharedLiveClaim["status"],
-                    })
-                  }
-                  value={draft.status}
-                >
-                  {["new", "noted", "labelled", "completed", "cancelled"].map(
-                    (status) => <option key={status} value={status}>{status}</option>,
-                  )}
-                </select>
-                <input
-                  aria-label={`Garment label for ${claim.tiktokName}`}
-                  className="mt-2 min-h-9 w-full rounded-control border border-white/15 bg-charcoal px-2 text-xs text-white placeholder:text-white/40"
-                  maxLength={120}
-                  onChange={(event) =>
-                    updateDraft(claim, { garmentLabel: event.target.value })
-                  }
-                  placeholder="Garment label"
-                  value={draft.garmentLabel}
-                />
-                <input
-                  aria-label={`Size for ${claim.tiktokName}`}
-                  className="mt-2 min-h-9 w-full rounded-control border border-white/15 bg-charcoal px-2 text-xs text-white placeholder:text-white/40"
-                  maxLength={40}
-                  onChange={(event) =>
-                    updateDraft(claim, { size: event.target.value })
-                  }
-                  placeholder="Size"
-                  value={draft.size}
-                />
-                <input
-                  aria-label={`Colour for ${claim.tiktokName}`}
-                  className="mt-2 min-h-9 w-full rounded-control border border-white/15 bg-charcoal px-2 text-xs text-white placeholder:text-white/40"
-                  maxLength={60}
-                  onChange={(event) =>
-                    updateDraft(claim, { colour: event.target.value })
-                  }
-                  placeholder="Colour"
-                  value={draft.colour}
-                />
-                <textarea
-                  aria-label={`Notes for ${claim.tiktokName}`}
-                  className="mt-2 min-h-16 w-full rounded-control border border-white/15 bg-charcoal px-2 py-2 text-xs text-white placeholder:text-white/40"
-                  maxLength={500}
-                  onChange={(event) =>
-                    updateDraft(claim, { notes: event.target.value })
-                  }
-                  placeholder="Notes"
-                  value={draft.notes}
-                />
-                <Button
-                  className="mt-2 w-full"
-                  disabled={savingClaimId === claim.id}
-                  onClick={() => void save(claim)}
-                  variant="secondary"
-                >
-                  Save claim
-                </Button>
-                {claim.statusHistory.length > 0 && (
-                  <p className="mt-2 text-[0.65rem] leading-4 text-white/50">
-                    Latest status change:{" "}
-                    {claim.statusHistory[claim.statusHistory.length - 1].toStatus}
-                  </p>
-                )}
-              </li>
-            );
-          })}
-        </ul>
       )}
     </div>
   );

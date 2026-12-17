@@ -140,12 +140,15 @@ export class LiveRoomStore {
     videoId,
     updatedByIdentity = updatedBy,
     connectionGeneration = null,
+    expectedSessionId = null,
   ) {
     if (
       typeof isLive !== "boolean" ||
       !validRoles.has(updatedBy) ||
       !isValidActorIdentity(updatedByIdentity) ||
-      (isLive && !videoIdPattern.test(videoId ?? ""))
+      (isLive && !videoIdPattern.test(videoId ?? "")) ||
+      (expectedSessionId !== null &&
+        (isLive || !sessionIdPattern.test(expectedSessionId)))
     ) {
       throw new Error("The shared live-session update is invalid.");
     }
@@ -153,6 +156,16 @@ export class LiveRoomStore {
     const operation = this.#writeQueue.then(async () => {
       const state = await this.#readState();
       const current = state.session;
+      if (
+        expectedSessionId !== null &&
+        current.sessionId !== expectedSessionId
+      ) {
+        return {
+          session: publicSession(current),
+          changed: false,
+          stale: true,
+        };
+      }
       let readiness = null;
       if (isLive) {
         if (

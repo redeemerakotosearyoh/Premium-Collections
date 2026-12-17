@@ -6,17 +6,21 @@ type LiveControlDrawerProps = {
   children: ReactNode;
   closeOnBackdrop?: boolean;
   id: string;
+  focusMode?: boolean;
   isOpen: boolean;
   onClose: () => void;
+  panelClassName?: string;
   title: string;
 };
 
 export function LiveControlDrawer({
   children,
   closeOnBackdrop = true,
+  focusMode = false,
   id,
   isOpen,
   onClose,
+  panelClassName,
   title,
 }: LiveControlDrawerProps) {
   const panelRef = useRef<HTMLElement>(null);
@@ -58,6 +62,7 @@ export function LiveControlDrawer({
         (element) =>
           element.getAttribute("tabindex") !== "-1" &&
           element.getAttribute("aria-hidden") !== "true" &&
+          getComputedStyle(element).visibility !== "hidden" &&
           element.getClientRects().length > 0,
       );
       if (focusableElements.length === 0) {
@@ -97,7 +102,11 @@ export function LiveControlDrawer({
   if (!isOpen) return null;
 
   return createPortal(
-    <div className="live-control-drawer">
+    <div
+      className={`live-control-drawer${
+        focusMode ? " live-control-drawer--focused" : ""
+      }`}
+    >
       <button
         aria-hidden="true"
         className="live-control-drawer__backdrop"
@@ -110,7 +119,9 @@ export function LiveControlDrawer({
       <section
         aria-labelledby={titleId}
         aria-modal="true"
-        className="live-control-drawer__panel"
+        className={`live-control-drawer__panel${
+          panelClassName ? ` ${panelClassName}` : ""
+        }`}
         id={id}
         ref={panelRef}
         role="dialog"

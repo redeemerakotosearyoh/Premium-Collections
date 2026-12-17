@@ -97,17 +97,17 @@ test("live reminders use the selected schedule, stable destination, and stop at 
     now: startedAt,
   });
 
-  assert.equal((await store.getDeliverySummary()).pendingDeliveries, 2);
+  assert.equal((await store.getDeliverySummary()).pendingDeliveries, 1);
   assert.deepEqual(
     await store.claimNotificationDeliveries({
       sessionId,
-      now: startedAt + 30 * 60_000 - 1,
+      now: startedAt + 5 * 60_000 - 1,
     }),
     [],
   );
 
   const sent = [];
-  const reminderTime = startedAt + 30 * 60_000;
+  const reminderTime = startedAt + 5 * 60_000;
   const reminderStore = {
     claimNotificationDeliveries(options) {
       return store.claimNotificationDeliveries({

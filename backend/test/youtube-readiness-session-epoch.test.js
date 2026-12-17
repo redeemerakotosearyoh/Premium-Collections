@@ -122,6 +122,45 @@ test("ended and previous-session players cannot authorize a later session", asyn
   });
 });
 
+test("an end request cannot close a different live-session epoch", async () => {
+  await withLiveStore(async (store, connection) => {
+    const readinessEpoch = (await store.getLiveSession()).readinessEpoch;
+    await report(store, connection, firstPlayerId, 1, readinessEpoch);
+    const started = await store.setLiveSession(
+      true,
+      "business-owner",
+      videoId,
+      ownerIdentity,
+      connection.connectionGeneration,
+    );
+
+    const staleEnd = await store.setLiveSession(
+      false,
+      "business-owner",
+      null,
+      ownerIdentity,
+      connection.connectionGeneration,
+      "00000000-0000-4000-8000-000000000099",
+    );
+    assert.equal(staleEnd.stale, true);
+    assert.equal(staleEnd.changed, false);
+    assert.equal(staleEnd.session.status, "live");
+    assert.equal(staleEnd.session.sessionId, started.session.sessionId);
+
+    const ended = await store.setLiveSession(
+      false,
+      "business-owner",
+      null,
+      ownerIdentity,
+      connection.connectionGeneration,
+      started.session.sessionId,
+    );
+    assert.equal(ended.changed, true);
+    assert.equal(ended.session.status, "offline");
+    assert.equal(ended.session.sessionId, started.session.sessionId);
+  });
+});
+
 test("same-video reconnection advances generation and rejects stale reports", async () => {
   await withLiveStore(async (store, previousConnection) => {
     const previousEpoch = (await store.getLiveSession()).readinessEpoch;

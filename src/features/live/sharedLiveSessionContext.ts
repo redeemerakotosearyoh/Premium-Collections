@@ -41,31 +41,98 @@ export type SharedLiveSession = {
 export function canCustomerRemainInLiveSession(
   session: SharedLiveSession | null,
 ): boolean {
-  if (
-    !session ||
-    session.status !== "live" ||
-    !session.sessionId ||
-    !session.videoId
-  ) {
-    return false;
-  }
-  return true;
+  return Boolean(session && session.status === "live" && session.sessionId);
 }
 
 export function canCustomerEnterLiveSession(
   session: SharedLiveSession | null,
 ): boolean {
-  return Boolean(
-    session &&
-    session.status === "live" &&
-    session.sessionId &&
-    session.videoId &&
-    session.playbackReady &&
-    ["playing", "buffering", "paused", "ready"].includes(
-      session.playbackStatus,
-    ) &&
-    session.entryVerification === "youtube-confirmed",
+  return canCustomerRemainInLiveSession(session);
+}
+
+export function isSessionSnapshotAtLeastAsCurrent(
+  candidate: SharedLiveSession,
+  current: SharedLiveSession,
+): boolean {
+  if (candidate.readinessEpoch !== current.readinessEpoch) {
+    return candidate.readinessEpoch > current.readinessEpoch;
+  }
+
+  if (candidate.sessionId === current.sessionId) {
+    if (candidate.status !== current.status) {
+      return (
+        candidate.status === "offline" &&
+        current.status === "live" &&
+        compareSessionTimestamps(candidate.endedAt, current.startedAt) >= 0
+      );
+    }
+    return (
+      compareSessionTimestamps(candidate.updatedAt, current.updatedAt) >= 0 &&
+      !(current.videoId && !candidate.videoId)
+    );
+  }
+
+  const candidateLifecycleAt =
+    candidate.status === "live"
+      ? candidate.startedAt
+      : candidate.endedAt ?? candidate.updatedAt;
+  const currentLifecycleAt =
+    current.status === "live"
+      ? current.startedAt
+      : current.endedAt ?? current.updatedAt;
+  const lifecycleOrder = compareSessionTimestamps(
+    candidateLifecycleAt,
+    currentLifecycleAt,
   );
+  if (lifecycleOrder !== 0) {
+    return lifecycleOrder > 0;
+  }
+
+  if (candidate.status === "live" && current.status === "offline") {
+    return compareSessionTimestamps(
+      candidate.startedAt,
+      current.endedAt ?? current.updatedAt,
+    ) >= 0;
+  }
+  if (candidate.status === "offline" && current.status === "live") {
+    return compareSessionTimestamps(
+      candidate.endedAt ?? candidate.updatedAt,
+      current.startedAt,
+    ) > 0;
+  }
+  return compareSessionTimestamps(candidate.updatedAt, current.updatedAt) > 0;
+}
+
+function compareSessionTimestamps(
+  left: string | null,
+  right: string | null,
+): number {
+  if (left === right) {
+    return 0;
+  }
+  if (left === null) {
+    return -1;
+  }
+  if (right === null) {
+    return 1;
+  }
+
+  const leftMilliseconds = Date.parse(left);
+  const rightMilliseconds = Date.parse(right);
+  if (leftMilliseconds !== rightMilliseconds) {
+    return leftMilliseconds < rightMilliseconds ? -1 : 1;
+  }
+
+  const leftFraction = left.match(/\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/i)?.[1] ?? "";
+  const rightFraction =
+    right.match(/\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/i)?.[1] ?? "";
+  const leftRemainder = Number(leftFraction.slice(3, 9).padEnd(6, "0"));
+  const rightRemainder = Number(rightFraction.slice(3, 9).padEnd(6, "0"));
+  return leftRemainder === rightRemainder
+    ? 0
+    : leftRemainder < rightRemainder
+      ? -1
+      : 1;
 }
 
 export type LiveSessionMutation = {
@@ -80,6 +147,10 @@ export type LiveSessionMutation = {
     subscribed?: number;
     duplicate?: boolean;
   };
+  youtubeBroadcastEnd?: {
+    status: string;
+    error?: string;
+  };
 };
 
 export type SharedLiveSessionContextValue = {
@@ -91,7 +162,10 @@ export type SharedLiveSessionContextValue = {
   startSession: (
     token: string | null,
   ) => Promise<LiveSessionMutation>;
-  endSession: (token: string | null) => Promise<LiveSessionMutation>;
+  endSession: (
+    token: string | null,
+    expectedSessionId: string | null,
+  ) => Promise<LiveSessionMutation>;
   updateAppearance: (
     appearance: Pick<StreamAppearanceSettings, "saturation" | "clarity">,
     token: string | null,

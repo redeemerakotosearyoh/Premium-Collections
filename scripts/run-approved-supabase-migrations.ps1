@@ -16,7 +16,7 @@ $sessionPoolerUser = "postgres.drqjlayhoxpmvkworyyu"
 $databaseName = "postgres"
 $sslMode = "require"
 $approvedBatch = @(
-  "20261210140000_stream_appearance.sql"
+  "20261215210000_youtube_channel_identity.sql"
 )
 $supplementalMigrations = @()
 $deferredMigrations = @(
@@ -51,12 +51,16 @@ $deferredMigrations = @(
   "20261208150000_database_control_centre.sql",
   "20261208160000_push_notification_reminders.sql",
   "20261208170000_clear_comments_on_session_end.sql",
-  "20261209110000_active_session_youtube_verification.sql"
+  "20261209110000_active_session_youtube_verification.sql",
+  "20261215120000_end_live_room_session_if_current.sql",
+  "20261215130000_five_minute_push_reminders.sql",
+  "20261215140000_youtube_oauth_broadcast_metadata.sql"
 )
 $batch = @($approvedBatch + $supplementalMigrations)
 
 $root = Split-Path -Parent $PSScriptRoot
 $localMigrationDir = Join-Path $root "supabase\migrations"
+$batchConfigurationPath = Join-Path $root "supabase\production-migration-batch.json"
 $manifestPath = Join-Path $root "supabase\production-migration-approval-manifest.json"
 $postgresVersionPath = Join-Path $root "supabase\.temp\postgres-version"
 if (Test-Path -LiteralPath $postgresVersionPath) {
@@ -575,25 +579,41 @@ if ($missingTools.Count -gt 0) {
 if (-not (Test-Path -LiteralPath $manifestPath)) {
   throw "Approval manifest is missing: $manifestPath"
 }
+if (-not (Test-Path -LiteralPath $batchConfigurationPath)) {
+  throw "Production migration batch is missing: $batchConfigurationPath"
+}
 
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+$batchConfiguration = Get-Content -LiteralPath $batchConfigurationPath -Raw | ConvertFrom-Json
 if ($manifest.projectRef -ne $projectRef) {
   throw "Approval manifest project reference does not match the configured project."
+}
+if ($batchConfiguration.projectRef -ne $projectRef) {
+  throw "Production migration batch project reference does not match the configured project."
 }
 if ($manifest.status -ne "production-authorized-pending-safety-gates") {
   throw "The production migration authorization is missing or has an unexpected status."
 }
 $manifestFiles = @($manifest.migrations | ForEach-Object { $_.file })
-if (($manifestFiles -join "|") -ne ($approvedBatch -join "|")) {
+if (($manifestFiles -join "|") -ne ($approvedBatch -join "|") -or
+    (@($batchConfiguration.migrations) -join "|") -ne ($approvedBatch -join "|")) {
   throw "Approval manifest does not contain exactly the approved migration batch."
 }
 $supplementalFiles = @($manifest.supplementalMigrations | ForEach-Object { $_.file })
-if (($supplementalFiles -join "|") -ne ($supplementalMigrations -join "|")) {
+if (($supplementalFiles -join "|") -ne ($supplementalMigrations -join "|") -or
+    (@($batchConfiguration.supplementalRequiredMigrations) -join "|") -ne ($supplementalMigrations -join "|")) {
   throw "Approval manifest does not contain exactly the required supplemental migrations."
+}
+$manifestCandidateFiles = @($manifest.candidateMigrations | ForEach-Object { $_.file })
+if (($manifestCandidateFiles -join "|") -ne (@($batchConfiguration.candidateMigrations) -join "|")) {
+  throw "Production migration batch candidates do not match the approval manifest."
 }
 $manifestDeferredFiles = @($manifest.deferredMigrations | ForEach-Object { $_.file })
 if (($manifestDeferredFiles -join "|") -ne ($deferredMigrations -join "|")) {
   throw "Approval manifest does not contain exactly the explicitly deferred migrations."
+}
+if (@($manifestCandidateFiles | Where-Object { $manifestDeferredFiles -notcontains $_ }).Count -gt 0) {
+  throw "Every unapproved candidate migration must also be explicitly deferred."
 }
 
 $localFiles = @(
@@ -603,6 +623,26 @@ $localFiles = @(
 )
 if ($CandidatePreflight) {
   $batch = @($localFiles | ForEach-Object { $_.Name })
+}
+
+$candidateChecksums = @()
+foreach ($candidate in $manifest.candidateMigrations) {
+  if ($candidate.approvalStatus -ne "not-authorized") {
+    throw "Candidate migration is not explicitly marked as unauthorized: $($candidate.file)"
+  }
+  $candidatePath = Join-Path $localMigrationDir $candidate.file
+  if (-not (Test-Path -LiteralPath $candidatePath)) {
+    throw "Candidate migration file is missing: $($candidate.file)"
+  }
+  $candidateHash = (Get-FileHash -LiteralPath $candidatePath -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($candidateHash -ne $candidate.sha256) {
+    throw "SHA-256 mismatch for unapproved candidate migration: $($candidate.file)"
+  }
+  $candidateChecksums += [pscustomobject]@{
+    file = $candidate.file
+    sha256 = $candidateHash
+    approvalStatus = $candidate.approvalStatus
+  }
 }
 
 $migrationChecksums = @()
@@ -688,6 +728,8 @@ $report = [ordered]@{
   }
   migrationDependencies = [ordered]@{ status = "not_checked" }
   migrationChecksums = $migrationChecksums
+  candidateMigrationChecksums = $candidateChecksums
+  approvedAlreadyAppliedVersions = @()
   backup = [ordered]@{ status = "not_created" }
   productionSchemaVerification = [ordered]@{ status = "not_run" }
   isolatedDryRun = [ordered]@{ status = "not_run" }
@@ -786,15 +828,15 @@ try {
     $report.batchSelection = "all_local_migrations; remote-pending selection after fresh history; unapproved read-only candidate"
   } elseif ($paginationRpcVerified) {
     $batch = $approvedBatch
-    $expectedPendingVersions = $approvedVersions
+    $expectedPendingVersions = @()
     $satisfiedSupplementalVersions = $supplementalVersions
-    $report.batchSelection = "two_approved_migrations_only; secure_pagination_rpc_present"
+    $report.batchSelection = "approved_batch_pending_subset; secure_pagination_rpc_present"
   } else {
     if ($supplementalMigrations.Count -eq 0) {
       throw "The secure pagination RPC is missing and its migration is not authorized in this batch."
     }
     $batch = @($approvedBatch + $supplementalMigrations)
-    $expectedPendingVersions = @($approvedVersions + $supplementalVersions | Sort-Object -Unique)
+    $expectedPendingVersions = @()
     $satisfiedSupplementalVersions = @()
     $report.batchSelection = "approved_migrations_plus_required_pagination_repair"
   }
@@ -851,6 +893,22 @@ try {
       migrationVersions = $expectedPendingVersions
     }
   } else {
+    $authorizedVersions = @($approvedVersions + $supplementalVersions | Sort-Object -Unique)
+    $expectedPendingVersions = @(
+      $authorizedVersions |
+        Where-Object {
+          $remotePending -contains $_ -and
+          $satisfiedSupplementalVersions -notcontains $_
+        } |
+        Sort-Object
+    )
+    $approvedAlreadyAppliedVersions = @(
+      $approvedVersions |
+        Where-Object { $remoteVersions -contains $_ } |
+        Sort-Object
+    )
+    $report.expectedPendingVersions = $expectedPendingVersions
+    $report.approvedAlreadyAppliedVersions = $approvedAlreadyAppliedVersions
     $deferredPending = @(
       $remotePending | Where-Object { $deferredVersions -contains $_ }
     )
@@ -884,14 +942,7 @@ try {
   Save-PreflightReport
 
   $requiredExistingRelations = @(
-    "public.live_session_history",
-    "public.live_messages",
-    "public.live_claims",
-    "public.audit_logs",
-    "public.push_subscriptions",
-    "public.push_session_notifications",
-    "public.push_notification_runs",
-    "public.push_notification_deliveries"
+    "public.youtube_oauth_broadcast_accounts"
   )
   $dependencyValues = ($requiredExistingRelations | ForEach-Object { "('$_')" }) -join ","
   $dependencySql = "SELECT relation_name || '|' || CASE WHEN to_regclass(relation_name) IS NULL THEN 'missing' ELSE 'present' END FROM (VALUES $dependencyValues) AS required(relation_name) ORDER BY relation_name;"
@@ -1026,9 +1077,7 @@ try {
   Save-PreflightReport
 
   $expectedMissingTables = @()
-  $expectedMissingRpcs = @(
-    "claim_push_notification_deliveries_with_reminders"
-  )
+  $expectedMissingRpcs = @()
   $missingSchemaTables = @($report.productionSchemaVerification.missingTables)
   $missingSchemaRpcs = @($report.productionSchemaVerification.missingRpcs)
   $report.schemaVerificationGaps = [ordered]@{
@@ -1045,6 +1094,7 @@ try {
   }
   Save-PreflightReport
 
+  $script:currentExecutionStage = "remote_migration_scope_verification"
   if ($unexpectedPending.Count -gt 0 -or $expectedNotPending.Count -gt 0 -or $remoteOnly.Count -gt 0) {
     throw "Remote migration history does not match the exact approved and explicitly deferred migration scope. See $reportPath. Isolated dry run stopped."
   }
@@ -1056,7 +1106,10 @@ try {
     Set-Content -LiteralPath $stub -Value "-- Remote migration $version is already applied; this stub executes no SQL." -Encoding utf8
   }
   foreach ($fileName in $batch) {
-    Copy-Item -LiteralPath (Join-Path $localMigrationDir $fileName) -Destination (Join-Path $isolatedMigrationDir $fileName)
+    $version = $fileName.Substring(0, 14)
+    if ($expectedPendingVersions -contains $version) {
+      Copy-Item -LiteralPath (Join-Path $localMigrationDir $fileName) -Destination (Join-Path $isolatedMigrationDir $fileName)
+    }
   }
 
   $script:currentExecutionStage = "isolated_cli_migration_history"
@@ -1094,6 +1147,7 @@ try {
   }
 
   if ($ApplyApprovedMigrations) {
+    $script:currentExecutionStage = "production_apply_preconditions"
     $applyBlockers = @()
     if ($report.backup.status -ne "created_and_structure_checked") {
       $applyBlockers += "A verified production backup is unavailable."

@@ -30,7 +30,6 @@ type BusinessOwnerLoginPageProps = {
   notice?: string;
   onAuthenticated?: (loadingDeadline: number) => void | Promise<void>;
   onBack: () => void;
-  onNavigate: (path: string) => void;
 };
 
 export function BusinessOwnerLoginPage({
@@ -347,8 +346,8 @@ export function BusinessOwnerLoginPage({
               />
               <span>
                 Business access is separate from the customer experience.
-                This temporary local demo sign-in is for development only; it
-                is not production authentication.
+                Use the business-owner credentials configured for this
+                application. Local demo credentials are for development only.
               </span>
             </p>
           </section>

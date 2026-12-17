@@ -65,7 +65,7 @@ test("verified buffering remains in the active live room", () => {
       ...session,
       entryVerification: null,
     }),
-    false,
+    true,
   );
   assert.equal(
     canCustomerEnterLiveSession({

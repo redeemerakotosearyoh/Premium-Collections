@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { UserRound, X } from "lucide-react";
+import { UsersRound, X } from "lucide-react";
 import type { SharedLiveViewer } from "../../live/useSharedLiveOperations";
 
 export type LiveAudienceMember = {
@@ -19,6 +19,7 @@ type LiveAudiencePanelProps = {
   audience?: LiveAudienceData | null;
   viewerCount?: number | null;
   viewers?: readonly SharedLiveViewer[];
+  likeAggregationAvailable?: boolean;
   showViewerSlot?: boolean;
 };
 
@@ -26,6 +27,7 @@ export function LiveAudiencePanel({
   audience = null,
   viewerCount: activeViewerCount = null,
   viewers = [],
+  likeAggregationAvailable = true,
   showViewerSlot = false,
 }: LiveAudiencePanelProps) {
   const [isViewerListRequestedOpen, setIsViewerListRequestedOpen] =
@@ -74,9 +76,13 @@ export function LiveAudiencePanel({
             aria-controls={viewerCount === null ? undefined : viewerDialogId}
             aria-expanded={isViewerListOpen}
             aria-haspopup={viewerCount === null ? undefined : "dialog"}
-            aria-label={viewerCount === null
-              ? "Viewer count is not available yet"
-              : `View ${viewerCount} current viewers and reaction ranking`}
+            aria-label={
+              !likeAggregationAvailable
+                ? "Live viewer count and like ranking are temporarily unavailable"
+                : viewerCount === null
+                  ? "Viewer count is not available yet"
+                  : `View ${viewerCount} current viewers and reaction ranking`
+            }
             className="live-audience-viewers inline-flex min-h-8 items-center gap-1.5 rounded-pill px-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
             onClick={() => {
               if (viewerCount !== null) {
@@ -86,7 +92,7 @@ export function LiveAudiencePanel({
             ref={triggerRef}
             type="button"
           >
-            <UserRound aria-hidden="true" size={16} />
+            <UsersRound aria-hidden="true" size={17} strokeWidth={2} />
             <span className="live-audience-viewer-number">
               {viewerCount === null ? "—" : viewerCount.toLocaleString()}
             </span>

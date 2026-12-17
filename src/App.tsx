@@ -46,14 +46,11 @@ import { usePwaInstall } from "./features/pwa/usePwaInstall";
 import { useSharedYouTubeConnection } from "./features/live/useSharedYouTubeConnection";
 import { useSharedLiveSession } from "./features/live/useSharedLiveSession";
 import {
-  getCustomerAutoEntrySessionId,
+  getCustomerSessionEntryState,
   getCustomerNotificationTarget,
   isCustomerNotificationTargetStale,
 } from "./features/live/customerAutoEntry";
-import {
-  canCustomerEnterLiveSession,
-  canCustomerRemainInLiveSession,
-} from "./features/live/sharedLiveSessionContext";
+import { canCustomerEnterLiveSession } from "./features/live/sharedLiveSessionContext";
 
 const BusinessOwnerLoginPage = lazy(() =>
   import("./features/business/BusinessOwnerLoginPage").then((module) => ({
@@ -122,6 +119,10 @@ export default function App() {
   const [isSearchingForLive, setIsSearchingForLive] = useState(false);
   const [joinedLiveSessionId, setJoinedLiveSessionId] = useState<string | null>(
     null,
+  );
+  const leaveCustomerLiveRoom = useCallback(
+    () => setJoinedLiveSessionId(null),
+    [],
   );
   const [pathname, setPathname] = useState(() => window.location.pathname);
   const [routeSearch, setRouteSearch] = useState(() => window.location.search);
@@ -208,13 +209,11 @@ export default function App() {
       setLiveAdminRole(role);
       setLiveAdminSessionReady(false);
       let connection: Awaited<ReturnType<typeof refreshSharedYouTube>> = null;
-      let initialized = false;
       const initialization = Promise.all([
         refreshSharedYouTube(),
         refreshLiveSession(),
       ]).then(([nextConnection]) => {
         connection = nextConnection;
-        initialized = true;
       });
       if (loadingDeadline === undefined) {
         await initialization;
@@ -242,9 +241,13 @@ export default function App() {
               ? "/live/connect?role=developer"
               : "/live/connect?role=business-owner"
             : destinationMode === "room"
-              ? "/live/room"
-              : !initialized && role === "business-owner"
-                ? "/live/connect"
+              ? role === "business-owner" &&
+                new URLSearchParams(window.location.search).get("preview") ===
+                  "youtube"
+                ? "/live/room?preview=youtube"
+                : "/live/room"
+              : role === "business-owner"
+                ? "/live/room"
                 : getAdminLiveDestination(connection, null);
       setConnectNavigationPending(
         new URL(destination, window.location.origin).pathname ===
@@ -427,7 +430,9 @@ export default function App() {
   const isDeveloperRoute =
     isDeveloperLogin || isDeveloperRoot || isDeveloperDashboardRoute;
   const isCustomerRoute =
-    !isBusinessRoute && !isDeveloperRoute && !isAdminLiveRoute;
+    !isBusinessRoute &&
+    !isDeveloperRoute &&
+    !isAdminLiveRoute;
   const customerNotificationTarget = useMemo(
     () => getCustomerNotificationTarget(pathname, routeSearch),
     [pathname, routeSearch],
@@ -440,36 +445,30 @@ export default function App() {
       (pathname === "/" &&
         (!savedCustomerEntry.ok || !savedCustomerEntry.details)));
   const currentLiveSession = liveSession.session;
-  const activeSessionUsesConnectedVideo =
-    canCustomerEnterLiveSession(currentLiveSession);
-  const isCustomerWaitingForVideo = Boolean(
-    currentLiveSession?.status === "live" &&
-      !activeSessionUsesConnectedVideo,
-  );
-  const currentSessionCanRemainVisible = canCustomerRemainInLiveSession(
-    currentLiveSession,
-  );
-  const visibleCustomerLiveSessionId =
-    !liveSession.isLoading &&
-    !liveSession.error &&
-    currentSessionCanRemainVisible
-      ? currentLiveSession?.sessionId ?? null
+  const customerSessionEntryState = getCustomerSessionEntryState({
+    session: currentLiveSession,
+    joinedSessionId: joinedLiveSessionId,
+    customerId: customerIdentity?.customerId ?? null,
+    isCustomerRoute,
+    shouldShowInstallLanding,
+    isEditingCustomerName,
+    sessionIsLoading: liveSession.isLoading,
+    sessionError: liveSession.error,
+  });
+  const customerHasActiveSession = customerSessionEntryState.status === "joined";
+  const customerSessionHasEnded = customerSessionEntryState.status === "ended";
+  const customerIsInLiveRoom =
+    customerHasActiveSession || customerSessionHasEnded;
+  const customerInvitationSessionId =
+    customerSessionEntryState.status === "available"
+      ? customerSessionEntryState.sessionId
       : null;
-  const customerHasActiveSession = Boolean(
-    customerIdentity?.customerId &&
-      joinedLiveSessionId &&
-      visibleCustomerLiveSessionId === joinedLiveSessionId,
-  );
   const isCustomerWaitingForLive = Boolean(
-    isCustomerRoute &&
-      !shouldShowInstallLanding &&
-      customerIdentity?.customerId &&
-      !isEditingCustomerName &&
-      !customerHasActiveSession,
+    isCustomerRoute && !shouldShowInstallLanding,
   );
   const browserThemeColor = shouldShowInstallLanding
     ? "#e4b721"
-    : customerHasActiveSession || isAdminLiveRoomRoute
+    : customerIsInLiveRoom || isAdminLiveRoomRoute
       ? "#050505"
       : "#fafaf9";
   const customerNotificationIsStale = isCustomerNotificationTargetStale(
@@ -478,17 +477,6 @@ export default function App() {
     liveSession.isLoading,
     liveSession.error,
   );
-  const customerInvitationSessionId = getCustomerAutoEntrySessionId({
-    session: currentLiveSession,
-    notificationTarget: customerNotificationTarget,
-    customerId: customerIdentity?.customerId ?? null,
-    isCustomerRoute,
-    shouldShowInstallLanding,
-    isEditingCustomerName,
-    sessionIsLoading: liveSession.isLoading,
-    sessionError: liveSession.error,
-  });
-
   useEffect(() => {
     const themeColor = document.querySelector<HTMLMetaElement>(
       'meta[name="theme-color"]',
@@ -568,9 +556,9 @@ export default function App() {
   }, [isCustomerRoute, savedCustomerEntry, shouldShowInstallLanding]);
 
   useEffect(() => {
-    setPwaUpdateDeferred("customer-live-room", customerHasActiveSession);
+    setPwaUpdateDeferred("customer-live-room", customerIsInLiveRoom);
     return () => setPwaUpdateDeferred("customer-live-room", false);
-  }, [customerHasActiveSession]);
+  }, [customerIsInLiveRoom]);
 
   useEffect(() => {
     setCustomerWaitingForLive(isCustomerWaitingForLive);
@@ -587,10 +575,14 @@ export default function App() {
 
   const handleBusinessAuthenticated = useCallback(async (loadingDeadline: number) => {
     setLoginNotice(null);
-    await routeAdminToLive("business-owner", "dashboard", loadingDeadline);
+    await routeAdminToLive("business-owner", "room", loadingDeadline);
   }, [routeAdminToLive]);
 
   useEffect(() => {
+    if (pathname === "/customer/live-preview") {
+      window.location.replace("/");
+      return;
+    }
     if (
       isBusinessRoute &&
       !isBusinessLogin &&
@@ -598,7 +590,12 @@ export default function App() {
     ) {
       window.location.replace("/business/login");
     }
-  }, [isBusinessDashboardRoute, isBusinessLogin, isBusinessRoute]);
+  }, [
+    isBusinessDashboardRoute,
+    isBusinessLogin,
+    isBusinessRoute,
+    pathname,
+  ]);
 
   useEffect(() => {
     if (!isBusinessDashboardRoute) {
@@ -615,7 +612,7 @@ export default function App() {
         }
 
         if (isValid) {
-          await routeAdminToLive("business-owner", "connect");
+          await routeAdminToLive("business-owner", "room");
           return;
         }
 
@@ -826,7 +823,6 @@ export default function App() {
         notice={loginNotice ?? undefined}
         onAuthenticated={handleBusinessAuthenticated}
         onBack={() => handleBack("/")}
-        onNavigate={navigate}
       />
     );
   }
@@ -865,6 +861,7 @@ export default function App() {
     if (isLiveConnectRoute) {
       return (
         <LiveConnectionPage
+          dashboardRole={liveAdminRole}
           token={
             liveAdminRole === "business-owner"
               ? getDemoSessionToken()
@@ -884,9 +881,14 @@ export default function App() {
           onConnectFlowSettled={() => {
             setConnectNavigationPending(false);
           }}
-          onConnected={() => {
+          onConnected={(videoId) => {
             setConnectNavigationPending(false);
-            navigate("/live/room", true);
+            navigate(
+              liveAdminRole === "business-owner" && videoId
+                ? "/live/room?preview=youtube"
+                : "/live/room",
+              true,
+            );
           }}
         />
       );
@@ -975,41 +977,37 @@ export default function App() {
   }
 
   const customerInterface =
-    customerIdentity?.customerId && customerHasActiveSession ? (
+    customerIdentity?.customerId && customerIsInLiveRoom ? (
     <CustomerLiveRoom
       customer={customerIdentity.details}
       customerId={customerIdentity.customerId}
-      onExit={() => {
-        setJoinedLiveSessionId(null);
-      }}
+      onExit={leaveCustomerLiveRoom}
       onNavigate={navigate}
       showBackButton={!pwa.isStandalone}
-      videoId={currentLiveSession?.videoId ?? null}
+      sessionEnded={customerSessionHasEnded}
+      videoId={
+        customerSessionHasEnded ? null : currentLiveSession?.videoId ?? null
+      }
     />
   ) : customerIdentity?.customerId && !isEditingCustomerName ? (
     <CustomerSessionHome
       customer={customerIdentity.details}
-      isLiveVideoUnavailable={isCustomerWaitingForVideo}
       isLiveInvitationReady={Boolean(customerInvitationSessionId)}
       notificationNotice={
         customerNotificationIsStale
-          ? "This live invitation is no longer current. Stay here to see when the next session is ready."
-          : liveSession.error
+          ? customerInvitationSessionId
+            ? "This invitation was for an earlier session. Join the current live below."
+            : "This live invitation is no longer current. Stay here to see when the next session is ready."
+          : customerSessionEntryState.status === "reconnecting"
+            ? liveSession.error
+            : null
       }
       waitingState={
-        liveSession.error ||
-        currentLiveSession?.playbackStatus === "error" ||
-        currentLiveSession?.playbackStatus === "unavailable" ||
-        currentLiveSession?.playbackStatus === "ended"
-          ? "reconnecting"
-          : isCustomerWaitingForVideo
-            ? "connecting"
-            : liveSession.isLoading
-              ? "searching"
-              : currentLiveSession?.status === "offline" &&
-                  currentLiveSession.endedAt
-                ? "ended"
-                : "searching"
+        customerSessionEntryState.status === "checking"
+          ? "checking"
+          : customerSessionEntryState.status === "reconnecting"
+            ? "reconnecting"
+            : "offline"
       }
       onRetryLive={() => {
         void refreshLiveSession();
@@ -1045,7 +1043,6 @@ export default function App() {
       focusNameInput={Boolean(
         customerIdentity?.customerId && isEditingCustomerName,
       )}
-      isLiveVideoUnavailable={isCustomerWaitingForVideo}
       notice={customerIdentityNotice}
       onContinue={handleCustomerContinue}
       onBack={() => {

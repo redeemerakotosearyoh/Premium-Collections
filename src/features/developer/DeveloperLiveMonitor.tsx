@@ -282,7 +282,7 @@ export function DeveloperLiveMonitor({
       if (action === "start") {
         await session.startSession(token);
       } else {
-        await session.endSession(token);
+        await session.endSession(token, session.session?.sessionId ?? null);
       }
     }).then(() => undefined);
   }
@@ -922,6 +922,9 @@ function DeveloperLiveStudioWorkspace({
             : undefined
         }
         likeCount={likeCount}
+        likeAggregationAvailable={
+          operations.snapshot?.likeAggregationAvailable ?? true
+        }
         roseCount={operations.snapshot?.roseCount ?? null}
         viewerCount={operations.snapshot?.viewerCount ?? null}
         viewers={operations.snapshot?.viewers ?? []}
@@ -956,7 +959,6 @@ function DeveloperLiveStudioWorkspace({
               canEngage ? null : interactionDisabledMessage
             }
             interactionHint="Engage with viewers using comments and reactions."
-            showClaimHint={false}
             onSendComment={async (message) => {
               await onSendComment(message);
               return true;

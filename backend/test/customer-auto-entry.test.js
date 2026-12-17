@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   getCustomerAutoEntrySessionId,
   getCustomerNotificationTarget,
+  getCustomerSessionEntryState,
   isCustomerNotificationTargetStale,
 } from "../../src/features/live/customerAutoEntry.ts";
 import {
@@ -10,6 +11,7 @@ import {
   canConfirmLiveStartFromPreview,
   isVerifiedLiveConnection,
 } from "../../src/features/live/sharedYouTubeConnectionContext.ts";
+import { isSessionSnapshotAtLeastAsCurrent } from "../../src/features/live/sharedLiveSessionContext.ts";
 
 const session = {
   sessionId: "session-current",
@@ -38,34 +40,53 @@ function getEntryId(overrides = {}) {
   });
 }
 
-test("notification links auto-enter only the matching verified session and video", () => {
+test("notification links resolve the current app session without a video ID", () => {
   const target = getCustomerNotificationTarget(
-    "/live/abcDEF_1234",
+    "/live",
     "?sessionId=session-current",
   );
 
   assert.deepEqual(target, {
     sessionId: "session-current",
-    videoId: "abcDEF_1234",
+    videoId: null,
     invalid: false,
   });
   assert.equal(getEntryId({ notificationTarget: target }), "session-current");
 });
 
-test("customers auto-enter from the authoritative backend session when playback is verified", () => {
+test("the active app session admits viewers regardless of YouTube readiness", () => {
   assert.equal(getEntryId(), "session-current");
   assert.equal(getEntryId({ customerId: null }), null);
   assert.equal(
     getEntryId({
       session: { ...session, playbackStatus: "checking", playbackReady: false },
     }),
-    null,
+    "session-current",
   );
   assert.equal(
     getEntryId({
       session: { ...session, entryVerification: null, playbackReady: false },
     }),
-    null,
+    "session-current",
+  );
+  assert.equal(
+    getEntryId({
+      session: {
+        ...session,
+        videoId: null,
+        playbackStatus: "error",
+        playbackReady: false,
+        entryVerification: null,
+      },
+    }),
+    "session-current",
+  );
+  assert.equal(
+    getEntryId({
+      session: { ...session, playbackStatus: "ended", playbackReady: false },
+      sessionError: "The player is unavailable.",
+    }),
+    "session-current",
   );
 });
 
@@ -122,13 +143,13 @@ test("the canonical stable room link resolves a future active session", () => {
   assert.equal(isCustomerNotificationTargetStale(target, null, false, null), false);
 });
 
-test("notification links cannot auto-enter a different session or broadcast", () => {
+test("an older notification does not hide a newer active app session", () => {
   const target = getCustomerNotificationTarget(
     "/live/abcDEF_1234",
     "?sessionId=session-old",
   );
 
-  assert.equal(getEntryId({ notificationTarget: target }), null);
+  assert.equal(getEntryId({ notificationTarget: target }), "session-current");
   assert.equal(
     getEntryId({
       notificationTarget: {
@@ -137,7 +158,7 @@ test("notification links cannot auto-enter a different session or broadcast", ()
         invalid: false,
       },
     }),
-    null,
+    "session-current",
   );
   assert.equal(
     isCustomerNotificationTargetStale(
@@ -154,7 +175,7 @@ test("notification links cannot auto-enter a different session or broadcast", ()
   );
 });
 
-test("invalid and ended notification targets stay in the waiting flow", () => {
+test("invalid and ended notification targets do not block active-session discovery", () => {
   const invalidTarget = getCustomerNotificationTarget(
     "/live/not-a-video-id",
     "?sessionId=session-current",
@@ -162,7 +183,10 @@ test("invalid and ended notification targets stay in the waiting flow", () => {
   const endedSession = { ...session, status: "offline" };
 
   assert.equal(invalidTarget.invalid, true);
-  assert.equal(getEntryId({ notificationTarget: invalidTarget }), null);
+  assert.equal(
+    getEntryId({ notificationTarget: invalidTarget }),
+    "session-current",
+  );
   assert.equal(
     isCustomerNotificationTargetStale(
       invalidTarget,
@@ -191,7 +215,7 @@ test("notification target parsing ignores ordinary and admin routes", () => {
   );
 });
 
-test("notification target does not weaken verified playback readiness", () => {
+test("notification targets never gate session admission on playback readiness", () => {
   assert.equal(
     getEntryId({
       notificationTarget: {
@@ -201,11 +225,109 @@ test("notification target does not weaken verified playback readiness", () => {
       },
       session: { ...session, playbackReady: false },
     }),
-    null,
+    session.sessionId,
   );
   assert.equal(
     getEntryId({ session: { ...session, isPaused: true } }),
     session.sessionId,
+  );
+});
+
+test("customer entry states retain session, playback, and leave/rejoin independently", () => {
+  const options = {
+    session: {
+      ...session,
+      videoId: null,
+      playbackReady: false,
+      playbackStatus: "buffering",
+      entryVerification: null,
+    },
+    customerId: "customer-1",
+    isCustomerRoute: true,
+    shouldShowInstallLanding: false,
+    isEditingCustomerName: false,
+    sessionIsLoading: false,
+    sessionError: null,
+  };
+
+  assert.deepEqual(getCustomerSessionEntryState({
+    ...options,
+    joinedSessionId: null,
+  }), { status: "available", sessionId: "session-current" });
+  assert.deepEqual(getCustomerSessionEntryState({
+    ...options,
+    joinedSessionId: "session-current",
+    sessionError: "A playback check failed.",
+  }), { status: "joined", sessionId: "session-current" });
+  assert.deepEqual(getCustomerSessionEntryState({
+    ...options,
+    joinedSessionId: null,
+  }), { status: "available", sessionId: "session-current" });
+  assert.deepEqual(getCustomerSessionEntryState({
+    ...options,
+    session: {
+      ...options.session,
+      status: "offline",
+      endedAt: "2026-01-01T01:00:00.000Z",
+    },
+    joinedSessionId: "session-current",
+  }), { status: "ended", sessionId: "session-current" });
+  assert.deepEqual(getCustomerSessionEntryState({
+    ...options,
+    session: { ...options.session, status: "offline", endedAt: null },
+    joinedSessionId: null,
+  }), { status: "offline" });
+  assert.deepEqual(getCustomerSessionEntryState({
+    ...options,
+    session: null,
+    joinedSessionId: null,
+    sessionIsLoading: true,
+  }), { status: "checking" });
+  assert.deepEqual(getCustomerSessionEntryState({
+    ...options,
+    session: null,
+    joinedSessionId: null,
+    sessionError: "The status request failed.",
+  }), { status: "reconnecting" });
+});
+
+test("stale session snapshots cannot replace a newer live session", () => {
+  const ended = {
+    ...session,
+    sessionId: "session-ended",
+    status: "offline",
+    readinessEpoch: 2,
+    endedAt: "2026-01-01T01:00:00.123400Z",
+    updatedAt: "2026-01-01T01:00:00.123400Z",
+  };
+  const nextLive = {
+    ...session,
+    sessionId: "session-next",
+    readinessEpoch: 2,
+    startedAt: "2026-01-01T01:00:00.123500Z",
+    updatedAt: "2026-01-01T01:00:00.123500Z",
+  };
+
+  assert.equal(isSessionSnapshotAtLeastAsCurrent(nextLive, ended), true);
+  assert.equal(isSessionSnapshotAtLeastAsCurrent(ended, nextLive), false);
+  assert.equal(
+    isSessionSnapshotAtLeastAsCurrent(
+      { ...session, readinessEpoch: 1 },
+      nextLive,
+    ),
+    false,
+  );
+  assert.equal(
+    isSessionSnapshotAtLeastAsCurrent(
+      {
+        ...nextLive,
+        status: "offline",
+        sessionId: "session-ended",
+        endedAt: "2026-01-01T01:00:00.123450Z",
+      },
+      nextLive,
+    ),
+    false,
   );
 });
 

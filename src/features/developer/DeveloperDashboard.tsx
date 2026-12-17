@@ -735,6 +735,7 @@ function AppManagementWorkspace({
 }) {
   return (
     <div className="grid gap-4">
+      <YouTubeAccountWorkspace />
       <DatabaseControlCentreWorkspace />
       <DeveloperAccessWorkspace sessionExpiresAt={sessionExpiresAt} />
       <Card>
@@ -770,6 +771,368 @@ function AppManagementWorkspace({
     </div>
   );
 }
+
+function YouTubeAccountWorkspace() {
+  const [status, setStatus] = useState<{
+    configured: boolean;
+    authorized: boolean;
+    authorizationPresent: boolean;
+    connected: boolean;
+    connectionStatus: string;
+    errorCode?: string | null;
+    storageMode?: string;
+    connectedAt?: string | null;
+    channel?: YouTubeChannelIdentity | null;
+    availableChannels?: YouTubeChannelIdentity[];
+  } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [callbackNotice, setCallbackNotice] = useState<string | null>(() => {
+    const result = new URLSearchParams(window.location.search).get("youtube_oauth");
+    return result
+      ? youtubeOAuthCallbackMessages[result] ??
+          "YouTube authorization returned an unexpected result. Review the connection status and try again."
+      : null;
+  });
+  const [isBusy, setIsBusy] = useState(false);
+
+  useEffect(() => {
+    if (!new URLSearchParams(window.location.search).has("youtube_oauth")) {
+      return;
+    }
+    window.history.replaceState(
+      null,
+      "",
+      `${window.location.pathname}${window.location.hash}`,
+    );
+  }, []);
+
+  const refresh = useCallback(async () => {
+    const token = getDeveloperSessionToken();
+    if (!token) {
+      setError("Sign in to the Developer dashboard to manage YouTube.");
+      return;
+    }
+    try {
+      const response = await fetch("/api/youtube/oauth/status", {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: "no-store",
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        throw new Error(payload.error ?? "YouTube connection status is unavailable.");
+      }
+      setStatus(payload);
+      setError(null);
+    } catch (requestError) {
+      setError(
+        normalizeUserFacingError(
+          requestError,
+          "YouTube connection status is unavailable.",
+        ),
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void refresh();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [refresh]);
+
+  async function authorize() {
+    const token = getDeveloperSessionToken();
+    if (!token) {
+      setError("Sign in to the Developer dashboard to manage YouTube.");
+      return;
+    }
+    setIsBusy(true);
+    setError(null);
+    try {
+      const response = await fetch("/api/youtube/oauth/authorize", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const payload = await response.json();
+      if (!response.ok || typeof payload.authorizationUrl !== "string") {
+        throw new Error(payload.error ?? "YouTube authorization could not start.");
+      }
+      window.location.assign(payload.authorizationUrl);
+    } catch (requestError) {
+      setError(
+        normalizeUserFacingError(
+          requestError,
+          "YouTube authorization could not start.",
+        ),
+      );
+      setIsBusy(false);
+    }
+  }
+
+  async function disconnect() {
+    const token = getDeveloperSessionToken();
+    if (!token) {
+      setError("Sign in to the Developer dashboard to manage YouTube.");
+      return;
+    }
+    setIsBusy(true);
+    setError(null);
+    try {
+      const response = await fetch("/api/youtube/oauth/disconnect", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        throw new Error(payload.error ?? "YouTube could not be disconnected.");
+      }
+      await refresh();
+      setCallbackNotice(
+        payload.revocationConfirmed === false
+          ? "The Premium Collections connection was removed, but Google did not confirm token revocation. Review connected apps in your Google Account if you want to revoke access there too."
+          : null,
+      );
+    } catch (requestError) {
+      setError(
+        normalizeUserFacingError(
+          requestError,
+          "YouTube could not be disconnected.",
+        ),
+      );
+    } finally {
+      setIsBusy(false);
+    }
+  }
+
+  async function selectChannel(channelId: string) {
+    const token = getDeveloperSessionToken();
+    if (!token) {
+      setError("Sign in to the Developer dashboard to manage YouTube.");
+      return;
+    }
+    setIsBusy(true);
+    setError(null);
+    try {
+      const response = await fetch("/api/youtube/oauth/channel", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ channelId }),
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        throw new Error(payload.error ?? "The YouTube channel could not be selected.");
+      }
+      setStatus(payload);
+    } catch (requestError) {
+      setError(
+        normalizeUserFacingError(
+          requestError,
+          "The YouTube channel could not be selected.",
+        ),
+      );
+    } finally {
+      setIsBusy(false);
+    }
+  }
+
+  return (
+    <Card>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="font-heading text-base font-semibold">
+            YouTube publishing account
+          </h2>
+          <p className="mt-1 max-w-2xl text-sm leading-6 text-secondary">
+            Connect the designated YouTube channel once here. Credentials stay
+            on the server; the Business Owner can publish but cannot change
+            this account connection.
+          </p>
+        </div>
+        <Button
+          disabled={isBusy}
+          onClick={() => void authorize()}
+          type="button"
+          variant={status?.authorized ? "secondary" : "primary"}
+        >
+          {isBusy
+            ? "Working…"
+            : status?.authorizationPresent
+              ? "Reconnect YouTube Channel"
+              : "Connect YouTube Channel"}
+        </Button>
+      </div>
+      {status?.connectionStatus === "connected" && status.channel && (
+        <p className="mt-4 text-sm font-medium text-primary" role="status">
+          Connected · connection health is healthy
+        </p>
+      )}
+      {status?.channel && status.connectionStatus === "connected" && (
+        <dl className="mt-4 grid gap-2 rounded-control bg-soft-grey/60 p-3 text-sm sm:grid-cols-2">
+          <div>
+            <dt className="text-xs text-muted">Connected channel</dt>
+            <dd className="mt-1 font-medium text-primary">
+              {status.channel.title}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-muted">Channel ID</dt>
+            <dd className="break-all font-mono text-xs text-secondary">
+              {status.channel.id}
+            </dd>
+          </div>
+          <div className="sm:col-span-2">
+            <dt className="text-xs text-muted">Connected since</dt>
+            <dd className="font-medium text-primary">
+              {status.connectedAt
+                ? new Date(status.connectedAt).toLocaleString()
+                : "Verified"}
+            </dd>
+          </div>
+        </dl>
+      )}
+      {status?.connectionStatus === "not_connected" && (
+        <p className="mt-3 text-sm text-secondary" role="status">
+          YouTube not connected. This is a one-time developer setup; the
+          Business Owner will not be asked to sign in to Google.
+        </p>
+      )}
+      {status?.connectionStatus === "channel_selection_required" && (
+        <p className="mt-3 text-sm text-secondary" role="status">
+          This Google account has multiple eligible YouTube channels. Choose
+          the designated channel explicitly before the Owner can publish.
+        </p>
+      )}
+      {status?.connectionStatus === "channel_selection_required" &&
+        status.availableChannels?.map((channel) => (
+          <div
+            className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-control bg-soft-grey/60 p-3"
+            key={channel.id}
+          >
+            <div className="min-w-0">
+              <p className="truncate text-sm font-medium text-primary">
+                {channel.title}
+              </p>
+              <p className="break-all font-mono text-xs text-secondary">
+                {channel.id}
+              </p>
+            </div>
+            <Button
+              disabled={isBusy}
+              onClick={() => void selectChannel(channel.id)}
+              type="button"
+              variant="secondary"
+            >
+              Select channel
+            </Button>
+          </div>
+        ))}
+      {status?.errorCode && (
+        <p className="mt-3 text-sm text-error" role="alert">
+          {youtubeOAuthStatusMessages[status.errorCode] ??
+            "YouTube connection health could not be verified. Reconnect or review the backend configuration."}
+        </p>
+      )}
+      {status?.storageMode === "local-file" && status.connected && (
+        <p className="mt-3 text-sm text-secondary" role="status">
+          Development storage only: this local file is not durable hosting
+          storage. Configure Supabase before relying on this connection in a
+          deployed environment.
+        </p>
+      )}
+      {status?.authorizationPresent && (
+        <Button
+          className="mt-3"
+          disabled={isBusy}
+          onClick={() => void disconnect()}
+          type="button"
+          variant="subtle"
+        >
+          Disconnect account
+        </Button>
+      )}
+      {callbackNotice && (
+        <p className="mt-3 text-sm text-secondary" role="status">
+          {callbackNotice}
+        </p>
+      )}
+      {error && (
+        <p className="mt-3 text-sm text-error" role="alert">
+          {error}
+        </p>
+      )}
+    </Card>
+  );
+}
+
+type YouTubeChannelIdentity = {
+  id: string;
+  title: string;
+  customUrl: string | null;
+};
+
+const youtubeOAuthStatusMessages: Record<string, string> = {
+  missing_google_oauth_configuration:
+    "Backend OAuth setup is incomplete. Set GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET, and GOOGLE_OAUTH_REDIRECT_URI in backend/.env for local development or the hosting service environment. Register the exact redirect URI on the Google OAuth Web client; never use VITE_* variables.",
+  invalid_google_oauth_redirect_uri:
+    "GOOGLE_OAUTH_REDIRECT_URI must exactly match the application origin plus /api/youtube/oauth/callback, and that same URI must be registered on the Google OAuth Web client.",
+  missing_encryption_key:
+    "Set a dedicated YOUTUBE_OAUTH_ENCRYPTION_KEY of at least 32 characters in the server environment before connecting YouTube.",
+  persistent_storage_unavailable:
+    "Durable Supabase storage is required before YouTube can be connected in a hosted environment. Configure the server-side Supabase URL and service-role key.",
+  supabase_persistence_failed:
+    "Supabase could not read or persist the encrypted YouTube connection. Check backend service-role access and the existing OAuth persistence schema.",
+  missing_refresh_token:
+    "Google did not provide a refresh token. Reconnect and approve the requested permissions so access survives token expiry.",
+  authorization_expired_or_revoked:
+    "Google authorization has expired or been revoked. Reconnect the YouTube channel.",
+  insufficient_youtube_permissions:
+    "The grant lacks YouTube permissions for live broadcast management. Reconnect and approve the requested scope.",
+  youtube_data_api_disabled:
+    "YouTube Data API v3 is disabled or not available in the configured Google Cloud project.",
+  youtube_quota_exceeded:
+    "The YouTube Data API quota or rate limit was reached. Try again after the quota resets.",
+  no_eligible_channel:
+    "No eligible YouTube channel was returned for the authorized Google account.",
+  selected_channel_unavailable:
+    "The selected channel is no longer available to this Google account. Reconnect or select an available channel.",
+  multiple_channels:
+    "Select the designated channel explicitly before publishing.",
+  youtube_service_error:
+    "YouTube could not verify the connection. Review the Google Cloud API status and try again.",
+  connection_check_failed:
+    "The connection could not be verified. Check backend and provider availability.",
+};
+
+const youtubeOAuthCallbackMessages: Record<string, string> = {
+  connected: "Google authorization completed and the YouTube channel was verified.",
+  channel_selection_required:
+    "Google authorization completed. Select the designated YouTube channel below.",
+  cancelled:
+    "Google authorization was denied or cancelled. Google uses the same access_denied response for both; YouTube remains disconnected.",
+  invalid_state:
+    "The OAuth state was invalid, expired, or already used. Start a new connection attempt.",
+  google_authorization_denied:
+    "Google denied authorization. YouTube remains disconnected.",
+  missing_refresh_token:
+    "Google did not issue a refresh token. Reconnect with consent enabled before relying on this connection.",
+  no_eligible_channel:
+    "Google authorization succeeded, but no eligible YouTube channel was found.",
+  insufficient_youtube_permissions:
+    "The grant did not include the YouTube permissions needed to manage broadcasts.",
+  youtube_data_api_disabled:
+    "YouTube Data API v3 is disabled in the configured Google Cloud project.",
+  youtube_quota_exceeded:
+    "YouTube API quota or rate limits prevented channel verification.",
+  supabase_persistence_failed:
+    "The channel could not be persisted in Supabase. Check backend storage configuration and the required migration.",
+  authorization_failed:
+    "YouTube authorization could not be completed. Review the OAuth configuration and try again.",
+  active_broadcast:
+    "The YouTube connection cannot be changed while a broadcast is active.",
+};
 
 function DeveloperAccessWorkspace({
   sessionExpiresAt,
@@ -1200,7 +1563,10 @@ function LiveOperationsWorkspace({
       if (action === "start") {
         await liveSession.startSession(getDeveloperSessionToken());
       } else {
-        await liveSession.endSession(getDeveloperSessionToken());
+        await liveSession.endSession(
+          getDeveloperSessionToken(),
+          liveSession.session.sessionId,
+        );
       }
       setSessionActionMessage(
         action === "start"

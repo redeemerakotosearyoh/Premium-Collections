@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -28,6 +29,7 @@ type CustomerLiveRoomProps = {
   onExit: () => void;
   onNavigate: (path: string) => void;
   videoId: string | null;
+  sessionEnded?: boolean;
   showBackButton: boolean;
   overlays?: readonly LiveVideoOverlayMessage[];
 };
@@ -64,19 +66,31 @@ export function CustomerLiveRoom({
   customerId,
   onExit,
   videoId,
+  sessionEnded = false,
   showBackButton,
   overlays = [],
 }: CustomerLiveRoomProps) {
   useVisualViewport();
   const [tapLikeError, setTapLikeError] = useState<string | null>(null);
-  const [tapHearts, setTapHearts] = useState<Array<{ id: number; x: number; y: number; style: CSSProperties }>>([]);
+  const [exitConfirmationState, setExitConfirmationState] = useState<
+    "closed" | "open" | "closing"
+  >("closed");
+  const exitConfirmationTimer = useRef<number | null>(null);
+  const exitActionStarted = useRef(false);
+  const [tapHearts, setTapHearts] = useState<
+    Array<{
+      id: number;
+      x: number;
+      y: number;
+      symbol: "❤️" | "💸";
+      style: CSSProperties;
+    }>
+  >([]);
   const nextTapHeartId = useRef(0);
-  const operations = useSharedLiveOperations();
+  const operations = useSharedLiveOperations({ enabled: true });
   const liveSession = useSharedLiveSession();
   const isCustomerLiveSessionActive = Boolean(
-    !liveSession.isLoading &&
-      !liveSession.error &&
-      liveSession.session?.status === "live",
+    !sessionEnded && liveSession.session?.status === "live",
   );
   const canUseCustomerEngagement = Boolean(
     isCustomerLiveSessionActive,
@@ -98,13 +112,15 @@ export function CustomerLiveRoom({
     dismissLikeGuidance();
   };
   const liveVideoStatusMessage = null;
-  const customerEngagementStatus = liveSession.isLoading
-    ? "Checking the shared Premium Collections app session."
-    : liveSession.error || !liveSession.session
-      ? "The shared Premium Collections app-session status is unavailable."
-      : liveSession.session.status !== "live"
-        ? "The live room is getting ready. Comments will open when the broadcast starts."
-        : "The Premium Collections live room is active.";
+  const customerEngagementStatus = sessionEnded
+    ? "Daavi has ended this Premium Collections live session."
+    : liveSession.session?.status === "live"
+      ? "The Premium Collections live room is active."
+      : liveSession.isLoading
+        ? "Checking the shared Premium Collections app session."
+        : liveSession.error || !liveSession.session
+          ? "The shared Premium Collections app-session status is unavailable."
+          : "Premium Collections is not currently live.";
   const comments = (operations.snapshot?.messages ?? [])
     .filter((message) => message.removedAt === null)
     .map((message) => ({
@@ -146,9 +162,7 @@ export function CustomerLiveRoom({
   const isViewerBlocked = Boolean(
     operations.snapshot?.viewerModeration?.isBlocked,
   );
-  const isViewerMuted = Boolean(
-    operations.snapshot?.viewerModeration?.isMuted,
-  );
+  const isViewerMuted = Boolean(operations.snapshot?.viewerModeration?.isMuted);
   const handleRoomTap = async (event: MouseEvent<HTMLDivElement>) => {
     const target = event.target;
     if (
@@ -164,20 +178,17 @@ export function CustomerLiveRoom({
       return;
     }
 
-    const hearts = Array.from({ length: 8 }, (_, index) => {
-      const id = ++nextTapHeartId.current;
-      const drift = `${Math.round((Math.random() - 0.5) * 90)}px`;
-      return {
-        id,
-        x: event.clientX + (Math.random() - 0.5) * 24,
-        y: event.clientY + (Math.random() - 0.5) * 18,
-        style: {
-          "--tap-heart-drift": drift,
-          "--tap-heart-delay": `${index * 45}ms`,
-          "--tap-heart-scale": (0.72 + Math.random() * 0.65).toFixed(2),
-        } as CSSProperties,
-      };
-    });
+    const id = ++nextTapHeartId.current;
+    const hearts = [{
+      id,
+      x: event.clientX + (Math.random() - 0.5) * 24,
+      y: event.clientY + (Math.random() - 0.5) * 18,
+      symbol: id % 2 === 1 ? "❤️" as const : "💸" as const,
+      style: {
+        "--tap-heart-drift": `${Math.round((Math.random() - 0.5) * 90)}px`,
+        "--tap-heart-scale": (0.72 + Math.random() * 0.65).toFixed(2),
+      } as CSSProperties,
+    }];
     setTapHearts((current) => [...current, ...hearts].slice(-56));
     setTapLikeError(null);
     try {
@@ -192,8 +203,7 @@ export function CustomerLiveRoom({
     customerId,
     sessionId: liveSession.session?.sessionId ?? null,
     enabled: Boolean(
-      !liveSession.isLoading &&
-        !liveSession.error &&
+      !sessionEnded &&
         liveSession.session?.status === "live" &&
         !isViewerBlocked,
     ),
@@ -207,6 +217,70 @@ export function CustomerLiveRoom({
       );
     });
   };
+  const openExitConfirmation = () => {
+    if (exitActionStarted.current) return;
+    if (exitConfirmationTimer.current !== null) {
+      window.clearTimeout(exitConfirmationTimer.current);
+      exitConfirmationTimer.current = null;
+    }
+    setExitConfirmationState("open");
+  };
+  const dismissExitConfirmation = () => {
+    if (exitConfirmationState !== "open") return;
+    if (exitConfirmationTimer.current !== null) {
+      window.clearTimeout(exitConfirmationTimer.current);
+    }
+    setExitConfirmationState("closing");
+    exitConfirmationTimer.current = window.setTimeout(() => {
+      exitConfirmationTimer.current = null;
+      setExitConfirmationState("closed");
+    }, 180);
+  };
+  const confirmExit = () => {
+    if (exitActionStarted.current) return;
+    exitActionStarted.current = true;
+    if (exitConfirmationTimer.current !== null) {
+      window.clearTimeout(exitConfirmationTimer.current);
+      exitConfirmationTimer.current = null;
+    }
+    setExitConfirmationState("closing");
+    handleExit();
+  };
+
+  useEffect(() => {
+    if (exitConfirmationState !== "open") return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      if (exitConfirmationTimer.current !== null) {
+        window.clearTimeout(exitConfirmationTimer.current);
+      }
+      setExitConfirmationState("closing");
+      exitConfirmationTimer.current = window.setTimeout(() => {
+        exitConfirmationTimer.current = null;
+        setExitConfirmationState("closed");
+      }, 180);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [exitConfirmationState]);
+
+  useEffect(
+    () => () => {
+      if (exitConfirmationTimer.current !== null) {
+        window.clearTimeout(exitConfirmationTimer.current);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!sessionEnded) {
+      return;
+    }
+    const timer = window.setTimeout(onExit, 1_800);
+    return () => window.clearTimeout(timer);
+  }, [onExit, sessionEnded]);
 
   if (isViewerBlocked) {
     return (
@@ -243,25 +317,73 @@ export function CustomerLiveRoom({
           <CustomerPushNotifications variant="live-room" />
           <button
             aria-label="Leave the live"
-            className="live-room-icon-button inline-flex size-10 items-center justify-center rounded-full border border-white/20 bg-black/35 text-white hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
-            onClick={() => void handleExit()}
+            className="live-room-icon-button inline-flex size-11 items-center justify-center rounded-full border border-white/20 bg-black/35 text-white hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
+            onClick={openExitConfirmation}
             type="button"
           >
-            <X aria-hidden="true" size={22} />
+            <X aria-hidden="true" size={16} strokeWidth={2} />
           </button>
         </div>
       </header>
+
+      {exitConfirmationState !== "closed" && (
+        <div
+          aria-hidden={exitConfirmationState === "closing"}
+          className={`customer-live-exit-confirmation ${
+            exitConfirmationState === "closing" ? "is-closing" : "is-open"
+          }`}
+          onClick={dismissExitConfirmation}
+        >
+          <section
+            aria-labelledby="customer-live-exit-title"
+            aria-modal="true"
+            className="customer-live-exit-confirmation__dialog"
+            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+          >
+            <p className="customer-live-exit-confirmation__eyebrow">
+              Premium Collections
+            </p>
+            <h2 id="customer-live-exit-title">
+              Are you sure you want to leave the live?
+            </h2>
+            <div className="customer-live-exit-confirmation__actions">
+              <button
+                autoFocus
+                className="customer-live-exit-confirmation__stay"
+                disabled={exitConfirmationState === "closing"}
+                onClick={dismissExitConfirmation}
+                type="button"
+              >
+                No, Stay Live
+              </button>
+              <button
+                className="customer-live-exit-confirmation__leave"
+                disabled={exitConfirmationState === "closing"}
+                onClick={confirmExit}
+                type="button"
+              >
+                Yes, Leave
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
 
       <main className="customer-live-main">
         <div aria-hidden="true" className="live-tap-hearts">
           {tapHearts.map((heart, index) => (
             <span
-              className={`live-tap-heart live-tap-heart--${(heart.id + index) % 4}`}
+              className={`live-tap-heart ${
+                heart.symbol === "💸"
+                  ? "live-tap-heart--money"
+                  : `live-tap-heart--${(heart.id + index) % 4}`
+              }`}
               key={heart.id}
               onAnimationEnd={() => setTapHearts((current) => current.filter((item) => item.id !== heart.id))}
               style={{ ...heart.style, left: heart.x, top: heart.y }}
             >
-              ❤️
+              {heart.symbol}
             </span>
           ))}
         </div>
@@ -287,13 +409,20 @@ export function CustomerLiveRoom({
           overlays={[...overlays, ...sharedOverlays]}
           announcements={operations.snapshot?.announcements ?? null}
           liveStatus={
-            liveSession.isLoading
-              ? "checking"
-              : liveSession.error || !liveSession.session
-                ? "unavailable"
-                : liveSession.session.status
+            sessionEnded
+              ? "ended"
+              : liveSession.session?.status === "live"
+                ? "live"
+                : liveSession.isLoading
+                  ? "checking"
+                  : liveSession.error || !liveSession.session
+                    ? "unavailable"
+                    : liveSession.session.status
           }
           likeCount={operations.likeCount}
+          likeAggregationAvailable={
+            operations.snapshot?.likeAggregationAvailable ?? true
+          }
           viewerCount={operations.snapshot?.viewerCount ?? null}
           viewers={operations.snapshot?.viewers ?? []}
           roseCount={operations.snapshot?.roseCount ?? null}

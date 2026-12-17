@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   collectNewLiveActivity,
   createLiveActivityCursor,
+  markOwnLikeActivityEvents,
 } from "../../src/features/live/sharedLiveActivity.ts";
 import {
   getSessionStartBlockedReason,
@@ -109,6 +110,25 @@ function activityEvent(id, type, displayName, requestId) {
     ...(requestId ? { requestId } : {}),
   };
 }
+
+test("local like ownership follows the request ID, not a display name", () => {
+  const events = [
+    activityEvent("own-like", "like", "@SameName", "own-request"),
+    activityEvent("other-like", "like", "@SameName", "other-request"),
+    activityEvent("join", "join", "@SameName"),
+  ];
+
+  const marked = markOwnLikeActivityEvents(
+    events,
+    new Set(["own-request"]),
+  );
+
+  assert.deepEqual(marked.map((event) => event.isOwn ?? false), [
+    true,
+    false,
+    false,
+  ]);
+});
 
 test("activity snapshots baseline current room state without replaying old activity", () => {
   const cursor = createLiveActivityCursor();

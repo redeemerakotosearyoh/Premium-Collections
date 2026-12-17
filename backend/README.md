@@ -14,7 +14,7 @@ When configuring a remote Supabase project in development, staging, or productio
 
 The root `render.yaml` defines one free-tier Node web service on `main`, rooted at the repository root. It builds the Vite frontend and serves `dist` from Express alongside the `/api` routes, so browser traffic is same-origin and does not require production CORS or a second API URL. Render supplies `PORT`; production listens on `0.0.0.0`. Once the private repository is connected and the Blueprint is synced, `autoDeployTrigger: commit` deploys commits to `main`. No database migration is run during build or startup. Review the Render Blueprint preview for existing-service conflicts before syncing; the local repository cannot verify resources in the Render account.
 
-Set the `sync: false` values in the Render dashboard. Keep `SUPABASE_SERVICE_ROLE_KEY`, password hashes, `DEV_SESSION_SECRET`, `VAPID_PRIVATE_KEY`, and `PUSH_STORAGE_ENCRYPTION_KEY` server-side; never put them in `VITE_*` variables. Set `SUPABASE_EXPECTED_PROJECT_REF` to the owner-approved project reference so startup verifies the configured Supabase URL. Configure `APP_PUBLIC_ORIGIN` and the VAPID/encryption settings separately to enable push. `YOUTUBE_API_KEY` is optional and remains server-side. `/api/health/live` checks only process liveness; `/api/health/ready` checks the core live-room columns, durable YouTube-readiness table, and read-only readiness lookup, returning 503 if any dependency is unavailable. It is not a full inventory of every backend table and RPC; use the Developer database control centre for that check. Production requires a valid HTTPS Supabase project URL and rejects HTTP, non-Supabase, credential-bearing, or mismatched project URLs/references.
+Set the `sync: false` values in the Render dashboard. Keep `SUPABASE_SERVICE_ROLE_KEY`, password hashes, `DEV_SESSION_SECRET`, `VAPID_PRIVATE_KEY`, `PUSH_STORAGE_ENCRYPTION_KEY`, and all Google OAuth secrets server-side; never put them in `VITE_*` variables. Set `SUPABASE_EXPECTED_PROJECT_REF` to the owner-approved project reference so startup verifies the configured Supabase URL. Configure `APP_PUBLIC_ORIGIN` and the VAPID/encryption settings separately to enable push. `YOUTUBE_API_KEY` is optional and remains server-side. `/api/health/live` checks only process liveness; `/api/health/ready` checks the core live-room columns, durable YouTube-readiness table, and read-only readiness lookup, returning 503 if any dependency is unavailable. It is not a full inventory of every backend table and RPC; use the Developer database control centre for that check. Production requires a valid HTTPS Supabase project URL and rejects HTTP, non-Supabase, credential-bearing, or mismatched project URLs/references.
 
 The blueprint deliberately starts with one instance. SSE connections, comment/auth rate limits, cooldowns, and recent-error diagnostics are process-local; multiple instances would not share immediate event delivery or these limits. Polling eventually refreshes data, but reliable horizontal scaling requires shared realtime transport and shared rate limiting. Render's free tier has provider limits and is not an always-on or unlimited capacity guarantee.
 
@@ -34,19 +34,99 @@ Run `npm run setup:supabase` in an interactive terminal to update the Supabase p
 
 The authenticated `GET /api/dev-admin/protected` endpoint is an authorization test route. `POST /api/dev-admin/push/test` is a development-only notification test; it is not connected to a production live-session start action.
 
+## YouTube OAuth and automatic broadcast creation
+
+The Developer connects the designated YouTube channel once from Developer
+App Management. The Business Owner is never asked to sign in to Google,
+connect a channel, or enter a stream key. The backend uses Google's
+authorization-code web-server flow with `access_type=offline`,
+`prompt=consent`, signed one-time state, and the
+`https://www.googleapis.com/auth/youtube.force-ssl` scope. This scope is
+documented for `channels.list(mine=true)` and YouTube Live Streaming API
+operations. Enable YouTube Data API v3 in the same Google Cloud project as the
+OAuth client.
+
+Set `APP_PUBLIC_ORIGIN` to the exact HTTPS site origin and set
+`GOOGLE_OAUTH_REDIRECT_URI` to that origin followed by
+`/api/youtube/oauth/callback`. The URI must exactly match the authorized
+redirect URI on a Google OAuth **Web application** client. Configure
+`GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and
+`YOUTUBE_OAUTH_ENCRYPTION_KEY` in the backend/Render environment. Use a
+dedicated random encryption key of at least 32 characters; the YouTube service
+does not reuse the push-subscription key.
+
+Google Cloud setup:
+
+1. Select the Google Cloud project for Premium Collections and enable
+   **YouTube Data API v3**.
+2. Configure the OAuth consent screen and add the developer Google account as
+   a test user while the app remains in Testing. Google may require its OAuth
+   verification process before broader external use of YouTube scopes.
+3. Create an OAuth client ID of type **Web application**. Add the exact
+   `GOOGLE_OAUTH_REDIRECT_URI` value under Authorized redirect URIs.
+4. Put the client ID, client secret, callback URI, public origin, and dedicated
+   encryption key in the backend environment (Render Dashboard for hosting;
+   never a `VITE_*` setting). Keep the OAuth client secret and encryption key
+   private.
+
+For the default local Vite origin in `vite.config.ts`, use
+`http://localhost:4173` as both the local `APP_PUBLIC_ORIGIN` and callback
+origin when deliberately testing OAuth locally. The callback then is
+`http://localhost:4173/api/youtube/oauth/callback`. For Render, the Blueprint
+service is named `premium-collections`; if that is still the service's actual
+default public host, register
+`https://premium-collections.onrender.com/api/youtube/oauth/callback` and set
+`APP_PUBLIC_ORIGIN=https://premium-collections.onrender.com`. Verify the
+service URL in the Render Dashboard first; if a custom domain is in use, use
+that exact HTTPS origin instead.
+
+The backend verifies the channel list returned by YouTube. A single eligible
+channel is selected automatically; if Google returns multiple channels, the
+Developer must explicitly choose the designated one. Before creating a live
+stream/broadcast, the backend verifies the channel ID returned by YouTube
+matches that selection. YouTube documents `onBehalfOfContentOwner` and
+`onBehalfOfContentOwnerChannel` as content-partner-only parameters; this app
+does not claim to switch arbitrary Brand Accounts with those parameters.
+New Android broadcasts request YouTube's `low` latency preference; actual
+latency and playback stability depend on YouTube and the network, so this is
+not a zero-latency guarantee.
+
+In hosted environments the service refuses to use local-file token storage.
+The Render blueprint defines no persistent disk, so local files may be lost on
+restart/redeploy. Tokens and broadcast ingest details are encrypted with
+AES-256-GCM in the service-role-only
+`youtube_oauth_broadcast_accounts` Supabase table. The owner reported that the
+approved `20261215140000_youtube_oauth_broadcast_metadata.sql` migration was
+applied to the hosted project and its schema verification passed. This
+implementation did not apply a migration; any additional migration requires
+separate approval.
+
+The browser never receives refresh tokens or YouTube stream keys.
+`GET /api/youtube/live/publisher-readiness` requires an Owner or Developer
+dashboard session and returns only the connection status, channel title, and
+safe error code; it does not expose the channel ID or credentials. OAuth
+status, connect, disconnect, and channel selection remain Developer-only.
+Native Android publishing must authenticate separately and request
+`/api/youtube/live/publisher-config` with
+`X-Premium-Collections-Publisher: android-native`.
+
+The existing browser camera preview is not an RTMP publisher. Normal Android
+operation requires a native publisher bridge and the proof-of-concept steps in
+[`docs/android-publisher-proof-of-concept.md`](../docs/android-publisher-proof-of-concept.md).
+
 ## Shared YouTube connection
 
 The Developer and Business Owner dashboards update one shared YouTube video ID through `PUT /api/live-room/youtube`. The backend accepts only HTTPS YouTube watch, live, embed, shorts, or `youtu.be` URLs, validates and extracts the 11-character video ID, then records the authenticated role and update time. An unauthenticated write is rejected. The read endpoint exposes the shared connection to both dashboards and the customer room. An Owner with no reusable connection is routed to the connection screen, where the official embedded player must begin playback before the shared link can be connected. A saved `unverified` connection remains available when the optional YouTube API key is not configured.
 
-With Supabase server credentials configured, the connection is stored through the server-only Supabase RPCs. Otherwise it is stored in `backend/data/live-room.json` (or at `LIVE_ROOM_CONFIG_FILE`) and broadcast to connected clients with Server-Sent Events. The frontend also polls as a fallback. The local JSON store and in-process events are development-only, not a production database or horizontally scaled realtime service.
+With Supabase server credentials configured, the connection is stored through the server-only Supabase RPCs. Otherwise it is stored in `backend/data/live-room.json` (or at `LIVE_ROOM_CONFIG_FILE`) and broadcast to connected clients with Server-Sent Events. The frontend also polls as a fallback. The local JSON store and in-process events are development-only, not a production database or horizontally scaled realtime service. `backend/test/concurrent-viewer-entry.test.js` exercises 45 independent local identities through discovery, SSE, presence, comments, likes, leave/rejoin, and session end; its timings are not production-capacity evidence.
 
 `YOUTUBE_API_KEY` is optional for backend startup, but required to start a Premium Collections customer session: it enables official YouTube Data API verification. A successful live-status check is not proof that an embedded player can play. Starting the Premium Collections session requires both a current YouTube Data API live result and a fresh, authenticated dashboard report that the IFrame player loaded the saved video ID and is playing it. Player readiness reports expire after 45 seconds unless refreshed by the active dashboard preview; when a playing lease expires, the backend publishes the reconciled state, and reconnecting session clients receive a fresh snapshot. There is no manual-confirmation bypass when API verification is unavailable. The player report is browser evidence authenticated as an Owner or Developer; it is not an independent server-side inspection of the viewer's device. For local Windows development, run `.\backend\scripts\set-youtube-api-key.ps1` from the repository root in the integrated PowerShell terminal; it checks that `backend/.env` is Git-ignored, requests hidden input, and updates only this variable. Enable YouTube Data API v3 for its Google Cloud project and review its API restrictions and quota. Never expose the key in frontend code or a `VITE_*` variable. Saving a viewer-facing video link asks the official YouTube Data API for its current broadcast state. Positive non-live, inaccessible, or non-embeddable results block the customer room. The Owner interface retries scheduled and transient verification results a limited number of times and supports manual rechecks. Verification does not start or control the YouTube broadcast. Paste a viewer-facing watch, live, embed, or youtu.be URL; Studio and Live Control Room URLs are not viewer links and are rejected.
 
 ## Shared Premium Collections session status
 
-The authenticated Business Owner and Developer dashboards can start, pause, resume, or end the same Premium Collections customer session through `/api/live-room/session/start`, `/pause`, `/resume`, and `/end`. The backend derives the role from the signed session, records the session ID, connected video ID, status, pause state, timestamps, and role in the shared live-room store, and broadcasts status changes through `GET /api/live-room/session/events`. The customer experience reads the same status, with polling as a fallback. Starting requires a connected viewer-facing video, a verified current live status, and a fresh player report for the matching video that says it is playing. Once the Premium Collections session is active, viewer-count heartbeats do not depend on YouTube player readiness; a presence-counting failure does not revoke admission or block video playback. Pause/resume affect the Premium Collections room only; YouTube continues broadcasting independently. Ending the app session returns customers to the offline experience and does not stop the YouTube broadcast.
+The authenticated Business Owner and Developer dashboards start and end the same Premium Collections app session through `/api/live-room/session/start` and `/api/live-room/session/end`. The backend derives the role from the signed session, stores the app-session ID and lifecycle status, and publishes changes through `GET /api/live-room/session/events`. Customer status reads are uncached; the client also refreshes on foreground/online transitions and polls when session events stop arriving. Viewer admission depends on the active app-session ID and status, not YouTube readiness, player buffering, or an individual viewer's playback result. The response may include best-effort YouTube readiness details for dashboards, but failures to load those details do not erase the app-session status. The current Owner start flow still requires a connected viewer-facing video, a verified current live status, and a fresh player report that says playback is playing; this is separate from the Viewer admission rule. Ending requires the expected current session ID and rejects stale end requests rather than ending a newer session. It closes the Premium Collections app session only; it does not stop the YouTube broadcast. Pause/resume endpoints have been removed.
 
-With Supabase configured, the session and YouTube connection are stored in shared database tables. Without it, both fall back to local JSON files for development only. Shared pause/resume requires the additive migration `supabase/migrations/20261204010000_shared_live_pause_control.sql`; it has not been applied remotely. Production still requires deployment-ready authentication, cross-instance event delivery, and authorization testing.
+With Supabase configured, the session and YouTube connection are stored in shared database tables. Without it, both fall back to local JSON files for development only. Conditional Supabase session ending requires `supabase/migrations/20261215120000_end_live_room_session_if_current.sql`; the migration is prepared locally and must be applied before deploying backend code that uses it. Production still requires deployment-ready authentication, cross-instance event delivery, and authorization testing.
 
 ## Push notification configuration and limits
 
@@ -89,7 +169,9 @@ Customer identity is stored in Supabase only when the Supabase environment varia
 
 The device credential is sent only in an HttpOnly, SameSite=Lax cookie scoped to `/api` so it can authorize both identity and customer live-room interactions; it is not returned in JSON. The frontend also caches the TikTok name in `localStorage` for device continuity. In development without Supabase, the backend persists recognized customer identities in `backend/data/customer-identities.json` (override with `LOCAL_CUSTOMER_IDENTITIES_FILE`); the data directory is Git-ignored. This local identity store is for development only: production and staging require Supabase. If customer registration is unavailable, the app surfaces the error and does not admit an unrecognized customer into the live room. Recognition survives refresh and reopening the same browser/PWA while its HttpOnly cookie and backend identity record remain; clearing browser/app data or switching devices loses that credential, with no cross-device recovery mechanism.
 
-Viewer presence, dashboard presence, and live-like rankings are held only in the singleton backend store's process memory; heartbeat and individual-like updates do not write presence or leaderboard data to Supabase or local JSON. Presence is keyed by Premium Collections session, authenticated customer UUID, and a per-tab client ID. Multiple tabs using the same customer credential count as one current viewer; separately registered identities count separately even when they use the same TikTok name. A viewer is removed on leave or after 45 seconds without a heartbeat, and can rejoin with the same identity while the session remains active. TikTok names are neither unique nor verified. The backend derives customer UUIDs from HttpOnly device credentials and ignores client-supplied identity or count values. Live likes are idempotent for recent request IDs, accumulate per identity for the active session, and rank the current viewer list; ending or restarting the app session clears them. A backend restart also clears these temporary maps, after which connected clients restore presence through heartbeats. SSE and this in-memory coordination are single-process only; the current one-instance Render blueprint is required for shared counts, and horizontal scaling would require an approved shared ephemeral store and event transport.
+With Supabase configured, customer and dashboard heartbeats use the existing service-role presence RPCs, and active viewer counts/rankings are read from Supabase. Likes are batched by the client (maximum 50 per request) and recorded through `record_live_room_viewer_likes`; one aggregate row is maintained per session and actor, while batch request IDs provide retry idempotency. The aggregate table, ranking/summary RPCs, and session-end batch cleanup are defined in `supabase/migrations/20261208130000_live_room_viewer_like_leaderboard.sql`. The service-role RPC is authoritative for persisted totals and rankings; the backend does not fall back to process-memory totals if it is unavailable. In that case snapshots mark like aggregation unavailable and the like endpoint returns a generic retryable response, never a database error. TikTok names remain display-only and are not unique or verified; the backend derives customer UUIDs from HttpOnly device credentials and ignores client-supplied identity or count values.
+
+Viewer presence expires after 45 seconds without a heartbeat. Live-like totals are scoped to a Premium Collections session, survive backend restarts, and are not derived from individual reaction rows. Ending a session removes its temporary batch-idempotency records while retaining its aggregate history; a new session receives a separate session ID and starts at zero. In local development without Supabase, likes and presence remain process-local and are explicitly not durable. SSE notifications are still single-process; clients retain the existing polling fallback, so live data refreshes if an event is missed or the backend restarts.
 
 ## Shared live operations and Developer Control Centre
 

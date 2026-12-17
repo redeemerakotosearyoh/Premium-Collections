@@ -21,6 +21,7 @@ type LiveViewerModerationWorkspaceProps = {
     muteDurationMinutes: number | null,
   ) => Promise<void>;
   dark?: boolean;
+  readOnlyPreview?: boolean;
 };
 
 type IdentifiedViewer = Pick<SharedLiveViewer, "displayName"> & {
@@ -45,6 +46,7 @@ export function LiveViewerModerationWorkspace({
   error,
   onSetModeration,
   dark = false,
+  readOnlyPreview = false,
 }: LiveViewerModerationWorkspaceProps) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -108,6 +110,10 @@ export function LiveViewerModerationWorkspace({
   ) {
     setActionError(null);
     setNotice(null);
+    if (readOnlyPreview) {
+      setActionError("Moderation is read-only in this development preview.");
+      return;
+    }
     if (!viewer.customerId) {
       setActionError("Viewer actions are unavailable.");
       return;
@@ -145,6 +151,14 @@ export function LiveViewerModerationWorkspace({
           {viewerCount === null ? "—" : viewerCount.toLocaleString()}
         </strong>
       </div>
+      {readOnlyPreview && (
+        <p
+          className={`mt-3 text-sm ${dark ? "text-white/70" : "text-muted"}`}
+          role="status"
+        >
+          Sample viewers only. Mute and block actions are disabled in preview.
+        </p>
+      )}
       {error && <p className="mt-3 text-sm text-error" role="alert">{error}</p>}
       {(actionError || notice) && (
         <p
@@ -186,7 +200,7 @@ export function LiveViewerModerationWorkspace({
                 {!viewer.isMuted && (
                   <select
                     className="live-viewer-moderation__duration"
-                    disabled={isBusy || !viewer.customerId}
+                    disabled={readOnlyPreview || isBusy || !viewer.customerId}
                     id={`mute-duration-${viewer.customerId ?? index}`}
                     onChange={(event) => setMuteDurationMinutes(Number(event.target.value))}
                     value={muteDurationMinutes}
@@ -201,7 +215,7 @@ export function LiveViewerModerationWorkspace({
                 <Button
                   className="live-viewer-moderation__action"
                   data-moderation-action="mute"
-                  disabled={isBusy || !viewer.customerId}
+                  disabled={readOnlyPreview || isBusy || !viewer.customerId}
                   onClick={() =>
                     void toggleModeration(
                       viewer,
@@ -218,7 +232,7 @@ export function LiveViewerModerationWorkspace({
                 <Button
                   className="live-viewer-moderation__action"
                   data-moderation-action="block"
-                  disabled={isBusy || !viewer.customerId}
+                  disabled={readOnlyPreview || isBusy || !viewer.customerId}
                   onClick={() =>
                     void toggleModeration(viewer, "block", !viewer.isBlocked)
                   }

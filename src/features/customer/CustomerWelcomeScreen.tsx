@@ -14,7 +14,6 @@ const welcomeMessages = [
 type CustomerWelcomeScreenProps = {
   initialName?: string;
   focusNameInput?: boolean;
-  isLiveVideoUnavailable?: boolean;
   notice?: string | null;
   onContinue: (details: CustomerEntryDetails) => void | Promise<void>;
   onBack: () => void;
@@ -25,7 +24,6 @@ type CustomerWelcomeScreenProps = {
 export function CustomerWelcomeScreen({
   initialName,
   focusNameInput = false,
-  isLiveVideoUnavailable = false,
   notice,
   onContinue,
   onBack,
@@ -169,15 +167,6 @@ export function CustomerWelcomeScreen({
                 role="status"
               >
                 {notice}
-              </p>
-            )}
-            {isLiveVideoUnavailable && (
-              <p
-                className="rounded-control border border-border/70 bg-white/80 px-3 py-2 text-sm leading-5 text-primary"
-                role="status"
-              >
-                The seller’s live video is not ready yet. You can enter your
-                TikTok name now and wait here until it is available.
               </p>
             )}
             <CustomerEntryForm

@@ -44,7 +44,7 @@ export function getCustomerNotificationTarget(
     videoId,
     invalid:
       (pathname !== "/live" && !videoId) ||
-      (hasSessionId && (!sessionId || !videoId)),
+      (hasSessionId && !sessionId),
   };
 }
 
@@ -67,20 +67,17 @@ export function isCustomerNotificationTargetStale(
   return Boolean(
     !session ||
       session.status !== "live" ||
-      session.sessionId !== target.sessionId ||
-      session.videoId !== target.videoId,
+      session.sessionId !== target.sessionId,
   );
 }
 
 export function getCustomerAutoEntrySessionId({
   session,
-  notificationTarget = null,
   customerId,
   isCustomerRoute,
   shouldShowInstallLanding,
   isEditingCustomerName,
   sessionIsLoading,
-  sessionError,
 }: CustomerAutoEntryOptions): string | null {
   if (
     !isCustomerRoute ||
@@ -88,19 +85,69 @@ export function getCustomerAutoEntrySessionId({
     !customerId ||
     isEditingCustomerName ||
     sessionIsLoading ||
-    sessionError ||
     !session ||
     session.status !== "live" ||
     !session.sessionId ||
-    (notificationTarget !== null &&
-      (notificationTarget.invalid ||
-        (notificationTarget.sessionId !== null &&
-          (notificationTarget.sessionId !== session.sessionId ||
-            notificationTarget.videoId !== session.videoId)))) ||
     !canCustomerEnterLiveSession(session)
   ) {
     return null;
   }
 
   return session.sessionId;
+}
+
+export type CustomerSessionEntryState =
+  | { status: "identity" }
+  | { status: "checking" }
+  | { status: "reconnecting" }
+  | { status: "offline" }
+  | { status: "available"; sessionId: string }
+  | { status: "joined"; sessionId: string }
+  | { status: "ended"; sessionId: string };
+
+export function getCustomerSessionEntryState({
+  session,
+  joinedSessionId,
+  customerId,
+  isCustomerRoute,
+  shouldShowInstallLanding,
+  isEditingCustomerName,
+  sessionIsLoading,
+  sessionError,
+}: CustomerAutoEntryOptions & {
+  joinedSessionId: string | null;
+}): CustomerSessionEntryState {
+  if (
+    !isCustomerRoute ||
+    shouldShowInstallLanding ||
+    !customerId ||
+    isEditingCustomerName
+  ) {
+    return { status: "identity" };
+  }
+
+  if (session?.status === "live" && session.sessionId) {
+    return joinedSessionId === session.sessionId
+      ? { status: "joined", sessionId: session.sessionId }
+      : { status: "available", sessionId: session.sessionId };
+  }
+  if (session?.status === "live") {
+    return { status: "reconnecting" };
+  }
+
+  if (sessionIsLoading) {
+    return { status: "checking" };
+  }
+  if (sessionError) {
+    return { status: "reconnecting" };
+  }
+  if (
+    session?.status === "offline" &&
+    joinedSessionId === session.sessionId &&
+    session.sessionId &&
+    session.endedAt
+  ) {
+    return { status: "ended", sessionId: session.sessionId };
+  }
+  return { status: "offline" };
 }

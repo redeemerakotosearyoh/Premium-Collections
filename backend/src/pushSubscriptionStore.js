@@ -24,6 +24,7 @@ const deliveryOutcomes = new Set([
   "permanently_failed",
   "expired",
 ]);
+const pushReminderIntervalMs = 5 * 60_000;
 
 export class PushSubscriptionOwnershipError extends Error {
   constructor() {
@@ -211,26 +212,24 @@ export class PushSubscriptionStore {
       };
       state.notificationRuns.push(run);
       for (const subscription of subscriptions) {
-        for (const notificationNumber of [0, 1, 2]) {
-          state.notificationDeliveries.push({
-            id: randomUUID(),
-            sessionId,
-            endpointSha256: hashEndpoint(subscription.endpoint),
-            notificationNumber,
-            status: notificationNumber === 0 ? "pending" : "scheduled",
-            attemptCount: 0,
-            maxAttempts: 5,
-            lastAttemptAt: null,
-            nextRetryAt: timestamp,
-            leaseToken: null,
-            leaseExpiresAt: null,
-            deliveredAt: null,
-            completedAt: null,
-            lastFailureCode: null,
-            createdAt: timestamp,
-            updatedAt: timestamp,
-          });
-        }
+        state.notificationDeliveries.push({
+          id: randomUUID(),
+          sessionId,
+          endpointSha256: hashEndpoint(subscription.endpoint),
+          notificationNumber: 0,
+          status: "pending",
+          attemptCount: 0,
+          maxAttempts: 5,
+          lastAttemptAt: null,
+          nextRetryAt: timestamp,
+          leaseToken: null,
+          leaseExpiresAt: null,
+          deliveredAt: null,
+          completedAt: null,
+          lastFailureCode: null,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        });
       }
       return {
         sessionId,
@@ -298,6 +297,13 @@ export class PushSubscriptionStore {
 
       for (const delivery of deliveries) {
         const subscription = subscriptionsByHash.get(delivery.endpointSha256);
+        if (
+          delivery.status === "scheduled" &&
+          Date.parse(delivery.nextRetryAt) <= now
+        ) {
+          delivery.status = "pending";
+          delivery.updatedAt = timestamp;
+        }
         const leaseExpired =
           delivery.status === "processing" &&
           Date.parse(delivery.leaseExpiresAt) <= now;
@@ -425,33 +431,45 @@ export class PushSubscriptionStore {
       delivery.leaseToken = null;
       delivery.leaseExpiresAt = null;
       delivery.updatedAt = timestamp;
-      if (delivery.notificationNumber === 0 && nextStatus === "delivered") {
-        const reminderDelays = new Map([
-          [1, 30 * 60_000],
-          [2, 90 * 60_000],
-        ]);
-        for (const reminder of state.notificationDeliveries) {
-          const delay = reminderDelays.get(reminder.notificationNumber);
-          if (
+      if (nextStatus === "delivered") {
+        const notificationNumber = (delivery.notificationNumber ?? 0) + 1;
+        const existingReminder = state.notificationDeliveries.find(
+          (reminder) =>
             reminder.sessionId === delivery.sessionId &&
             reminder.endpointSha256 === delivery.endpointSha256 &&
-            delay &&
-            reminder.status === "scheduled"
-          ) {
-            reminder.status = "pending";
-            reminder.nextRetryAt = new Date(now + delay).toISOString();
-            reminder.updatedAt = timestamp;
-          }
+            reminder.notificationNumber === notificationNumber,
+        );
+        if (!existingReminder) {
+          state.notificationDeliveries.push({
+            id: randomUUID(),
+            sessionId: delivery.sessionId,
+            endpointSha256: delivery.endpointSha256,
+            notificationNumber,
+            status: "scheduled",
+            attemptCount: 0,
+            maxAttempts: 5,
+            lastAttemptAt: null,
+            nextRetryAt: new Date(now + pushReminderIntervalMs).toISOString(),
+            leaseToken: null,
+            leaseExpiresAt: null,
+            deliveredAt: null,
+            completedAt: null,
+            lastFailureCode: null,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          });
         }
       } else if (
-        delivery.notificationNumber === 0 &&
         ["expired", "permanently_failed"].includes(nextStatus)
       ) {
         for (const reminder of state.notificationDeliveries) {
           if (
             reminder.sessionId === delivery.sessionId &&
             reminder.endpointSha256 === delivery.endpointSha256 &&
-            reminder.status === "scheduled"
+            reminder.id !== delivery.id &&
+            ["pending", "retryable_failure", "scheduled"].includes(
+              reminder.status,
+            )
           ) {
             setTerminalDelivery(reminder, "cancelled", null, timestamp);
           }

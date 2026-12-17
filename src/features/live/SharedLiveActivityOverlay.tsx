@@ -21,6 +21,7 @@ type ActivityItem =
       id: string;
       sessionId: string;
       name: string;
+      isOwn: boolean;
       lane: number;
     }
   | {
@@ -90,6 +91,7 @@ export function SharedLiveActivityOverlay({
         id: `like:${like.id}`,
         sessionId,
         name: like.displayName,
+        isOwn: like.isOwn === true,
         lane: nextLane.current++ % 4,
       })),
       ...leaves.map((name, index) => ({
@@ -142,12 +144,16 @@ export function SharedLiveActivityOverlay({
         const emoji = item.kind === "like" ? "❤️" : item.emoji;
         const description =
           item.kind === "like"
-            ? "liked"
+            ? "liked the live"
             : item.emoji === "🌹"
               ? "sent a rose"
               : "reacted";
         const likeClass =
-          item.kind === "like" ? "shared-live-activity__reaction--like" : "";
+          item.kind === "like"
+            ? `shared-live-activity__reaction--like${
+                item.isOwn ? " shared-live-activity__reaction--own" : ""
+              }`
+            : "";
         return (
           <div
             className={`shared-live-activity__reaction ${likeClass} shared-live-activity__reaction--${item.lane}`}

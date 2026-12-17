@@ -10,17 +10,19 @@ import {
 import { normalizeUserFacingError } from "../../shared/userFacingError.js";
 
 type LiveConnectionPageProps = {
+  dashboardRole: "business-owner" | "developer";
   token: string | null;
   onBack: () => void;
   onNavigate: (path: string) => void;
   onConnectFlowStart: () => void;
   onConnectFlowSettled: () => void;
-  onConnected: () => void;
+  onConnected: (videoId: string | null) => void;
 };
 
 type ConnectState = "idle" | "saving";
 
 export function LiveConnectionPage({
+  dashboardRole,
   token,
   onBack,
   onConnectFlowStart,
@@ -71,7 +73,7 @@ export function LiveConnectionPage({
           "The server saved a different video than the one in the link. Check the URL and try again.",
         );
       }
-      onConnected();
+      onConnected(savedConnection.videoId);
     } catch (error) {
       setConnectionError(
         normalizeUserFacingError(
@@ -108,11 +110,28 @@ export function LiveConnectionPage({
           >
             Connect a YouTube Live Stream
           </h1>
-          <form
-            aria-busy={isBusy}
-            className="mt-5 grid gap-3"
-            onSubmit={(event) => void handleSubmit(event)}
-          >
+          {dashboardRole === "business-owner" ? (
+            <div className="mt-5 rounded-control border border-border bg-soft-grey/60 p-4">
+              <p className="text-sm font-semibold text-primary">
+                YouTube publishing is managed by the Developer
+              </p>
+              <p className="mt-1 text-xs leading-5 text-secondary">
+                The connected YouTube channel cannot be changed from the Owner
+                account. Use GO LIVE in the Android Owner studio to start a new
+                broadcast on the authorized channel.
+              </p>
+            </div>
+          ) : (
+          <>
+            <p className="mt-4 text-xs leading-5 text-secondary">
+              YouTube channel authorization is managed in Developer App
+              Management.
+            </p>
+            <form
+              aria-busy={isBusy}
+              className="mt-5 grid gap-3"
+              onSubmit={(event) => void handleSubmit(event)}
+            >
             <label
               className="text-sm font-medium text-primary"
               htmlFor="youtube-live-link"
@@ -174,12 +193,14 @@ export function LiveConnectionPage({
                 "Connect Stream"
               )}
             </Button>
-          </form>
+            </form>
+          </>
+          )}
 
           <Button
             className="mt-3 w-full"
             disabled={isBusy}
-            onClick={onConnected}
+            onClick={() => onConnected(connection?.videoId ?? null)}
             type="button"
             variant="secondary"
           >

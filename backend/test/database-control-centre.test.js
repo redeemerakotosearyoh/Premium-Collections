@@ -8,6 +8,7 @@ const rpcNames = [
   "set_live_room_youtube_status",
   "clear_live_room_youtube",
   "set_live_room_session",
+  "end_live_room_session_if_current",
   "report_live_room_youtube_readiness",
   "get_live_room_youtube_readiness",
   "invalidate_live_room_youtube_readiness",
@@ -59,6 +60,7 @@ const deliverySummary = {
 };
 const writeRpcsNotProbed = [
   "set_live_session_pinned_text",
+  "end_live_room_session_if_current",
   "report_live_room_youtube_readiness",
   "invalidate_live_room_youtube_readiness",
   "set_live_customer_moderation",

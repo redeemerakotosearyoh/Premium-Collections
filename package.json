@@ -28,9 +28,15 @@
     "migrations:approved": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-approved-supabase-migrations.ps1",
     "migrations:candidate-preflight": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-approved-supabase-migrations.ps1 -CandidatePreflight",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "android:add": "npx cap add android",
+    "android:sync": "npm run build && npx cap sync android",
+    "android:open": "npx cap open android"
   },
   "dependencies": {
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/cli": "^9.2.0",
+    "@capacitor/core": "^9.2.0",
     "bcryptjs": "^3.0.3",
     "compression": "^1.8.2",
     "dotenv": "^18.0.10",

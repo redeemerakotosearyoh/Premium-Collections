@@ -18,12 +18,13 @@ import type { StreamAppearanceSettings } from "../../live/sharedLiveSessionConte
 type LiveVideoPlaceholderProps = {
   children?: ReactNode;
   announcements: SharedAnnouncement[] | null;
-  liveStatus: "live" | "offline" | "checking" | "unavailable";
+  liveStatus: "live" | "offline" | "checking" | "unavailable" | "ended";
   statusMessage?: string | null;
   overlays?: readonly LiveVideoOverlayMessage[];
   videoId?: string | null;
   isLiveBroadcast?: boolean;
   likeCount?: number | null;
+  likeAggregationAvailable?: boolean;
   viewerCount?: number | null;
   viewers?: readonly SharedLiveViewer[];
   roseCount?: number | null;
@@ -45,6 +46,7 @@ export function LiveVideoPlaceholder({
   videoId = null,
   isLiveBroadcast = false,
   likeCount = null,
+  likeAggregationAvailable = true,
   viewerCount = null,
   viewers = [],
   roseCount = null,
@@ -82,6 +84,7 @@ export function LiveVideoPlaceholder({
         className="customer-live-info"
         liveStatus={playback.status === "ended" ? "ended" : liveStatus}
         likeCount={likeCount}
+        likeAggregationAvailable={likeAggregationAvailable}
         viewerCount={viewerCount}
         viewers={viewers}
         roseCount={roseCount}

@@ -132,7 +132,7 @@ export function CustomerPushNotifications({
         }
         className={
           variant === "live-room"
-            ? "inline-flex min-h-10 shrink-0 items-center justify-center gap-1.5 rounded-pill bg-[#B8E65C] px-3 text-xs font-semibold text-charcoal shadow-sm transition-colors hover:bg-[#c8ee7f] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 disabled:opacity-60"
+            ? "inline-flex size-10 shrink-0 items-center justify-center rounded-full border border-white/20 bg-black/45 p-0 text-white/85 shadow-sm backdrop-blur-sm transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 disabled:opacity-60"
             : "inline-flex size-10 shrink-0 items-center justify-center rounded-control border border-white/20 bg-white/10 text-white hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
         }
         disabled={variant === "live-room" && push.status === "working"}
@@ -148,19 +148,21 @@ export function CustomerPushNotifications({
         {variant === "live-room" ? (
           <>
             <BellRing aria-hidden="true" size={15} />
-            {push.status === "subscribed"
-              ? "Alerts on"
-              : push.status === "denied"
-                ? "Alerts blocked"
-                : push.status === "unsupported"
-                  ? "Alerts unavailable"
-                  : push.status === "disabled" || push.status === "dismissed"
-                    ? "Alerts off"
-                : push.status === "working"
-                  ? "Updating…"
-                  : push.status === "checking"
-                    ? "Checking…"
-                    : "Alerts"}
+            <span className="sr-only">
+              {push.status === "subscribed"
+                ? "Alerts on"
+                : push.status === "denied"
+                  ? "Alerts blocked"
+                  : push.status === "unsupported"
+                    ? "Alerts unavailable"
+                    : push.status === "disabled" || push.status === "dismissed"
+                      ? "Alerts off"
+                      : push.status === "working"
+                        ? "Updating…"
+                        : push.status === "checking"
+                          ? "Checking…"
+                          : "Alerts"}
+            </span>
           </>
         ) : push.status === "subscribed" ? (
           <Bell aria-hidden="true" size={17} />

@@ -26,6 +26,22 @@ foreach ($functionName in $functionNames) {
   Invoke-Expression $functionAst.Extent.Text
 }
 
+$approvedBatchBlock = [regex]::Match(
+  $runnerSource,
+  '(?s)\$approvedBatch\s*=\s*@\((.*?)\)'
+)
+$approvedBatchFiles = @(
+  [regex]::Matches(
+    $approvedBatchBlock.Groups[1].Value,
+    '"(\d{14}_[A-Za-z0-9_-]+\.sql)"'
+  ) | ForEach-Object { $_.Groups[1].Value }
+)
+if (-not $approvedBatchBlock.Success -or
+    $approvedBatchFiles.Count -ne 1 -or
+    $approvedBatchFiles[0] -ne "20261215210000_youtube_channel_identity.sql") {
+  throw "The approved production batch must contain only the explicitly approved channel-identity migration."
+}
+
 $remainingDeferred = @(
   Get-UnresolvedPendingMigrationVersions `
     -PendingVersions @("20261202090000", "20261208150000") `
@@ -120,6 +136,7 @@ $requiredSafeguards = @(
   "Candidate preflight is read-only and cannot be combined with migration application.",
   "Remote migration history does not match the exact approved and explicitly deferred migration scope.",
   'Type APPLY $projectRef to apply the exact authorized migration batch',
+  '$script:currentExecutionStage = "production_apply_preconditions"',
   "Get-UnresolvedPendingMigrationVersions",
   '--dry-run --skip-vault',
   '--skip-vault --yes',

@@ -43,17 +43,9 @@ type CustomerCommentsPanelBaseProps = {
   isBusy?: boolean;
   interactionDisabledMessage?: string | null;
   interactionHint?: string;
-  showClaimHint?: boolean;
 };
 
 type CustomerCommentsPanelProps = CustomerCommentsPanelBaseProps;
-
-function formatCommentTime(timestamp: number) {
-  return new Intl.DateTimeFormat(undefined, {
-    hour: "numeric",
-    minute: "2-digit",
-  }).format(new Date(timestamp));
-}
 
 export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
   const {
@@ -71,8 +63,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
     onLoadOlderComments,
     isMuted = false,
     interactionDisabledMessage = null,
-    interactionHint = "Tap the video to like · type W to claim",
-    showClaimHint = true,
+    interactionHint = "Tap the video to like.",
   } = props;
   const [message, setMessage] = useState("");
   const [isSending, setIsSending] = useState(false);
@@ -258,8 +249,6 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
         ) : (
           <ul className="grid gap-3">
             {comments.map((comment) => {
-              const isClaim = comment.message.trim().toUpperCase() === "W";
-
               return (
                 <li className="live-comment-entry" key={comment.id}>
                   <div className="min-w-0 flex-1">
@@ -271,13 +260,6 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
                         {comment.message}
                       </span>
                     </p>
-                    <div className="live-comment-entry__meta">
-                      {comment.isOwn && <Badge>You</Badge>}
-                      <time dateTime={new Date(comment.createdAt).toISOString()}>
-                        {formatCommentTime(comment.createdAt)}
-                      </time>
-                    </div>
-                    {isClaim && <Badge className="mt-1">Garment claim · W</Badge>}
                   </div>
                 </li>
               );
@@ -300,20 +282,13 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
           className={`live-comment-composer grid min-w-0 grid-cols-1 gap-1.5${isComposerFocused ? " live-comment-composer--expanded" : ""}`}
           onSubmit={handleSubmit}
         >
-          {showClaimHint && (
-            <p className="sr-only" id="live-comment-claim-hint">
-              Type W to claim a garment.
-            </p>
-          )}
           <label className="sr-only" htmlFor="live-comment-input">
             Write a comment
           </label>
           <div className="live-comment-composer__field relative w-full min-w-0">
             <input
               aria-describedby={
-                showClaimHint
-                  ? "live-comment-claim-hint live-comment-interaction-hint"
-                  : "live-comment-interaction-hint"
+                "live-comment-interaction-hint"
               }
               autoComplete="off"
               className="min-h-11 w-full min-w-0 rounded-pill border border-white/20 bg-white/95 px-4 pr-12 text-sm text-primary placeholder:text-muted focus-visible:border-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
@@ -325,7 +300,15 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
               ref={commentInputRef}
               onChange={(event) => setMessage(event.target.value)}
               onFocus={() => setIsComposerFocused(true)}
-              onBlur={() => setIsComposerFocused(false)}
+              onBlur={(event) => {
+                if (
+                  event.relatedTarget instanceof Element &&
+                  event.relatedTarget.closest(".live-comment-composer__send")
+                ) {
+                  return;
+                }
+                setIsComposerFocused(false);
+              }}
               placeholder="Add comment..."
               style={{ textAlign: "left" }}
               type="text"
@@ -415,7 +398,7 @@ export function CustomerCommentsPanel(props: CustomerCommentsPanelProps) {
 
       {actionNotice && (
         <p
-          className="rounded-control border border-white/15 bg-white/[0.08] px-3 py-2 text-xs leading-5 text-white/80"
+          className="live-action-feedback"
           role="status"
         >
           {actionNotice}

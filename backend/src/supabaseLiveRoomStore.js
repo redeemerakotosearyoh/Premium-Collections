@@ -263,6 +263,7 @@ export class SupabaseLiveRoomStore {
     videoId,
     updatedByIdentity = updatedBy,
     connectionGeneration = null,
+    expectedSessionId = null,
   ) {
     if (connectionGeneration === null && typeof videoId === "string") {
       const connection = await this.getYouTubeConnection();
@@ -275,23 +276,42 @@ export class SupabaseLiveRoomStore {
       !updatedByIdentity.trim() ||
       !Number.isSafeInteger(connectionGeneration) ||
       connectionGeneration < 1 ||
+      (expectedSessionId !== null &&
+        (isLive ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+            expectedSessionId,
+          ))) ||
       (isLive &&
         (!/^[A-Za-z0-9_-]{11}$/.test(videoId ?? "")))
     ) {
       throw new Error("The shared live-session update is invalid.");
     }
-    const result = await this.#client.request("POST", "rpc/set_live_room_session", {
-      body: {
-        p_is_live: isLive,
-        p_actor_role: updatedBy,
-        p_video_id: videoId,
-        p_actor_identity: updatedByIdentity,
-        p_connection_generation: connectionGeneration,
+    const result = await this.#client.request(
+      "POST",
+      expectedSessionId
+        ? "rpc/end_live_room_session_if_current"
+        : "rpc/set_live_room_session",
+      {
+        body: expectedSessionId
+          ? {
+              p_expected_session_id: expectedSessionId,
+              p_actor_role: updatedBy,
+              p_actor_identity: updatedByIdentity,
+              p_connection_generation: connectionGeneration,
+            }
+          : {
+              p_is_live: isLive,
+              p_actor_role: updatedBy,
+              p_video_id: videoId,
+              p_actor_identity: updatedByIdentity,
+              p_connection_generation: connectionGeneration,
+            },
       },
-    });
+    );
     return {
       session: publicSession(readSession(result?.session)),
       changed: result?.changed === true,
+      stale: result?.stale === true,
     };
   }
 

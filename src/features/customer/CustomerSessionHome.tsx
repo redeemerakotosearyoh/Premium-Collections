@@ -9,9 +9,8 @@ import type { CustomerEntryDetails } from "./types";
 
 type CustomerSessionHomeProps = {
   customer: CustomerEntryDetails;
-  isLiveVideoUnavailable?: boolean;
   notificationNotice?: string | null;
-  waitingState?: "searching" | "preparing" | "connecting" | "reconnecting" | "ended";
+  waitingState?: "checking" | "reconnecting" | "offline";
   isLiveInvitationReady?: boolean;
   onEditName: () => void;
   onRetryLive?: () => void;
@@ -21,9 +20,8 @@ type CustomerSessionHomeProps = {
 
 export function CustomerSessionHome({
   customer,
-  isLiveVideoUnavailable = false,
   notificationNotice = null,
-  waitingState = "searching",
+  waitingState = "offline",
   isLiveInvitationReady = false,
   onEditName,
   onRetryLive,
@@ -37,6 +35,8 @@ export function CustomerSessionHome({
         : `@${customer.tiktokName}`,
     [customer.tiktokName],
   );
+  const showOfflineIllustration =
+    waitingState === "offline" && !isLiveInvitationReady;
 
   return (
     <div className="customer-session-home flex h-[100svh] min-h-[100svh] flex-col overflow-hidden bg-[#f7f6f3] text-primary">
@@ -66,20 +66,24 @@ export function CustomerSessionHome({
         />
       </header>
 
-      <main className="mx-auto grid min-h-0 w-full max-w-7xl flex-1 grid-cols-1 items-center gap-1 overflow-x-hidden overflow-y-auto px-3 pb-3 pt-1 sm:px-8 lg:grid-cols-[minmax(0,0.96fr)_minmax(0,1.04fr)] lg:gap-8 lg:py-4">
-        <div className="order-1 mx-auto w-full max-w-[30rem] lg:max-w-[38rem]">
-          <figure className="customer-offline-character h-[clamp(11rem,36svh,29rem)] w-full lg:h-[min(86svh,52rem)]">
-            <img
-              alt="Daavi, wearing a pink top and olive skirt, presenting the live shopping experience."
-              className="h-full w-full object-contain object-bottom"
-              decoding="async"
-              fetchPriority="high"
-              height={1152}
-              src="/assets/premium-collections-offline-character.png"
-              width={768}
-            />
-          </figure>
-        </div>
+      <main
+        className={`mx-auto grid min-h-0 w-full max-w-7xl flex-1 grid-cols-1 items-center gap-1 overflow-x-hidden overflow-y-auto px-3 pb-3 pt-1 sm:px-8 ${showOfflineIllustration ? "lg:grid-cols-[minmax(0,0.96fr)_minmax(0,1.04fr)] lg:gap-8 lg:py-4" : "lg:grid-cols-1 lg:py-4"}`}
+      >
+        {showOfflineIllustration && (
+          <div className="order-1 mx-auto w-full max-w-[30rem] lg:max-w-[38rem]">
+            <figure className="customer-offline-character h-[clamp(11rem,36svh,29rem)] w-full lg:h-[min(86svh,52rem)]">
+              <img
+                alt="Daavi, wearing a pink top and olive skirt, presenting the live shopping experience."
+                className="h-full w-full object-contain object-bottom"
+                decoding="async"
+                fetchPriority="high"
+                height={1152}
+                src="/assets/premium-collections-offline-character.png"
+                width={768}
+              />
+            </figure>
+          </div>
+        )}
 
         <section
           aria-labelledby="customer-offline-title"
@@ -102,15 +106,11 @@ export function CustomerSessionHome({
                 ) : (
                   <>
                     <span className="customer-offline-searching-label__text customer-offline-searching-label__text--typing">
-                      {waitingState === "preparing"
-                        ? "OWNER PREPARING"
-                        : waitingState === "connecting"
-                          ? "CONNECTING TO LIVE…"
-                          : waitingState === "reconnecting"
-                            ? "RECONNECTING"
-                            : waitingState === "ended"
-                              ? "LIVE ENDED"
-                              : "NOT LIVE"}
+                      {waitingState === "checking"
+                        ? "CHECKING LIVE STATUS…"
+                        : waitingState === "reconnecting"
+                          ? "LIVE STATUS UNAVAILABLE"
+                          : "NOT LIVE"}
                     </span>
                     <span
                       aria-hidden="true"
@@ -126,21 +126,17 @@ export function CustomerSessionHome({
             >
               {isLiveInvitationReady
                 ? "Daavi is live now."
-                : waitingState === "connecting"
-                  ? "Connecting to Daavi’s live stream."
-                  : waitingState === "preparing"
-                    ? "Daavi is getting ready to go live."
-                    : waitingState === "reconnecting"
-                      ? "Reconnecting to Daavi’s live stream."
-                      : waitingState === "ended"
-                        ? "This live session has ended."
-                        : "Daavi is not currently live."}
+                : waitingState === "checking"
+                  ? "Checking whether Daavi is live."
+                  : waitingState === "reconnecting"
+                    ? "Daavi’s live status is temporarily unavailable."
+                    : "Daavi is not currently live."}
             </h1>
             {isLiveInvitationReady ? (
               <div className="mx-auto mt-4 grid max-w-lg gap-3">
                 <p className="text-sm leading-6 text-[#69665f]">
-                  The verified live stream is ready. Tap below to join Daavi in
-                  the live room.
+                  The Premium Collections live session is active. The video may
+                  still be starting; you can join now.
                 </p>
                 <button
                   className="customer-live-join-button inline-flex min-h-14 w-full items-center justify-center rounded-full bg-[#B8E65C] px-6 py-3 text-sm font-black tracking-[0.12em] text-[#171717] shadow-[0_8px_24px_rgba(80,100,35,0.2)] transition-transform hover:-translate-y-0.5 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#573b48]/25 disabled:cursor-wait disabled:opacity-70"
@@ -150,15 +146,14 @@ export function CustomerSessionHome({
                   JOIN LIVE
                 </button>
               </div>
-            ) : isLiveVideoUnavailable || waitingState === "reconnecting" ? (
+            ) : waitingState === "reconnecting" ? (
               <div
                 className="mx-auto mt-3 grid max-w-lg gap-3 rounded-control border border-[#e1dadd] bg-white/80 px-4 py-3 text-sm leading-5 text-[#573b48]"
                 role="status"
               >
                 <p>
-                  {waitingState === "reconnecting"
-                    ? "The live stream needs another connection check. Retry to refresh its verified playback status."
-                    : "The live stream is getting ready. Stay here while Premium Collections verifies playback."}
+                  The live-session status could not be refreshed. Retry to check
+                  whether Daavi is live.
                 </p>
                 {onRetryLive && (
                   <button
@@ -166,7 +161,7 @@ export function CustomerSessionHome({
                     onClick={onRetryLive}
                     type="button"
                   >
-                    CHECK CONNECTION
+                    CHECK LIVE STATUS
                   </button>
                 )}
               </div>

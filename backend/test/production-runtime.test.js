@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { once } from "node:events";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import bcrypt from "bcryptjs";
 import { createApp, startServer } from "../src/server.js";
+import { SharedLiveOperationsStore } from "../src/sharedLiveOperationsStore.js";
 
 const temporaryDirectory = await mkdtemp(
   join(tmpdir(), "daavis-live-production-runtime-"),
@@ -48,9 +50,24 @@ const environment = {
 };
 let databaseOperational = true;
 let readinessCheck = () => Promise.resolve(databaseOperational);
+let publisherConfigRequests = 0;
+const testPublisherConfig = {
+  ingestionAddress: "rtmps://ingest.example.test",
+  streamName: "native-route-test-key",
+};
+const sharedLiveOperationsStore = new SharedLiveOperationsStore({
+  filePath: join(temporaryDirectory, "shared-live-operations.json"),
+});
 const app = createApp({
   env: environment,
   frontendDistDirectory,
+  sharedLiveOperationsStore,
+  youtubeLiveService: {
+    async getPublisherConfig() {
+      publisherConfigRequests += 1;
+      return testPublisherConfig;
+    },
+  },
   databaseControlCentre: {
     async inspect() {
       return { databaseOperational };
@@ -200,6 +217,69 @@ test("separate frontend origins receive explicit CORS authorization", async () =
   });
   assert.equal(rejected.status, 404);
   assert.equal(rejected.headers.get("access-control-allow-origin"), null);
+});
+
+test("browser requests cannot read the native YouTube publisher configuration", async () => {
+  let developerToken;
+  for (const [loginPath, username, password] of [
+    ["/api/dev-auth/login", environment.DEV_AUTH_USERNAME, ownerPassword],
+    ["/api/dev-admin/login", environment.DEV_ADMIN_USERNAME, developerPassword],
+  ]) {
+    const login = await fetch(`${origin}${loginPath}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+    assert.equal(login.status, 200);
+    const { token } = await login.json();
+    if (loginPath === "/api/dev-admin/login") developerToken = token;
+    const response = await fetch(
+      `${origin}/api/youtube/live/publisher-config?broadcastId=test-broadcast`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Origin: "https://premium.example",
+          "Sec-Fetch-Site": "same-origin",
+          "Sec-Fetch-Mode": "cors",
+          "Sec-Fetch-Dest": "empty",
+          "X-Premium-Collections-Publisher": "android-native",
+        },
+      },
+    );
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), {
+      error: "The native publisher configuration is unavailable.",
+    });
+  }
+  assert.equal(publisherConfigRequests, 0);
+
+  assert.equal(typeof developerToken, "string");
+  const nativeStyleResponse = await new Promise((resolve, reject) => {
+    const request = httpRequest(
+      `${origin}/api/youtube/live/publisher-config?broadcastId=test-broadcast`,
+      {
+        headers: {
+          Authorization: `Bearer ${developerToken}`,
+          "X-Premium-Collections-Publisher": "android-native",
+        },
+      },
+      (response) => {
+        const chunks = [];
+        response.on("data", (chunk) => chunks.push(chunk));
+        response.on("end", () =>
+          resolve({
+            status: response.statusCode,
+            body: Buffer.concat(chunks).toString("utf8"),
+          }),
+        );
+      },
+    );
+    request.on("error", reject);
+    request.end();
+  });
+  assert.equal(nativeStyleResponse.status, 200);
+  assert.deepEqual(JSON.parse(nativeStyleResponse.body), testPublisherConfig);
+  assert.equal(publisherConfigRequests, 1);
 });
 
 test("application shutdown closes active SSE streams", async () => {

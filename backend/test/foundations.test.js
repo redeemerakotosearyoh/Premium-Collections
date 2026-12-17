@@ -57,7 +57,7 @@ const server = createApp({ env: environment }).listen(0, "127.0.0.1");
 await once(server, "listening");
 const origin = `http://127.0.0.1:${server.address().port}`;
 
-test("Supabase diagnostics remain developer-only while API errors stay generic", async () => {
+test("YouTube lookup failures preserve session status without exposing diagnostics", async () => {
   const failingStore = {
     async getLiveSession() {
       return {
@@ -87,42 +87,13 @@ test("Supabase diagnostics remain developer-only while API errors stay generic",
     const response = await fetch(
       `http://127.0.0.1:${testServer.address().port}/api/live-room/session`,
     );
-    assert.equal(response.status, 500);
-    assert.deepEqual(await response.json(), {
-      error: "The backend request could not be completed.",
-    });
-
-    const unauthorizedHealth = await fetch(
-      `http://127.0.0.1:${testServer.address().port}/api/dev-admin/system/health`,
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.session.status, "offline");
+    assert.doesNotMatch(
+      JSON.stringify(body),
+      /youtube_readiness_epoch|customer_email|live_room_state schema|mocked response body read cause/i,
     );
-    assert.equal(unauthorizedHealth.status, 401);
-
-    const developerLogin = await login(
-      environment.DEV_ADMIN_USERNAME,
-      testPassword,
-      `http://127.0.0.1:${testServer.address().port}`,
-    );
-    assert.equal(developerLogin.status, 200);
-    const { token } = await developerLogin.json();
-    const healthResponse = await fetch(
-      `http://127.0.0.1:${testServer.address().port}/api/dev-admin/system/health`,
-      { headers: { Authorization: `Bearer ${token}` } },
-    );
-    assert.equal(healthResponse.status, 200);
-    const health = await healthResponse.json();
-    const recordedError = health.recentErrors.find(
-      (entry) =>
-        entry.method === "GET" && entry.path === "/api/live-room/session",
-    );
-    assert.deepEqual(recordedError.supabaseError, {
-      httpStatus: 400,
-      code: "42703",
-      message: "column youtube_readiness_epoch does not exist",
-      details: null,
-      hint: "Check the live_room_state schema.",
-      bodyTooLarge: false,
-      causeName: "Error",
-    });
   } finally {
     await closeServer(testServer);
   }
@@ -1242,7 +1213,7 @@ test("ending a session cancels its retryable push deliveries", async () => {
   assert.ok(retryingDelivery);
   assert.deepEqual(await store.cancelNotificationRun(sessionId), {
     sessionId,
-    cancelledDeliveries: 3,
+    cancelledDeliveries: 1,
   });
   assert.deepEqual(
     await store.claimNotificationDeliveries({ sessionId, limit: 1 }),

@@ -9,6 +9,7 @@ import {
 } from "../../shared/retryPolicy.js";
 import { refreshOnForeground } from "../../shared/refreshOnForeground.js";
 import { createCoalescedTaskScheduler } from "../../shared/coalescedTaskScheduler.js";
+import { markOwnLikeActivityEvents } from "./sharedLiveActivity.ts";
 
 export type SharedLiveMessage = {
   id: string;
@@ -39,6 +40,7 @@ export type SharedLiveActivityEvent = {
   displayName: string;
   createdAt: string;
   requestId?: string;
+  isOwn?: boolean;
 };
 
 export type SharedLiveClaim = {
@@ -151,6 +153,7 @@ export type SharedLiveOperationsSnapshot = {
   reactions: SharedLiveReaction[];
   activityEvents: SharedLiveActivityEvent[];
   likeCount: number | null;
+  likeAggregationAvailable: boolean;
   roseCount: number | null;
   viewerCount: number | null;
   followerCount: number | null;
@@ -219,6 +222,7 @@ export function useSharedLiveOperations({
     sessionId: string;
     count: number;
   }>>([]);
+  const ownLikeRequestIds = useRef(new Set<string>());
   const likeRetryAttempts = useRef<Record<string, number>>({});
   const likeFlushInFlight = useRef(false);
   const likeInFlightRequestId = useRef<string | null>(null);
@@ -254,10 +258,24 @@ export function useSharedLiveOperations({
       if (!response.ok) {
         throw new Error(await readApiError(response));
       }
-      const nextSnapshot = parseSnapshot(await readJson(response));
+      const parsedSnapshot = parseSnapshot(await readJson(response));
       if (latestRead.current !== readId) {
         return { success: true, retryable: true } as const;
       }
+      const current = snapshotRef.current;
+      const sessionChanged =
+        !current ||
+        current.session.sessionId !== parsedSnapshot.session.sessionId;
+      if (sessionChanged) {
+        ownLikeRequestIds.current.clear();
+      }
+      const nextSnapshot = {
+        ...parsedSnapshot,
+        activityEvents: markOwnLikeActivityEvents(
+          parsedSnapshot.activityEvents,
+          ownLikeRequestIds.current,
+        ),
+      };
       pendingLikeBatches.current = pendingLikeBatches.current.filter(
         (batch) =>
           batch.sessionId === nextSnapshot.session.sessionId &&
@@ -282,16 +300,26 @@ export function useSharedLiveOperations({
           0,
         ),
       );
-      const current = snapshotRef.current;
-      const sessionChanged =
-        !current || current.session.sessionId !== nextSnapshot.session.sessionId;
       const mergedSnapshot =
         !sessionChanged && current
           ? {
               ...nextSnapshot,
-              messages: mergeMessages(current.messages, nextSnapshot.messages),
+              messages: mergeMessages(
+                current.messages.filter(
+                  (message) =>
+                    message.sessionId === nextSnapshot.session.sessionId,
+                ),
+                nextSnapshot.messages,
+                nextSnapshot.session.sessionId,
+              ),
             }
-          : nextSnapshot;
+          : {
+              ...nextSnapshot,
+              messages: nextSnapshot.messages.filter(
+                (message) =>
+                  message.sessionId === nextSnapshot.session.sessionId,
+              ),
+            };
       const pendingForSession =
         pendingReactionCounts.current[nextSnapshot.session.sessionId ?? ""] ??
         {};
@@ -380,7 +408,14 @@ export function useSharedLiveOperations({
       if (latest?.session.sessionId === current.session.sessionId) {
         const mergedSnapshot = {
           ...latest,
-          messages: mergeMessages(latest.messages, page.messages),
+          messages: mergeMessages(
+            latest.messages.filter(
+              (message) =>
+                message.sessionId === latest.session.sessionId,
+            ),
+            page.messages,
+            latest.session.sessionId,
+          ),
         };
         snapshotRef.current = mergedSnapshot;
         setSnapshot(mergedSnapshot);
@@ -536,7 +571,7 @@ export function useSharedLiveOperations({
           likeCount: Math.max(latest.likeCount ?? 0, result.likeCount),
           activityEvents: mergeActivityEvents(
             latest.activityEvents,
-            result.activityEvent,
+            { ...result.activityEvent, isOwn: true },
           ),
         };
         snapshotRef.current = updated;
@@ -642,12 +677,20 @@ export function useSharedLiveOperations({
       lastPendingBatch.count < 50
     ) {
       lastPendingBatch.count += 1;
+      ownLikeRequestIds.current.add(lastPendingBatch.requestId);
     } else {
+      const requestId = crypto.randomUUID();
       pendingLikeBatches.current.push({
-        requestId: crypto.randomUUID(),
+        requestId,
         sessionId,
         count: 1,
       });
+      ownLikeRequestIds.current.add(requestId);
+    }
+    while (ownLikeRequestIds.current.size > 500) {
+      const oldest = ownLikeRequestIds.current.values().next().value;
+      if (oldest === undefined) break;
+      ownLikeRequestIds.current.delete(oldest);
     }
 
     setPendingLikeCount(
@@ -863,6 +906,8 @@ function parseSnapshot(value: unknown): SharedLiveOperationsSnapshot {
       (typeof value.likeCount !== "number" ||
         !Number.isSafeInteger(value.likeCount) ||
         value.likeCount < 0))
+    || (value.likeAggregationAvailable !== undefined &&
+      typeof value.likeAggregationAvailable !== "boolean")
     || (value.roseCount !== undefined &&
       value.roseCount !== null &&
       (typeof value.roseCount !== "number" ||
@@ -907,6 +952,7 @@ function parseSnapshot(value: unknown): SharedLiveOperationsSnapshot {
       parseLiveActivityEvent,
     ),
     likeCount: value.likeCount ?? null,
+    likeAggregationAvailable: value.likeAggregationAvailable !== false,
     roseCount: value.roseCount ?? null,
     viewerCount: value.viewerCount ?? null,
     followerCount: value.followerCount ?? null,
@@ -1074,10 +1120,18 @@ function microsecondRemainder(timestamp: string): number {
 function mergeMessages(
   current: SharedLiveMessage[],
   incoming: SharedLiveMessage[],
+  sessionId: string | null,
 ): SharedLiveMessage[] {
-  const byId = new Map(current.map((message) => [message.id, message]));
+  if (!sessionId) return [];
+  const byId = new Map(
+    current
+      .filter((message) => message.sessionId === sessionId)
+      .map((message) => [message.id, message]),
+  );
   for (const message of incoming) {
-    byId.set(message.id, message);
+    if (message.sessionId === sessionId) {
+      byId.set(message.id, message);
+    }
   }
   return [...byId.values()].sort(compareLiveMessageOrder);
 }

@@ -10,6 +10,7 @@ import { SharedConnectionReadGuard } from "./sharedConnectionReadGuard";
 import {
   SharedLiveSessionContext,
   DEFAULT_STREAM_APPEARANCE,
+  isSessionSnapshotAtLeastAsCurrent,
   type LiveSessionMutation,
   type SharedLiveSession,
 } from "./sharedLiveSessionContext";
@@ -42,6 +43,7 @@ export function SharedLiveSessionProvider({
   const [session, setSession] = useState<SharedLiveSession | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const sessionRef = useRef<SharedLiveSession | null>(null);
   const [readGuard] = useState(() => new SharedConnectionReadGuard());
   const refreshPromiseRef = useRef<Promise<LiveSessionRefreshResult> | null>(
     null,
@@ -49,14 +51,32 @@ export function SharedLiveSessionProvider({
   const eventStreamFailedRef = useRef(false);
   const fallbackPollTerminalRef = useRef(false);
   const fallbackPollRef = useRef<BackoffPoller | null>(null);
+  const customerWaitingRef = useRef(false);
+  const lastSessionUpdateAtRef = useRef<number | null>(null);
+
+  const acceptSession = useCallback((nextSession: SharedLiveSession) => {
+    if (
+      sessionRef.current &&
+      !isSessionSnapshotAtLeastAsCurrent(nextSession, sessionRef.current)
+    ) {
+      return false;
+    }
+    sessionRef.current = nextSession;
+    setSession(nextSession);
+    setError(null);
+    return true;
+  }, []);
 
   const setCustomerWaitingForLive = useCallback((waiting: boolean) => {
+    customerWaitingRef.current = waiting;
+    if (!waiting) {
+      fallbackPollRef.current?.stop();
+      return;
+    }
     if (eventStreamFailedRef.current) {
       if (!fallbackPollTerminalRef.current) {
         fallbackPollRef.current?.start();
       }
-    } else if (!waiting) {
-      fallbackPollRef.current?.stop();
     }
   }, []);
 
@@ -70,7 +90,9 @@ export function SharedLiveSessionProvider({
       let status: number | null = null;
       let retryAfterMs: number | null = null;
       try {
-        const response = await fetchWithTimeout("/api/live-room/session");
+        const response = await fetchWithTimeout("/api/live-room/session", {
+          cache: "no-store",
+        });
         status = response.status;
         retryAfterMs = parseRetryAfterMs(
           response.headers.get("Retry-After"),
@@ -84,8 +106,9 @@ export function SharedLiveSessionProvider({
         if (!readGuard.isCurrentRead(read)) {
           return { success: true, retryable: true };
         }
-        setSession(nextSession);
-        setError(null);
+        if (acceptSession(nextSession)) {
+          lastSessionUpdateAtRef.current = Date.now();
+        }
         return { success: true, retryable: true };
       } catch (requestError) {
         if (!readGuard.isCurrentRead(read)) {
@@ -117,7 +140,7 @@ export function SharedLiveSessionProvider({
         refreshPromiseRef.current = null;
       }
     }
-  }, [readGuard]);
+  }, [acceptSession, readGuard]);
   const refresh = useCallback(async () => {
     await refreshWithOutcome();
   }, [refreshWithOutcome]);
@@ -126,9 +149,15 @@ export function SharedLiveSessionProvider({
     async (
       action: "start" | "end",
       token: string | null,
+      expectedSessionId: string | null = null,
     ): Promise<LiveSessionMutation> => {
       if (!token) {
         throw new Error("Your dashboard session is missing. Sign in again.");
+      }
+      if (action === "end" && !expectedSessionId) {
+        throw new Error(
+          "The current Premium Collections session could not be identified. Refresh before ending it.",
+        );
       }
 
       let response: Response;
@@ -141,7 +170,9 @@ export function SharedLiveSessionProvider({
               Authorization: `Bearer ${token}`,
               "Content-Type": "application/json",
             },
-            body: JSON.stringify({}),
+            body: JSON.stringify(
+              action === "end" ? { sessionId: expectedSessionId } : {},
+            ),
           },
         );
       } catch {
@@ -152,6 +183,17 @@ export function SharedLiveSessionProvider({
 
       const payload = await readResponsePayload(response);
       if (!response.ok) {
+        if (
+          action === "end" &&
+          response.status === 409 &&
+          isRecord(payload) &&
+          "session" in payload
+        ) {
+          const currentSession = parseSessionPayload(payload);
+          readGuard.noteConnectionUpdate();
+          acceptSession(currentSession);
+          setIsLoading(false);
+        }
         throw new Error(readApiError(payload, response.status));
       }
 
@@ -166,8 +208,13 @@ export function SharedLiveSessionProvider({
       }
 
       readGuard.noteConnectionUpdate();
-      setSession(nextSession);
-      setError(null);
+      if (acceptSession(nextSession)) {
+        lastSessionUpdateAtRef.current = Date.now();
+      }
+      const responseObject: Record<string, unknown> = isRecord(payload)
+        ? payload
+        : {};
+      const youtubeBroadcastEnd = responseObject.youtubeBroadcastEnd;
       return {
         session: nextSession,
         changed: payload.changed,
@@ -182,9 +229,20 @@ export function SharedLiveSessionProvider({
                 ...readNotificationCounts(payload.notifications),
               }
             : undefined,
+        youtubeBroadcastEnd:
+          action === "end" &&
+          isRecord(youtubeBroadcastEnd) &&
+          typeof youtubeBroadcastEnd.status === "string"
+            ? {
+                status: youtubeBroadcastEnd.status,
+                ...(typeof youtubeBroadcastEnd.error === "string"
+                  ? { error: youtubeBroadcastEnd.error }
+                  : {}),
+              }
+            : undefined,
       };
     },
-    [readGuard],
+    [acceptSession, readGuard],
   );
 
   const startSession = useCallback(
@@ -192,7 +250,8 @@ export function SharedLiveSessionProvider({
     [mutateSession],
   );
   const endSession = useCallback(
-    (token: string | null) => mutateSession("end", token),
+    (token: string | null, expectedSessionId: string | null) =>
+      mutateSession("end", token, expectedSessionId),
     [mutateSession],
   );
   const updateAppearance = useCallback(
@@ -225,17 +284,19 @@ export function SharedLiveSessionProvider({
       }
       const nextSession = parseSessionPayload(payload);
       readGuard.noteConnectionUpdate();
-      setSession(nextSession);
-      setError(null);
+      if (acceptSession(nextSession)) {
+        lastSessionUpdateAtRef.current = Date.now();
+      }
       return { session: nextSession, changed: payload.changed };
     },
-    [readGuard],
+    [acceptSession, readGuard],
   );
   useEffect(() => {
+    lastSessionUpdateAtRef.current = Date.now();
     void refreshWithOutcome();
     const fallbackPoll = createBackoffPoller(refreshWithOutcome, {
-      baseDelayMs: 2_500,
-      maxDelayMs: 15_000,
+      baseDelayMs: 30_000,
+      maxDelayMs: 60_000,
       onTerminal: () => {
         fallbackPollTerminalRef.current = true;
       },
@@ -255,12 +316,14 @@ export function SharedLiveSessionProvider({
         const nextSession = parseSessionPayload(
           JSON.parse((event as MessageEvent<string>).data),
         );
+        if (!acceptSession(nextSession)) {
+          return;
+        }
         readGuard.noteConnectionUpdate();
         eventStreamFailedRef.current = false;
         fallbackPollTerminalRef.current = false;
         fallbackPoll.stop();
-        setSession(nextSession);
-        setError(null);
+        lastSessionUpdateAtRef.current = Date.now();
         setIsLoading(false);
       } catch (eventError) {
         setError(
@@ -278,6 +341,20 @@ export function SharedLiveSessionProvider({
       }
     };
     const stopForegroundRefresh = refreshOnForeground(refreshWithOutcome);
+    const handleOnline = () => {
+      void refreshWithOutcome();
+    };
+    window.addEventListener("online", handleOnline);
+    const updateWatchdog = window.setInterval(() => {
+      if (
+        customerWaitingRef.current &&
+        !fallbackPollTerminalRef.current &&
+        lastSessionUpdateAtRef.current !== null &&
+        Date.now() - lastSessionUpdateAtRef.current >= 30_000
+      ) {
+        fallbackPoll.start();
+      }
+    }, 5_000);
 
     if (eventStreamFailedRef.current && !fallbackPollTerminalRef.current) {
       fallbackPoll.start();
@@ -286,10 +363,12 @@ export function SharedLiveSessionProvider({
     return () => {
       updates.close();
       fallbackPoll.stop();
+      window.clearInterval(updateWatchdog);
+      window.removeEventListener("online", handleOnline);
       fallbackPollRef.current = null;
       stopForegroundRefresh();
     };
-  }, [readGuard, refreshWithOutcome]);
+  }, [acceptSession, readGuard, refreshWithOutcome]);
 
   const value = useMemo(
     () => ({

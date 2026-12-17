@@ -50,6 +50,64 @@ test("concurrent live-session reads share one Supabase request", async () => {
   assert.equal(sessions[1].status, "live");
 });
 
+test("Supabase ends only the expected app session through its conditional RPC", async () => {
+  const expectedSessionId = "f3000000-0000-4000-8000-000000000003";
+  const requests = [];
+  const session = {
+    sessionId: expectedSessionId,
+    videoId: "abcdefghijk",
+    status: "live",
+    readinessEpoch: 2,
+    entryVerification: "youtube-confirmed",
+    playbackStatus: "playing",
+    playbackReady: true,
+    startedAt: "2026-12-01T10:00:00.000Z",
+    endedAt: null,
+    updatedAt: "2026-12-01T10:00:00.000Z",
+    updatedBy: "business-owner",
+    updatedByIdentity: "demo-owner",
+  };
+  const store = new SupabaseLiveRoomStore({
+    supabaseUrl: "https://project.example.invalid",
+    serviceRoleKey: "test-server-only-key",
+    fetchImpl: async (input, init) => {
+      requests.push({
+        path: new URL(input).pathname,
+        body: JSON.parse(init.body),
+      });
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({ session, changed: false, stale: true }),
+      };
+    },
+  });
+
+  const result = await store.setLiveSession(
+    false,
+    "business-owner",
+    null,
+    "demo-owner",
+    1,
+    expectedSessionId,
+  );
+
+  assert.equal(
+    requests[0].path.endsWith("/rpc/end_live_room_session_if_current"),
+    true,
+  );
+  assert.deepEqual(requests[0].body, {
+    p_expected_session_id: expectedSessionId,
+    p_actor_role: "business-owner",
+    p_actor_identity: "demo-owner",
+    p_connection_generation: 1,
+  });
+  assert.equal(result.stale, true);
+  assert.equal(result.changed, false);
+  assert.equal(result.session.status, "live");
+});
+
 test("Supabase saves a link before applying upcoming and unverified results", async () => {
   const requests = [];
   const store = new SupabaseLiveRoomStore({

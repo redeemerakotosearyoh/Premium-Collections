@@ -977,6 +977,28 @@ test("shared session start requires a verified YouTube broadcast and remains ind
     assert.equal(started.notifications.subscribed, 0);
     assert.equal((await readSseEvent(reader)).session.sessionId, started.session.sessionId);
 
+    const getConnection = liveRoomStore.getYouTubeConnection;
+    const getReadiness = liveRoomStore.getYouTubeReadinessStatus;
+    liveRoomStore.getYouTubeConnection = async () => {
+      throw new Error("Injected YouTube connection lookup failure.");
+    };
+    liveRoomStore.getYouTubeReadinessStatus = async () => {
+      throw new Error("Injected YouTube readiness lookup failure.");
+    };
+    try {
+      const discovery = await fetch(`${origin}/api/live-room/session`);
+      assert.equal(discovery.status, 200);
+      assert.equal(discovery.headers.get("cache-control"), "no-store");
+      const current = (await discovery.json()).session;
+      assert.equal(current.status, "live");
+      assert.equal(current.sessionId, started.session.sessionId);
+      assert.equal(current.playbackReady, false);
+      assert.equal(current.entryVerification, null);
+    } finally {
+      liveRoomStore.getYouTubeConnection = getConnection;
+      liveRoomStore.getYouTubeReadinessStatus = getReadiness;
+    }
+
     const reconnectedResponse = await fetch(
       `${origin}/api/live-room/session/events`,
     );
@@ -1289,9 +1311,30 @@ test("same-stream reconnect is safe; replacing a stream requires explicitly endi
   assert.equal(disconnectWhileActive.status, 409);
   assert.match((await disconnectWhileActive.json()).error, /end the active.*session/i);
 
-  const explicitEnd = await request("/api/live-room/session/end", "POST");
-  assert.equal(explicitEnd.status, 200);
-  assert.equal((await explicitEnd.json()).session.status, "offline");
+  const sessionEventsResponse = await fetch(
+    `${origin}/api/live-room/session/events`,
+  );
+  assert.equal(sessionEventsResponse.status, 200);
+  const sessionEventsReader = sessionEventsResponse.body.getReader();
+  try {
+    const activeEvent = await readSseEvent(sessionEventsReader);
+    assert.equal(activeEvent.session.status, "live");
+    assert.equal(activeEvent.session.sessionId, startedSession.sessionId);
+
+    const explicitEnd = await request("/api/live-room/session/end", "POST", {
+      sessionId: startedSession.sessionId,
+    });
+    assert.equal(explicitEnd.status, 200);
+    const ended = await explicitEnd.json();
+    assert.equal(ended.session.status, "offline");
+
+    const endedEvent = await readSseEvent(sessionEventsReader);
+    assert.equal(endedEvent.session.status, "offline");
+    assert.equal(endedEvent.session.sessionId, startedSession.sessionId);
+    assert.equal(endedEvent.session.endedAt, ended.session.endedAt);
+  } finally {
+    await sessionEventsReader.cancel();
+  }
 
   const replacementAfterEnd = await saveYouTubeConnection(ownerToken, {
   youtubeUrl: "https://www.youtube.com/watch?v=livevideo12",
@@ -1305,11 +1348,27 @@ test("same-stream reconnect is safe; replacing a stream requires explicitly endi
   await reportPlayingPreview(ownerToken, "livevideo12");
   const newSession = await request("/api/live-room/session/start", "POST");
   assert.equal(newSession.status, 200);
+  const replacementSession = (await newSession.json()).session;
   assert.notEqual(
-    (await newSession.json()).session.sessionId,
+    replacementSession.sessionId,
     startedSession.sessionId,
   );
-  await request("/api/live-room/session/end", "POST");
+  const staleEnd = await request("/api/live-room/session/end", "POST", {
+    sessionId: startedSession.sessionId,
+  });
+  assert.equal(staleEnd.status, 409);
+  const staleEndPayload = await staleEnd.json();
+  assert.equal(staleEndPayload.changed, false);
+  assert.equal(staleEndPayload.session.status, "live");
+  assert.equal(
+    staleEndPayload.session.sessionId,
+    replacementSession.sessionId,
+  );
+  const endReplacement = await request("/api/live-room/session/end", "POST", {
+    sessionId: replacementSession.sessionId,
+  });
+  assert.equal(endReplacement.status, 200);
+  assert.equal((await endReplacement.json()).session.status, "offline");
 
   const disconnected = await disconnectYouTubeConnection(ownerToken);
   assert.equal(disconnected.status, 200);
@@ -2470,13 +2529,19 @@ async function loginDeveloper() {
 }
 
 async function updateSession(token, action, body) {
+  let requestBody = body;
+  if (action === "end" && requestBody === undefined) {
+    const currentResponse = await fetch(`${origin}/api/live-room/session`);
+    const currentSession = (await currentResponse.json()).session;
+    requestBody = { sessionId: currentSession.sessionId };
+  }
   return fetch(`${origin}/api/live-room/session/${action}`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
-      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      ...(requestBody === undefined ? {} : { "Content-Type": "application/json" }),
     },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(requestBody === undefined ? {} : { body: JSON.stringify(requestBody) }),
   });
 }
 
