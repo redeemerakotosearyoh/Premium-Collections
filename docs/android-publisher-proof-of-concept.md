@@ -55,16 +55,17 @@ attestation; do not treat it as proof for arbitrary non-browser HTTP clients.
 ## Required Android application origin
 
 The bundled Capacitor origin is local to the device and cannot reach the
-application backend. Set `CAPACITOR_SERVER_URL` to the deployed HTTPS
-application origin when syncing/building Android, for example:
+application backend. The production-connected Android build command sets `CAPACITOR_SERVER_URL`
+before syncing the Capacitor project:
 
 ```powershell
-$env:CAPACITOR_SERVER_URL = "https://your-deployed-app.example"
-npm run android:sync
+npm run android:build:production
 ```
 
-The same origin must serve the React application and `/api` endpoints. Do not
-use a URL containing credentials or a non-HTTPS production origin.
+This keeps the hosted React application and `/api` endpoints on the Render
+origin and makes the native publisher's origin check reproducible. See
+[Android app build and release](./android-app-build-and-release.md) for JDK,
+installation, and signed release instructions.
 
 ## Proof-of-concept stop conditions
 

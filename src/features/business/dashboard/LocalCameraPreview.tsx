@@ -5,8 +5,12 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import type { StreamAppearanceSettings } from "../../live/sharedLiveSessionContext";
+import {
+  cameraMatchesTarget,
+  orderCameraCandidates,
+  type CameraFacingMode,
+} from "./cameraDeviceSelection.mjs";
 
-type CameraFacingMode = "environment" | "user";
 type CameraPreviewState =
   | { status: "requesting" }
   | { status: "ready" }
@@ -23,6 +27,8 @@ type LocalCameraPreviewProps = {
 
 const NO_SECOND_CAMERA = "no-second-camera-available";
 const CAMERA_SWITCH_ANIMATION_DURATION = 850;
+const CAMERA_FRAME_TIMEOUT = 5000;
+const CAMERA_SWITCH_ERROR_DURATION = 2000;
 
 export function LocalCameraPreview({
   appearance,
@@ -85,6 +91,7 @@ export function LocalCameraPreview({
         streamRef.current = cameraStream;
         video.srcObject = cameraStream;
         await video.play();
+        await waitForVideoFrame(video, cameraStream);
         if (active) setState({ status: "ready" });
       } catch (error) {
         if (streamRef.current) {
@@ -109,6 +116,15 @@ export function LocalCameraPreview({
       if (video) video.srcObject = null;
     };
   }, [attempt]);
+
+  useEffect(() => {
+    if (!cameraError) return undefined;
+    const timeout = window.setTimeout(
+      () => setCameraError(null),
+      CAMERA_SWITCH_ERROR_DURATION,
+    );
+    return () => window.clearTimeout(timeout);
+  }, [cameraError]);
 
   const switchCamera = useCallback(async () => {
     const currentStream = streamRef.current;
@@ -137,8 +153,9 @@ export function LocalCameraPreview({
       }
 
       pendingStreamRef.current = nextStream;
-      video.srcObject = nextStream;
+      attachCameraStream(video, nextStream);
       await video.play();
+      await waitForVideoFrame(video, nextStream);
       if (
         !mountedRef.current ||
         streamRef.current !== currentStream ||
@@ -164,16 +181,22 @@ export function LocalCameraPreview({
         streamRef.current === currentStream &&
         videoRef.current === video
       ) {
-        if (nextStream && video.srcObject === nextStream) {
-          video.srcObject = currentStream;
-          try {
-            await video.play();
-          } catch (restoreError) {
-            setState({
-              status: "unavailable",
-              message: getCameraUnavailableMessage(restoreError),
-            });
-          }
+        try {
+          const restoredStream = await restoreCameraStream(
+            currentStream,
+            facingModeRef.current,
+          );
+          attachCameraStream(video, restoredStream);
+          await video.play();
+          await waitForVideoFrame(video, restoredStream);
+          streamRef.current = restoredStream;
+          if (restoredStream !== currentStream) stopStream(currentStream);
+          setState({ status: "ready" });
+        } catch (restoreError) {
+          setState({
+            status: "unavailable",
+            message: getCameraUnavailableMessage(restoreError),
+          });
         }
         setCameraError(getCameraSwitchErrorMessage(error));
       }
@@ -473,56 +496,139 @@ async function getCameraStream(
     throw new Error("camera-api-unavailable");
   }
 
+  let selectionError: unknown;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: { facingMode: { exact: facingMode } },
     });
-    if (isSameCamera(stream, currentDeviceId)) {
+    const track = stream.getVideoTracks()[0];
+    if (
+      !track ||
+      !cameraMatchesTarget(track.getSettings(), currentDeviceId, facingMode)
+    ) {
       stopStream(stream);
       throw new Error(NO_SECOND_CAMERA);
     }
     return stream;
   } catch (error) {
     if (!isCameraSelectionError(error)) throw error;
-
-    const devices = await navigator.mediaDevices.enumerateDevices();
-    const cameras = devices.filter(
-      (device) =>
-        device.kind === "videoinput" &&
-        (!currentDeviceId || device.deviceId !== currentDeviceId),
-    );
-    const facingLabel =
-      facingMode === "environment"
-        ? /(back|rear|environment|outward)/i
-        : /(front|user|selfie|inward|facetime)/i;
-    const alternateCamera =
-      cameras.find((device) => facingLabel.test(device.label)) ??
-      (currentDeviceId ? cameras[0] : undefined);
-    if (!alternateCamera) {
-      throw new Error(NO_SECOND_CAMERA, { cause: error });
-    }
-
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: { deviceId: { exact: alternateCamera.deviceId } },
-    });
-    if (isSameCamera(stream, currentDeviceId)) {
-      stopStream(stream);
-      throw new Error(NO_SECOND_CAMERA, { cause: error });
-    }
-    return stream;
+    selectionError = error;
   }
+
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const candidates = orderCameraCandidates(
+    devices,
+    currentDeviceId,
+    facingMode,
+  );
+  if (candidates.length === 0) {
+    throw new Error(NO_SECOND_CAMERA, { cause: selectionError });
+  }
+
+  let lastError = selectionError;
+  for (const candidate of candidates) {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          deviceId: { exact: candidate.deviceId },
+          facingMode: { ideal: facingMode },
+        },
+      });
+      const track = stream.getVideoTracks()[0];
+      if (
+        !track ||
+        !cameraMatchesTarget(track.getSettings(), currentDeviceId, facingMode)
+      ) {
+        stopStream(stream);
+        lastError = new Error(NO_SECOND_CAMERA);
+        continue;
+      }
+      return stream;
+    } catch (error) {
+      lastError = error;
+      if (!isCameraSelectionError(error)) throw error;
+    }
+  }
+
+  throw new Error(NO_SECOND_CAMERA, { cause: lastError });
 }
 
-function isSameCamera(stream: MediaStream, currentDeviceId?: string) {
-  const settings = stream.getVideoTracks()[0]?.getSettings();
-  return Boolean(
-    currentDeviceId &&
-      settings?.deviceId === currentDeviceId &&
-      settings.facingMode !== "user" &&
-      settings.facingMode !== "environment",
-  );
+async function restoreCameraStream(
+  currentStream: MediaStream,
+  facingMode: CameraFacingMode,
+) {
+  const currentTrack = currentStream.getVideoTracks()[0];
+  if (currentTrack?.readyState === "live") return currentStream;
+
+  const currentDeviceId = currentTrack?.getSettings().deviceId;
+  if (currentDeviceId) {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { deviceId: { exact: currentDeviceId } },
+      });
+    } catch (error) {
+      if (!isCameraSelectionError(error)) throw error;
+    }
+  }
+  return navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: { ideal: facingMode } },
+  });
+}
+
+function waitForVideoFrame(video: HTMLVideoElement, stream: MediaStream) {
+  const videoTrack = stream.getVideoTracks()[0];
+  if (!videoTrack || videoTrack.readyState !== "live") {
+    return Promise.reject(new Error("camera-track-ended"));
+  }
+  if (
+    video.srcObject === stream &&
+    video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+  ) {
+    return Promise.resolve();
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    let timeout = 0;
+    const cleanup = () => {
+      window.clearTimeout(timeout);
+      video.removeEventListener("loadeddata", checkFrame);
+      video.removeEventListener("playing", checkFrame);
+      videoTrack.removeEventListener("ended", handleTrackEnded);
+    };
+    const checkFrame = () => {
+      if (
+        video.srcObject === stream &&
+        video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+        videoTrack.readyState === "live"
+      ) {
+        cleanup();
+        resolve();
+      }
+    };
+    const handleTrackEnded = () => {
+      cleanup();
+      reject(new Error("camera-track-ended"));
+    };
+
+    video.addEventListener("loadeddata", checkFrame);
+    video.addEventListener("playing", checkFrame);
+    videoTrack.addEventListener("ended", handleTrackEnded, { once: true });
+    timeout = window.setTimeout(() => {
+      cleanup();
+      reject(new Error("camera-frame-timeout"));
+    }, CAMERA_FRAME_TIMEOUT);
+    checkFrame();
+  });
+}
+
+function attachCameraStream(video: HTMLVideoElement, stream: MediaStream) {
+  video.pause();
+  video.srcObject = null;
+  video.srcObject = stream;
 }
 
 function isCameraSelectionError(error: unknown) {

@@ -61,6 +61,28 @@ def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
 def junitVersion = rootProject.ext.junitVersion
 def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
+def releaseSigningVariables = [
+        'ANDROID_KEYSTORE_PATH',
+        'ANDROID_KEYSTORE_PASSWORD',
+        'ANDROID_KEY_ALIAS',
+        'ANDROID_KEY_PASSWORD'
+]
+def configuredReleaseSigningVariables =
+        releaseSigningVariables.findAll { System.getenv(it)?.trim() }
+if (!configuredReleaseSigningVariables.isEmpty()
+        && configuredReleaseSigningVariables.size() != releaseSigningVariables.size()) {
+    throw new GradleException(
+            'Set all Android release signing environment variables or leave all unset.'
+    )
+}
+def releaseSigningConfigured =
+        configuredReleaseSigningVariables.size() == releaseSigningVariables.size()
+def releaseKeystore = releaseSigningConfigured
+        ? file(System.getenv('ANDROID_KEYSTORE_PATH'))
+        : null
+if (releaseSigningConfigured && !releaseKeystore.isFile()) {
+    throw new GradleException('The configured Android release keystore file was not found.')
+}
 
 android {
     namespace = "gh.premiumcollections.live"
@@ -68,8 +90,8 @@ android {
     defaultConfig {
         applicationId "gh.premiumcollections.live"
         minSdkVersion rootProject.ext.minSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode = (System.getenv('ANDROID_VERSION_CODE') ?: "1").toInteger()
+        versionName = System.getenv('ANDROID_VERSION_NAME') ?: "1.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -77,9 +99,22 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    if (releaseSigningConfigured) {
+        signingConfigs {
+            release {
+                storeFile releaseKeystore
+                storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('ANDROID_KEY_ALIAS')
+                keyPassword System.getenv('ANDROID_KEY_PASSWORD')
+            }
+        }
+    }
     buildTypes {
         release {
             minifyEnabled true
+            if (releaseSigningConfigured) {
+                signingConfig signingConfigs.release
+            }
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }

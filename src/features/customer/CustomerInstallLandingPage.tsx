@@ -4,6 +4,7 @@ import type { PwaInstallController } from "../pwa/usePwaInstall";
 
 type InstallationGuide =
   | "ios"
+  | "android"
   | "manual"
   | "secure"
   | "offline"
@@ -74,6 +75,11 @@ export function CustomerInstallLandingPage({
   const handleInstall = async () => {
     onInstallAttemptStarted();
     setIsGuideDismissed(false);
+    if (pwa.platform === "android") {
+      setRequestedGuide("android");
+      window.location.assign(pwa.androidApkUrl);
+      return;
+    }
     if (pwa.platform === "ios") {
       setRequestedGuide("ios");
       return;
@@ -178,6 +184,8 @@ export function CustomerInstallLandingPage({
               >
                 {guide === "installed"
                   ? "App installed"
+                  : guide === "android"
+                  ? "Download Premium Collections"
                   : guide === "ios"
                   ? "Add to Home Screen"
                   : guide === "accepted"
@@ -198,6 +206,34 @@ export function CustomerInstallLandingPage({
                 <X aria-hidden="true" size={19} />
               </button>
             </header>
+
+            {guide === "android" && (
+              <>
+                <p className="customer-install-guide__copy">
+                  The native Android APK is opening in your browser. Android may
+                  ask you to allow installation from this download source.
+                </p>
+                <ol className="customer-install-guide__steps">
+                  <li>
+                    <span className="customer-install-guide__step-number">1</span>
+                    <span>Open the downloaded Premium Collections APK.</span>
+                  </li>
+                  <li>
+                    <span className="customer-install-guide__step-number">2</span>
+                    <span>
+                      If Android blocks it, allow installation from that browser
+                      or file manager and return to the download.
+                    </span>
+                  </li>
+                  <li>
+                    <span className="customer-install-guide__step-number">3</span>
+                    <span>
+                      Keep this PWA installed; it remains available for viewers.
+                    </span>
+                  </li>
+                </ol>
+              </>
+            )}
 
             {guide === "ios" && (
               <>

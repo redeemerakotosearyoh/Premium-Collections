@@ -3,7 +3,8 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 test("native publisher foundation contains the real RootEncoder pipeline", async () => {
-  const [manifest, appGradle, service, plugin, bridge] = await Promise.all([
+  const [manifest, appGradle, service, plugin, bridge, mainActivity, strings] =
+    await Promise.all([
     readFile(
       new URL("../../android/app/src/main/AndroidManifest.xml", import.meta.url),
       "utf8",
@@ -30,6 +31,17 @@ test("native publisher foundation contains the real RootEncoder pipeline", async
       new URL("../../src/features/live/nativePublisher.ts", import.meta.url),
       "utf8",
     ),
+    readFile(
+      new URL(
+        "../../android/app/src/main/java/gh/premiumcollections/live/MainActivity.java",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+    readFile(
+      new URL("../../android/app/src/main/res/values/strings.xml", import.meta.url),
+      "utf8",
+    ),
   ]);
 
   assert.match(manifest, /android.permission.CAMERA/);
@@ -49,6 +61,16 @@ test("native publisher foundation contains the real RootEncoder pipeline", async
   assert.doesNotMatch(service, /setStringExtra\([^]*streamName/);
   assert.match(service, /X-Premium-Collections-Publisher/);
   assert.match(bridge, /PremiumPublisher/);
+  assert.match(appGradle, /applicationId "gh\.premiumcollections\.live"/);
+  assert.match(strings, /<string name="app_name">Premium Collections<\/string>/);
+  assert.ok(
+    mainActivity.indexOf("registerPlugin(PremiumPublisherPlugin.class)") <
+      mainActivity.indexOf("super.onCreate(savedInstanceState)"),
+    "Register the custom publisher before Capacitor creates its bridge.",
+  );
+  assert.match(mainActivity, /OnBackPressedCallback/);
+  assert.match(mainActivity, /getWebView\(\)\.canGoBack\(\)/);
+  assert.match(mainActivity, /getWebView\(\)\.goBack\(\)/);
   assert.match(bridge, /requestCameraPreviewPermission/);
   assert.match(bridge, /startPreview/);
   assert.match(bridge, /stopPreview/);

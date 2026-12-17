@@ -1,4 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { isNativePublisherAvailable } from "../live/nativePublisher";
 
 type DevicePlatform = "ios" | "android" | "windows" | "macos" | "other";
 type BrowserName = "safari" | "chrome" | "edge" | "other";
@@ -24,6 +25,8 @@ type InstallPromptEvent = Event & {
 const INSTALL_PROMPT_AVAILABLE_EVENT =
   "premium-collections:install-prompt-available";
 const APP_INSTALLED_EVENT = "premium-collections:app-installed";
+export const ANDROID_APK_URL =
+  "https://github.com/redeemerakotosearyoh/Premium-Collections/releases/latest/download/premium-collections.apk";
 let deferredInstallPrompt: InstallPromptEvent | null = null;
 
 if (typeof window !== "undefined") {
@@ -93,6 +96,7 @@ export function usePwaInstall() {
   const reconnectTimer = useRef<number | null>(null);
   const installationConfirmed = useRef(isStandaloneLaunch());
   const device = getDeviceDetails();
+  const isNativeApp = isNativePublisherAvailable();
 
   useLayoutEffect(() => {
     const displayMode = window.matchMedia("(display-mode: standalone)");
@@ -208,6 +212,8 @@ export function usePwaInstall() {
     secureContext: window.isSecureContext,
     isInstalled,
     isStandalone: isStandaloneLaunch(),
+    isNativeApp,
+    androidApkUrl: ANDROID_APK_URL,
   };
 }
 

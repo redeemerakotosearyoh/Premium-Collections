@@ -1,0 +1,61 @@
+name: Android validation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - "backend/test/native-publisher.test.js"
+      - "backend/test/camera-device-selection.test.js"
+      - "backend/test/native-install-routing.test.js"
+      - "package.json"
+      - "package-lock.json"
+      - "scripts/build-android-production.mjs"
+      - "src/**"
+      - ".github/workflows/android-validation.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "android/**"
+      - "backend/test/native-publisher.test.js"
+      - "backend/test/camera-device-selection.test.js"
+      - "backend/test/native-install-routing.test.js"
+      - "package.json"
+      - "package-lock.json"
+      - "scripts/build-android-production.mjs"
+      - "src/**"
+      - ".github/workflows/android-validation.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK platform
+        run: sdkmanager "platforms;android-37" "platform-tools"
+      - run: npm ci
+      - name: Test camera selection and native publisher contract
+        run: node --test backend/test/camera-device-selection.test.js backend/test/native-publisher.test.js backend/test/native-install-routing.test.js
+      - name: Build production-connected debug APK
+        run: npm run android:build:production
+      - uses: actions/upload-artifact@v4
+        with:
+          name: premium-collections-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14

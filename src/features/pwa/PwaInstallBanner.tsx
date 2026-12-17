@@ -30,7 +30,7 @@ export function PwaInstallBanner({ pwa }: PwaInstallBannerProps) {
     pwa.installStatus === "cancelled" ||
     pwa.installStatus === "failed";
 
-  if (pwa.isInstalled || !isMobileBrowser) {
+  if (pwa.isInstalled || pwa.isNativeApp || !isMobileBrowser) {
     return null;
   }
 
@@ -46,6 +46,12 @@ export function PwaInstallBanner({ pwa }: PwaInstallBannerProps) {
   };
 
   const requestInstall = () => {
+    if (pwa.platform === "android") {
+      setGuidanceRequested(false);
+      window.location.assign(pwa.androidApkUrl);
+      return;
+    }
+
     if (!pwa.secureContext || pwa.connectionStatus === "offline") {
       setGuidanceRequested(true);
       return;
