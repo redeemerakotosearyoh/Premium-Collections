@@ -57,6 +57,11 @@ const BusinessOwnerLoginPage = lazy(() =>
     default: module.BusinessOwnerLoginPage,
   })),
 );
+const BusinessAccessPage = lazy(() =>
+  import("./features/business/BusinessAccessPage").then((module) => ({
+    default: module.BusinessAccessPage,
+  })),
+);
 const BusinessDashboard = lazy(() =>
   import("./features/business/dashboard/BusinessDashboard").then((module) => ({
     default: module.BusinessDashboard,
@@ -283,7 +288,7 @@ export default function App() {
     window.addEventListener("popstate", handlePopState);
 
     return () => window.removeEventListener("popstate", handlePopState);
-  }, [developerAccess]);
+  }, [developerAccess, navigate]);
 
   useEffect(() => {
     if (!isAdminLiveRoute || liveAdminRole) {
@@ -420,6 +425,7 @@ export default function App() {
 
   const isBusinessRoute =
     pathname === "/business" || pathname.startsWith("/business/");
+  const isBusinessAccess = pathname === "/business/access";
   const isBusinessLogin = pathname === "/business/login";
   const isBusinessDashboardRoute =
     pathname === "/business/dashboard" ||
@@ -578,6 +584,13 @@ export default function App() {
     await routeAdminToLive("business-owner", "room", loadingDeadline);
   }, [routeAdminToLive]);
 
+  const handlePreLiveStudioClose = useCallback(() => {
+    setLiveAdminRole(null);
+    setLiveAdminSessionReady(false);
+    setConnectNavigationPending(false);
+    navigate("/business/login", true);
+  }, [navigate]);
+
   useEffect(() => {
     if (pathname === "/customer/live-preview") {
       window.location.replace("/");
@@ -585,6 +598,7 @@ export default function App() {
     }
     if (
       isBusinessRoute &&
+      !isBusinessAccess &&
       !isBusinessLogin &&
       !isBusinessDashboardRoute
     ) {
@@ -592,6 +606,7 @@ export default function App() {
     }
   }, [
     isBusinessDashboardRoute,
+    isBusinessAccess,
     isBusinessLogin,
     isBusinessRoute,
     pathname,
@@ -721,7 +736,7 @@ export default function App() {
     setLoginNotice(null);
     setLiveAdminRole(null);
     setLiveAdminSessionReady(false);
-    navigate("/business/login", true);
+    navigate("/business/access", true);
   }, [navigate]);
 
   const handleDeveloperLogin = useCallback(async () => {
@@ -816,13 +831,22 @@ export default function App() {
     );
   }
 
+  if (isBusinessAccess) {
+    return (
+      <BusinessAccessPage
+        onBack={() => handleBack("/")}
+        onContinue={() => navigate("/business/login")}
+      />
+    );
+  }
+
   if (isBusinessLogin) {
     return (
       <BusinessOwnerLoginPage
         authenticate={authenticateDemoOwner}
         notice={loginNotice ?? undefined}
         onAuthenticated={handleBusinessAuthenticated}
-        onBack={() => handleBack("/")}
+        onBack={() => handleBack("/business/access")}
       />
     );
   }
@@ -899,7 +923,7 @@ export default function App() {
         <BusinessDashboard
           onLogout={handleBusinessLogout}
           onBack={() => handleBack("/")}
-          onNavigate={navigate}
+          onClosePreLive={handlePreLiveStudioClose}
         />
       );
     }

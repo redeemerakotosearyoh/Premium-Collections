@@ -3,6 +3,7 @@ import { Button } from "../../components/ui/Button";
 import type { StreamAppearanceSettings } from "./sharedLiveSessionContext";
 
 type AppearanceControl = "saturation" | "clarity";
+type SkinBeautyControl = "smoothing" | "blemishReduction";
 
 type StreamAppearancePanelProps = {
   appearance: StreamAppearanceSettings;
@@ -19,6 +20,13 @@ type StreamAppearancePanelProps = {
   className?: string;
   compact?: boolean;
   appliesToNativeOutput?: boolean;
+  skinBeauty?: {
+    smoothing: number;
+    blemishReduction: number;
+  };
+  skinBeautyStatus?: string;
+  skinBeautyError?: string | null;
+  onSkinBeautyChange?: (control: SkinBeautyControl, value: number) => void;
   focusedControl?: AppearanceControl | null;
   onAdjustmentStart?: (control: AppearanceControl) => void;
   onAdjustmentEnd?: (control: AppearanceControl) => void;
@@ -37,6 +45,10 @@ export function StreamAppearancePanel({
   className,
   compact = false,
   appliesToNativeOutput = false,
+  skinBeauty,
+  skinBeautyStatus,
+  skinBeautyError = null,
+  onSkinBeautyChange,
   focusedControl = null,
   onAdjustmentStart,
   onAdjustmentEnd,
@@ -143,6 +155,76 @@ export function StreamAppearancePanel({
           ? "Clarity adjusts contrast; it does not sharpen pixels."
           : "Clarity uses a safe contrast enhancement. Cross-origin YouTube iframes cannot receive genuine pixel sharpening or selective skin refinement."}
       </p>
+
+      {appliesToNativeOutput && skinBeauty && onSkinBeautyChange && (
+        <section
+          aria-label="Android skin retouching"
+          className="grid gap-4 rounded-control border border-white/10 bg-white/[0.04] p-4"
+        >
+          <div>
+            <h3 className="text-sm font-semibold">Skin Retouching</h3>
+            <p className="mt-1 text-xs leading-5 text-white/60">
+              Face-aware, on-device adjustments for this Android device only.
+              Values are saved locally and are not sent to Supabase.
+            </p>
+          </div>
+          <label className="grid gap-2">
+            <span className="flex items-center justify-between gap-3 text-xs font-semibold">
+              <span>Skin Smoothing</span>
+              <span className="tabular-nums text-[#B8E65C]">
+                {skinBeauty.smoothing}%
+              </span>
+            </span>
+            <input
+              aria-label="Skin Smoothing"
+              className="stream-appearance-slider w-full"
+              disabled={!editable || isBusy}
+              max="100"
+              min="0"
+              onChange={(event) =>
+                onSkinBeautyChange("smoothing", Number(event.target.value))
+              }
+              step="5"
+              type="range"
+              value={skinBeauty.smoothing}
+            />
+          </label>
+          <label className="grid gap-2">
+            <span className="flex items-center justify-between gap-3 text-xs font-semibold">
+              <span>Blemish Reduction</span>
+              <span className="tabular-nums text-[#B8E65C]">
+                {skinBeauty.blemishReduction}%
+              </span>
+            </span>
+            <input
+              aria-label="Blemish Reduction"
+              className="stream-appearance-slider w-full"
+              disabled={!editable || isBusy}
+              max="100"
+              min="0"
+              onChange={(event) =>
+                onSkinBeautyChange(
+                  "blemishReduction",
+                  Number(event.target.value),
+                )
+              }
+              step="5"
+              type="range"
+              value={skinBeauty.blemishReduction}
+            />
+          </label>
+          {skinBeautyStatus && (
+            <p aria-live="polite" className="text-xs leading-5 text-white/65" role="status">
+              {skinBeautyStatus}
+            </p>
+          )}
+          {skinBeautyError && (
+            <p className="text-xs leading-5 text-red-200" role="alert">
+              {skinBeautyError}
+            </p>
+          )}
+        </section>
+      )}
 
       {error && (
         <p className="text-xs leading-5 text-red-200" role="alert">

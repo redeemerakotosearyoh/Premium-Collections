@@ -831,3 +831,122 @@ test("revoked YouTube refresh tokens require Developer reconnection", async (t) 
   assert.equal(status.errorCode, "authorization_expired_or_revoked");
   assert.equal(JSON.stringify(status).includes("revoked-refresh-token"), false);
 });
+
+test("production OAuth diagnostics accept the exact configured Render callback", () => {
+  const env = {
+    NODE_ENV: "production",
+    APP_PUBLIC_ORIGIN: "https://premium-collections.onrender.com",
+    GOOGLE_OAUTH_REDIRECT_URI:
+      "https://premium-collections.onrender.com/api/youtube/oauth/callback",
+    GOOGLE_OAUTH_CLIENT_ID: "test-client-id",
+    GOOGLE_OAUTH_CLIENT_SECRET: "test-client-secret",
+    YOUTUBE_OAUTH_ENCRYPTION_KEY: "x".repeat(32),
+    SUPABASE_URL: "https://project.supabase.co",
+    SUPABASE_SERVICE_ROLE_KEY: "test-service-role-key",
+    RENDER_GIT_COMMIT: "a".repeat(40),
+  };
+  const service = new YouTubeLiveService({
+    env,
+    filePath: "unused.enc",
+  });
+
+  assert.equal(service.status.configured, true);
+  assert.deepEqual(service.status.redirectDiagnostics, {
+    publicOriginConfigured: true,
+    redirectUriConfigured: true,
+    originMatches: true,
+    callbackPathMatches: true,
+    productionConfigurationValid: true,
+    configurationValid: true,
+    failedConditions: [],
+    productionFailedConditions: [],
+  });
+  assert.equal(service.status.deploymentCommit, "a".repeat(40));
+  assert.equal(
+    JSON.stringify(service.status.redirectDiagnostics).includes(
+      "premium-collections.onrender.com",
+    ),
+    false,
+  );
+});
+
+test("production OAuth diagnostics identify redirect mismatch conditions", () => {
+  const baseEnvironment = {
+    NODE_ENV: "production",
+    APP_PUBLIC_ORIGIN: "https://premium-collections.onrender.com",
+    GOOGLE_OAUTH_REDIRECT_URI:
+      "https://premium-collections.onrender.com/api/youtube/oauth/callback",
+    GOOGLE_OAUTH_CLIENT_ID: "test-client-id",
+    GOOGLE_OAUTH_CLIENT_SECRET: "test-client-secret",
+    YOUTUBE_OAUTH_ENCRYPTION_KEY: "x".repeat(32),
+    SUPABASE_URL: "https://project.supabase.co",
+    SUPABASE_SERVICE_ROLE_KEY: "test-service-role-key",
+  };
+  const failures = [
+    {
+      redirectUri:
+        "https://other.onrender.com/api/youtube/oauth/callback",
+      condition: "origin_mismatch",
+    },
+    {
+      redirectUri:
+        "https://premium-collections.onrender.com/api/youtube/callback",
+      condition: "callback_path_mismatch",
+    },
+    {
+      redirectUri:
+        " https://premium-collections.onrender.com/api/youtube/oauth/callback ",
+      condition: "google_oauth_redirect_uri_has_whitespace",
+    },
+    {
+      redirectUri:
+        "https://premium-collections.onrender.com:443/api/youtube/oauth/callback",
+      condition: "redirect_uri_is_not_canonical",
+    },
+  ];
+
+  for (const { redirectUri, condition } of failures) {
+    const service = new YouTubeLiveService({
+      env: {
+        ...baseEnvironment,
+        GOOGLE_OAUTH_REDIRECT_URI: redirectUri,
+      },
+      filePath: "unused.enc",
+    });
+    assert.equal(service.status.configured, false);
+    assert.equal(
+      service.status.redirectDiagnostics.productionConfigurationValid,
+      false,
+    );
+    assert.ok(
+      service.status.redirectDiagnostics.failedConditions.includes(condition),
+      condition,
+    );
+  }
+});
+
+test("local OAuth diagnostics continue to allow the configured localhost callback", () => {
+  const service = new YouTubeLiveService({
+    env: {
+      NODE_ENV: "development",
+      APP_PUBLIC_ORIGIN: "http://localhost:4173",
+      GOOGLE_OAUTH_REDIRECT_URI:
+        "http://localhost:4173/api/youtube/oauth/callback",
+      GOOGLE_OAUTH_CLIENT_ID: "test-client-id",
+      GOOGLE_OAUTH_CLIENT_SECRET: "test-client-secret",
+      YOUTUBE_OAUTH_ENCRYPTION_KEY: "x".repeat(32),
+    },
+    filePath: "unused.enc",
+  });
+
+  assert.equal(service.status.redirectDiagnostics.configurationValid, true);
+  assert.equal(
+    service.status.redirectDiagnostics.productionConfigurationValid,
+    false,
+  );
+  assert.ok(
+    service.status.redirectDiagnostics.productionFailedConditions.includes(
+      "redirect_uri_must_use_https_in_production",
+    ),
+  );
+});

@@ -3,19 +3,19 @@ import { LiveStudioWorkspace } from "./LiveStudioWorkspace";
 type BusinessDashboardProps = {
   onLogout: () => void;
   onBack: () => void;
-  onNavigate: (path: string) => void;
+  onClosePreLive: () => void;
 };
 
 export function BusinessDashboard({
   onLogout,
   onBack,
-  onNavigate,
+  onClosePreLive,
 }: BusinessDashboardProps) {
   return (
     <LiveStudioWorkspace
       onLogout={onLogout}
       onBack={onBack}
-      onNavigate={onNavigate}
+      onClosePreLive={onClosePreLive}
     />
   );
 }

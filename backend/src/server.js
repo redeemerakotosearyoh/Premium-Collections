@@ -45,14 +45,15 @@ import {
 } from "./pushEndpointValidation.js";
 
 const currentDirectory = dirname(fileURLToPath(import.meta.url));
-const envFilePath = resolve(
-  currentDirectory,
-  process.env.NODE_ENV === "staging" ? "../.env.staging" : "../.env",
-);
-dotenv.config({
-  path: envFilePath,
-  override: false,
-});
+const isHostedRuntime =
+  ["production", "staging"].includes(process.env.NODE_ENV) ||
+  Boolean(process.env.RENDER_SERVICE_ID);
+if (!isHostedRuntime) {
+  dotenv.config({
+    path: resolve(currentDirectory, "../.env"),
+    override: false,
+  });
+}
 
 const sessionLifetimeSeconds = 4 * 60 * 60;
 const youtubeProviderVerificationFreshnessMs = 5 * 60_000;
@@ -1459,6 +1460,7 @@ export function createApp({
   });
 
   app.get("/api/youtube/oauth/status", async (request, response) => {
+    response.set("Cache-Control", "no-store");
     const claims = getDashboardClaims(request, signingSecret);
     if (!claims) {
       response.status(401).json({ error: "Dashboard authentication is required." });

@@ -9,6 +9,7 @@ import {
 } from "react";
 import {
   Camera,
+  LogOut,
   Radio,
   ShieldAlert,
   SlidersHorizontal,
@@ -59,7 +60,9 @@ import { LocalCameraPreview } from "./LocalCameraPreview";
 import {
   isNativePublisherAvailable,
   nativePublisher,
+  type NativeBeautyStatus,
   type NativePublishingStatus,
+  type NativeSkinBeautySettings,
 } from "../../live/nativePublisher";
 import {
   getYouTubePublisherReadiness,
@@ -71,11 +74,63 @@ import {
 type LiveStudioWorkspaceProps = {
   onLogout: () => void;
   onBack: () => void;
-  onNavigate: (path: string) => void;
+  onClosePreLive: () => void;
 };
 
+const SKIN_BEAUTY_STORAGE_KEY = "premium-collections:android-skin-beauty";
+const DEFAULT_SKIN_BEAUTY: NativeSkinBeautySettings = {
+  smoothing: 0,
+  blemishReduction: 0,
+};
+
+function readSkinBeautySettings(): {
+  settings: NativeSkinBeautySettings;
+  error: string | null;
+} {
+  if (!isNativePublisherAvailable()) {
+    return { settings: DEFAULT_SKIN_BEAUTY, error: null };
+  }
+  try {
+    const stored = window.localStorage.getItem(SKIN_BEAUTY_STORAGE_KEY);
+    if (!stored) return { settings: DEFAULT_SKIN_BEAUTY, error: null };
+    const value: unknown = JSON.parse(stored);
+    if (
+      typeof value !== "object" ||
+      value === null ||
+      !("smoothing" in value) ||
+      !("blemishReduction" in value) ||
+      typeof value.smoothing !== "number" ||
+      typeof value.blemishReduction !== "number" ||
+      !Number.isInteger(value.smoothing) ||
+      !Number.isInteger(value.blemishReduction) ||
+      value.smoothing < 0 ||
+      value.smoothing > 100 ||
+      value.blemishReduction < 0 ||
+      value.blemishReduction > 100
+    ) {
+      return {
+        settings: DEFAULT_SKIN_BEAUTY,
+        error: "Saved Android skin settings were invalid; defaults are in use.",
+      };
+    }
+    return {
+      settings: {
+        smoothing: value.smoothing,
+        blemishReduction: value.blemishReduction,
+      },
+      error: null,
+    };
+  } catch {
+    return {
+      settings: DEFAULT_SKIN_BEAUTY,
+      error: "Android skin settings could not be read from local storage.",
+    };
+  }
+}
+
 export function LiveStudioWorkspace({
-  onNavigate,
+  onLogout,
+  onClosePreLive,
 }: LiveStudioWorkspaceProps) {
   const {
     connection,
@@ -152,6 +207,7 @@ export function LiveStudioWorkspace({
 
   const handleSessionAction = async (
     action: "start" | "end",
+    skinBeauty?: NativeSkinBeautySettings,
   ): Promise<boolean> => {
     if (sessionActionInFlightRef.current) return false;
     setSessionActionError(null);
@@ -191,6 +247,7 @@ export function LiveStudioWorkspace({
           const broadcast = await startNativeLiveBroadcast(
             token,
             appearance,
+            skinBeauty ?? { smoothing: 0, blemishReduction: 0 },
             setPublisherStatus,
           );
           try {
@@ -332,7 +389,9 @@ export function LiveStudioWorkspace({
       onSessionAction={handleSessionAction}
       onClearSessionActionError={() => setSessionActionError(null)}
       onSetSessionActionError={setSessionActionError}
-      onNavigate={onNavigate}
+      onClosePreLive={onClosePreLive}
+      onLogout={onLogout}
+      onPublisherStatus={setPublisherStatus}
       connectionActionError={connectionActionError ?? backendError}
       onPlaybackStatusChange={handlePlaybackStatusChange}
       publisherStatus={publisherStatus}
@@ -370,7 +429,9 @@ export function ConnectedLiveStudio({
   onSessionAction,
   onClearSessionActionError,
   onSetSessionActionError,
-  onNavigate,
+  onClosePreLive,
+  onLogout,
+  onPublisherStatus,
   connectionActionError,
   onPlaybackStatusChange,
   connectionGeneration,
@@ -385,8 +446,13 @@ export function ConnectedLiveStudio({
 }: {
   isUpdatingSession: boolean;
   canStartSession: boolean;
-  onSessionAction: (action: "start" | "end") => Promise<boolean>;
-  onNavigate: (path: string) => void;
+  onSessionAction: (
+    action: "start" | "end",
+    skinBeauty?: NativeSkinBeautySettings,
+  ) => Promise<boolean>;
+  onClosePreLive: () => void;
+  onLogout: () => void;
+  onPublisherStatus: (status: NativePublishingStatus) => void;
   connectionActionError: string | null;
   onPlaybackStatusChange: (
     state: YouTubePlaybackState,
@@ -418,6 +484,16 @@ export function ConnectedLiveStudio({
   });
 
   const [playback, setPlayback] = useState(INITIAL_YOUTUBE_PLAYBACK);
+  const [initialSkinBeauty] = useState(readSkinBeautySettings);
+  const [skinBeauty, setSkinBeauty] = useState(initialSkinBeauty.settings);
+  const [skinBeautyError, setSkinBeautyError] = useState(
+    initialSkinBeauty.error,
+  );
+  const [skinBeautyStatus, setSkinBeautyStatus] =
+    useState<NativeBeautyStatus>({
+      status: "off",
+      message: "Skin retouching is off.",
+    });
   const [publisherReadiness, setPublisherReadiness] =
     useState<YouTubePublisherReadiness>({
       ready: false,
@@ -441,6 +517,48 @@ export function ConnectedLiveStudio({
     }>
   >([]);
   const nextTapHeartId = useRef(0);
+  useEffect(() => {
+    if (!isNativePublisherAvailable()) return undefined;
+    let active = true;
+    let subscription: { remove(): Promise<void> } | null = null;
+    void nativePublisher
+      .addListener("beautyStatus", (status) => {
+        if (active) setSkinBeautyStatus(status);
+      })
+      .then((registered) => {
+        subscription = registered;
+        if (!active) void registered.remove();
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setSkinBeautyError(
+            normalizeUserFacingError(
+              error,
+              "On-device skin-processing status could not be monitored.",
+            ),
+          );
+        }
+      });
+    void nativePublisher
+      .getBeautyStatus()
+      .then((status) => {
+        if (active) setSkinBeautyStatus(status);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setSkinBeautyError(
+            normalizeUserFacingError(
+              error,
+              "On-device skin-processing status could not be read.",
+            ),
+          );
+        }
+      });
+    return () => {
+      active = false;
+      if (subscription) void subscription.remove();
+    };
+  }, []);
   useEffect(() => {
     if (!isEndConfirmationOpen) return undefined;
 
@@ -559,12 +677,116 @@ export function ConnectedLiveStudio({
   );
   const isSessionLive = isSessionVerified && session?.status === "live";
   const isLiveInterface = isSessionLive;
+  const useLegacyYouTubePreview =
+    new URLSearchParams(window.location.search).get("preview") === "youtube";
+  const nativeAndroidPublisherAvailable = isNativePublisherAvailable();
   const nativePreviewVisible =
     isNativePublisherAvailable() &&
     !isLiveInterface &&
-    ["connecting", "publishing", "reconnecting"].includes(
+    ["preview", "connecting", "publishing", "reconnecting"].includes(
       publisherStatus.status,
     );
+  const nativePublisherIsStartingOrPublishing = [
+    "connecting",
+    "publishing",
+    "reconnecting",
+  ].includes(publisherStatus.status);
+  const nativePreviewSettingsRef = useRef({
+    appearance: appearanceDraft,
+    skinBeauty,
+  });
+  useEffect(() => {
+    nativePreviewSettingsRef.current = {
+      appearance: appearanceDraft,
+      skinBeauty,
+    };
+  }, [appearanceDraft, skinBeauty]);
+
+  useEffect(() => {
+    if (
+      !nativeAndroidPublisherAvailable ||
+      isSessionLive ||
+      useLegacyYouTubePreview
+    ) {
+      return undefined;
+    }
+    let active = true;
+    const startPreview = async () => {
+      try {
+        await nativePublisher.requestCameraPreviewPermission();
+        if (!active) return;
+        const settings = nativePreviewSettingsRef.current;
+        const status = await nativePublisher.startPreview({
+          saturation: settings.appearance.saturation,
+          clarity: settings.appearance.clarity,
+          skinSmoothing: settings.skinBeauty.smoothing,
+          blemishReduction: settings.skinBeauty.blemishReduction,
+        });
+        if (active) onPublisherStatus(status);
+      } catch (error) {
+        if (active) {
+          onSetSessionActionError?.(
+            normalizeUserFacingError(
+              error,
+              "The native camera preview could not be started.",
+            ),
+          );
+        }
+      }
+    };
+    void startPreview();
+    return () => {
+      active = false;
+      void nativePublisher.stopPreview().catch((error: unknown) =>
+        onSetSessionActionError?.(
+          normalizeUserFacingError(
+            error,
+            "The native camera preview could not be stopped.",
+          ),
+        ),
+      );
+    };
+  }, [
+    isSessionLive,
+    nativeAndroidPublisherAvailable,
+    onPublisherStatus,
+    onSetSessionActionError,
+    useLegacyYouTubePreview,
+  ]);
+
+  useEffect(() => {
+    if (
+      !nativeAndroidPublisherAvailable ||
+      publisherStatus.status !== "preview"
+    ) {
+      return;
+    }
+    void Promise.all([
+      nativePublisher.updateAppearance({
+        saturation: appearanceDraft.saturation,
+        clarity: appearanceDraft.clarity,
+      }),
+      nativePublisher.updateSkinBeauty({
+        skinSmoothing: skinBeauty.smoothing,
+        blemishReduction: skinBeauty.blemishReduction,
+      }),
+    ]).catch((error: unknown) =>
+      onSetSessionActionError?.(
+        normalizeUserFacingError(
+          error,
+          "The native camera preview appearance could not be updated.",
+        ),
+      ),
+    );
+  }, [
+    appearanceDraft.clarity,
+    appearanceDraft.saturation,
+    nativeAndroidPublisherAvailable,
+    onSetSessionActionError,
+    publisherStatus.status,
+    skinBeauty.blemishReduction,
+    skinBeauty.smoothing,
+  ]);
 
   useEffect(() => {
     if (!nativePreviewVisible) return undefined;
@@ -647,12 +869,9 @@ export function ConnectedLiveStudio({
         );
     };
   }, [nativePreviewVisible, onSetSessionActionError]);
-  const useLegacyYouTubePreview =
-    new URLSearchParams(window.location.search).get("preview") === "youtube";
   const backendPlaybackReady =
     session?.playbackStatus === "playing" ||
     session?.playbackStatus === "ready";
-  const nativeAndroidPublisherAvailable = isNativePublisherAvailable();
   const canStartNativeBroadcast = Boolean(
     nativeAndroidPublisherAvailable &&
       publisherReadiness.ready &&
@@ -716,6 +935,46 @@ export function ConnectedLiveStudio({
     setPlayerReady(Boolean(player));
   };
 
+  const closePreLiveStudio = async () => {
+    if (isUpdatingSession || nativePublisherIsStartingOrPublishing) {
+      return;
+    }
+    if (nativeAndroidPublisherAvailable) {
+      try {
+        await nativePublisher.stopPreview();
+      } catch (error) {
+        onSetSessionActionError?.(
+          normalizeUserFacingError(
+            error,
+            "The native camera preview could not be stopped.",
+          ),
+        );
+        return;
+      }
+    }
+    onClosePreLive();
+  };
+
+  const signOutOwner = async () => {
+    if (isUpdatingSession || nativePublisherIsStartingOrPublishing) {
+      return;
+    }
+    if (nativeAndroidPublisherAvailable) {
+      try {
+        await nativePublisher.stopPreview();
+      } catch (error) {
+        onSetSessionActionError?.(
+          normalizeUserFacingError(
+            error,
+            "The native camera preview could not be stopped.",
+          ),
+        );
+        return;
+      }
+    }
+    await onLogout();
+  };
+
   async function runContentAction<T>(action: () => Promise<T>): Promise<T> {
     setIsSavingContent(true);
     try {
@@ -742,6 +1001,44 @@ export function ConnectedLiveStudio({
   ) => {
     clearAppearanceRestoreTimer();
     setFocusedAppearanceControl(control);
+  };
+
+  const updateSkinBeauty = (
+    control: keyof NativeSkinBeautySettings,
+    value: number,
+  ) => {
+    const next = {
+      ...skinBeauty,
+      [control]: Math.max(0, Math.min(100, Math.round(value))),
+    };
+    setSkinBeauty(next);
+    setSkinBeautyError(null);
+    try {
+      window.localStorage.setItem(
+        SKIN_BEAUTY_STORAGE_KEY,
+        JSON.stringify(next),
+      );
+    } catch (error) {
+      setSkinBeautyError(
+        normalizeUserFacingError(
+          error,
+          "Android skin settings could not be saved on this device.",
+        ),
+      );
+    }
+    if (isNativePublisherAvailable()) {
+      void nativePublisher.updateSkinBeauty({
+        skinSmoothing: next.smoothing,
+        blemishReduction: next.blemishReduction,
+      }).catch((error: unknown) =>
+        setSkinBeautyError(
+          normalizeUserFacingError(
+            error,
+            "The native skin-retouching settings could not be updated.",
+          ),
+        ),
+      );
+    }
   };
 
   const endAppearanceAdjustment = (
@@ -924,9 +1221,15 @@ export function ConnectedLiveStudio({
           aria-label={
             isLiveInterface
               ? "End your live"
-              : "Close live studio and return to Owner sign-in"
+              : nativePublisherIsStartingOrPublishing
+                ? "Wait for the broadcast to finish starting"
+                : "Close live studio and return to Owner sign-in"
           }
           className="owner-live-studio__close"
+          disabled={
+            isUpdatingSession ||
+            (!isLiveInterface && nativePublisherIsStartingOrPublishing)
+          }
           ref={closeButtonRef}
           onClick={() => {
             if (isLiveInterface) {
@@ -934,12 +1237,26 @@ export function ConnectedLiveStudio({
               setIsEndConfirmationOpen(true);
               return;
             }
-            onNavigate("/business/login");
+            void closePreLiveStudio();
           }}
           type="button"
         >
           <X aria-hidden="true" size={16} />
         </button>
+        {!isLiveInterface && !useLegacyYouTubePreview && (
+          <button
+            aria-label="Sign out of Business Owner access"
+            className="owner-live-studio__logout"
+            disabled={
+              isUpdatingSession || nativePublisherIsStartingOrPublishing
+            }
+            onClick={() => void signOutOwner()}
+            title="Sign out"
+            type="button"
+          >
+            <LogOut aria-hidden="true" size={17} />
+          </button>
+        )}
         <section
           aria-label={
             isLiveInterface
@@ -983,7 +1300,7 @@ export function ConnectedLiveStudio({
               className="owner-local-camera-preview"
               ref={nativePreviewRef}
             >
-              {publisherStatus.status !== "publishing" && (
+              {!["preview", "publishing"].includes(publisherStatus.status) && (
                 <div
                   aria-live="polite"
                   className="owner-local-camera-preview__state"
@@ -1000,8 +1317,10 @@ export function ConnectedLiveStudio({
                         : publisherStatus.message}
                   </p>
                   <span>
-                    Camera and microphone are opened by the Android publisher
-                    only after you start a broadcast.
+                    {publisherStatus.status === "idle" ||
+                    publisherStatus.status === "failed"
+                      ? "This local camera preview does not create a YouTube broadcast. Microphone and publishing start only after GO LIVE."
+                      : "Preparing the native camera and microphone for YouTube."}
                   </span>
                 </div>
               )}
@@ -1015,7 +1334,7 @@ export function ConnectedLiveStudio({
                     aria-label="Switch camera"
                     className="owner-local-camera-preview__control owner-local-camera-preview__control--switch"
                     disabled={
-                      !["connecting", "publishing", "reconnecting"].includes(
+                      !["preview", "connecting", "publishing", "reconnecting"].includes(
                         publisherStatus.status,
                       )
                     }
@@ -1205,10 +1524,10 @@ export function ConnectedLiveStudio({
               aria-describedby={`${panelGroupId}-go-live-status`}
               className="owner-live-studio__go-live"
               disabled={!canGoLive}
-              onClick={() => void onSessionAction("start")}
+              onClick={() => void onSessionAction("start", skinBeauty)}
               type="button"
             >
-              GO LIVE
+              <span>GO LIVE</span>
             </Button>
           </div>
         )}
@@ -1304,6 +1623,10 @@ export function ConnectedLiveStudio({
             <StreamAppearancePanel
               appearance={studioAppearance}
               appliesToNativeOutput={nativeAndroidPublisherAvailable}
+              skinBeauty={skinBeauty}
+              skinBeautyStatus={skinBeautyStatus.message}
+              skinBeautyError={skinBeautyError}
+              onSkinBeautyChange={updateSkinBeauty}
               className="owner-live-studio__appearance-panel"
               compact
               editable

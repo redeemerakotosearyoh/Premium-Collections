@@ -781,6 +781,17 @@ function YouTubeAccountWorkspace() {
     connectionStatus: string;
     errorCode?: string | null;
     storageMode?: string;
+    deploymentCommit?: string | null;
+    redirectDiagnostics?: {
+      publicOriginConfigured: boolean;
+      redirectUriConfigured: boolean;
+      originMatches: boolean;
+      callbackPathMatches: boolean;
+      productionConfigurationValid: boolean;
+      configurationValid: boolean;
+      failedConditions: string[];
+      productionFailedConditions: string[];
+    };
     connectedAt?: string | null;
     channel?: YouTubeChannelIdentity | null;
     availableChannels?: YouTubeChannelIdentity[];
@@ -794,6 +805,7 @@ function YouTubeAccountWorkspace() {
       : null;
   });
   const [isBusy, setIsBusy] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
   useEffect(() => {
     if (!new URLSearchParams(window.location.search).has("youtube_oauth")) {
@@ -809,9 +821,13 @@ function YouTubeAccountWorkspace() {
   const refresh = useCallback(async () => {
     const token = getDeveloperSessionToken();
     if (!token) {
+      setStatus(null);
       setError("Sign in to the Developer dashboard to manage YouTube.");
       return;
     }
+    setStatus(null);
+    setError(null);
+    setIsRefreshing(true);
     try {
       const response = await fetch("/api/youtube/oauth/status", {
         headers: { Authorization: `Bearer ${token}` },
@@ -830,6 +846,8 @@ function YouTubeAccountWorkspace() {
           "YouTube connection status is unavailable.",
         ),
       );
+    } finally {
+      setIsRefreshing(false);
     }
   }, []);
 
@@ -951,19 +969,35 @@ function YouTubeAccountWorkspace() {
             this account connection.
           </p>
         </div>
-        <Button
-          disabled={isBusy}
-          onClick={() => void authorize()}
-          type="button"
-          variant={status?.authorized ? "secondary" : "primary"}
-        >
-          {isBusy
-            ? "Working…"
-            : status?.authorizationPresent
-              ? "Reconnect YouTube Channel"
-              : "Connect YouTube Channel"}
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            disabled={isBusy || isRefreshing}
+            onClick={() => void refresh()}
+            type="button"
+            variant="subtle"
+          >
+            {isRefreshing ? "Checking…" : "Refresh status"}
+          </Button>
+          <Button
+            disabled={isBusy || isRefreshing}
+            onClick={() => void authorize()}
+            type="button"
+            variant={status?.authorized ? "secondary" : "primary"}
+          >
+            {isBusy
+              ? "Working…"
+              : status?.authorizationPresent
+                ? "Reconnect YouTube Channel"
+                : "Connect YouTube Channel"}
+          </Button>
+        </div>
       </div>
+      {status?.deploymentCommit && (
+        <p className="mt-3 text-xs text-muted">
+          Backend revision:{" "}
+          <code className="break-all">{status.deploymentCommit}</code>
+        </p>
+      )}
       {status?.connectionStatus === "connected" && status.channel && (
         <p className="mt-4 text-sm font-medium text-primary" role="status">
           Connected · connection health is healthy
@@ -1035,6 +1069,54 @@ function YouTubeAccountWorkspace() {
             "YouTube connection health could not be verified. Reconnect or review the backend configuration."}
         </p>
       )}
+      {status?.redirectDiagnostics && (
+        <details className="mt-3 rounded-control border border-line p-3 text-sm">
+          <summary className="cursor-pointer font-medium">
+            Safe redirect configuration diagnostics
+          </summary>
+          <dl className="mt-3 grid gap-2 sm:grid-cols-2">
+            <div>
+              <dt className="text-xs text-muted">Application origin configured</dt>
+              <dd>{status.redirectDiagnostics.publicOriginConfigured ? "Yes" : "No"}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted">Redirect URI configured</dt>
+              <dd>{status.redirectDiagnostics.redirectUriConfigured ? "Yes" : "No"}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted">Origin matches</dt>
+              <dd>{status.redirectDiagnostics.originMatches ? "Yes" : "No"}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted">Callback path matches</dt>
+              <dd>{status.redirectDiagnostics.callbackPathMatches ? "Yes" : "No"}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted">Production configuration valid</dt>
+              <dd>{status.redirectDiagnostics.productionConfigurationValid ? "Yes" : "No"}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted">Current environment valid</dt>
+              <dd>{status.redirectDiagnostics.configurationValid ? "Yes" : "No"}</dd>
+            </div>
+          </dl>
+          {status.redirectDiagnostics.failedConditions.length > 0 && (
+            <p className="mt-3 break-words text-xs text-error">
+              Current-environment failures:{" "}
+              {status.redirectDiagnostics.failedConditions.join(", ")}
+            </p>
+          )}
+          {status.redirectDiagnostics.productionFailedConditions.length > 0 && (
+            <p className="mt-2 break-words text-xs text-error">
+              Production failures:{" "}
+              {status.redirectDiagnostics.productionFailedConditions.join(", ")}
+            </p>
+          )}
+          <p className="mt-2 text-xs text-muted">
+            This diagnostic reports configuration checks only; it never includes configured values.
+          </p>
+        </details>
+      )}
       {status?.storageMode === "local-file" && status.connected && (
         <p className="mt-3 text-sm text-secondary" role="status">
           Development storage only: this local file is not durable hosting
@@ -1075,7 +1157,7 @@ type YouTubeChannelIdentity = {
 
 const youtubeOAuthStatusMessages: Record<string, string> = {
   missing_google_oauth_configuration:
-    "Backend OAuth setup is incomplete. Set GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET, and GOOGLE_OAUTH_REDIRECT_URI in backend/.env for local development or the hosting service environment. Register the exact redirect URI on the Google OAuth Web client; never use VITE_* variables.",
+    "Backend OAuth setup is incomplete. Set APP_PUBLIC_ORIGIN, GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET, and GOOGLE_OAUTH_REDIRECT_URI in backend/.env for local development or the hosting service environment. Register the exact redirect URI on the Google OAuth Web client; never use VITE_* variables.",
   invalid_google_oauth_redirect_uri:
     "GOOGLE_OAUTH_REDIRECT_URI must exactly match the application origin plus /api/youtube/oauth/callback, and that same URI must be registered on the Google OAuth Web client.",
   missing_encryption_key:

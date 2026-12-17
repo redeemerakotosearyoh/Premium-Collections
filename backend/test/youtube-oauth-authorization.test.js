@@ -16,6 +16,17 @@ test("YouTube account management and OAuth callback are developer-only", async (
     connectionStatus: "not_connected",
     channel: null,
     errorCode: null,
+    redirectDiagnostics: {
+      publicOriginConfigured: true,
+      redirectUriConfigured: true,
+      originMatches: true,
+      callbackPathMatches: true,
+      productionConfigurationValid: true,
+      configurationValid: true,
+      failedConditions: [],
+      productionFailedConditions: [],
+    },
+    deploymentCommit: "a".repeat(40),
     availableChannels: [{ id: "private-channel-choice", title: "Not for owners" }],
     tokens: { refresh_token: "must-not-be-returned" },
     broadcast: null,
@@ -29,6 +40,8 @@ test("YouTube account management and OAuth callback are developer-only", async (
         connectionStatus: youtubeStatus.connectionStatus,
         channel: youtubeStatus.channel,
         errorCode: youtubeStatus.errorCode,
+        redirectDiagnostics: youtubeStatus.redirectDiagnostics,
+        deploymentCommit: youtubeStatus.deploymentCommit,
         availableChannels: youtubeStatus.availableChannels,
       };
     },
@@ -96,8 +109,14 @@ test("YouTube account management and OAuth callback are developer-only", async (
     { headers: developerHeaders },
   );
   assert.equal(developerStatusResponse.status, 200);
+  assert.equal(developerStatusResponse.headers.get("cache-control"), "no-store");
   const developerStatus = await developerStatusResponse.json();
   assert.equal(developerStatus.connectionStatus, "not_connected");
+  assert.deepEqual(
+    developerStatus.redirectDiagnostics,
+    youtubeStatus.redirectDiagnostics,
+  );
+  assert.equal(developerStatus.deploymentCommit, "a".repeat(40));
   assert.equal("tokens" in developerStatus, false);
   assert.equal("broadcast" in developerStatus, false);
 

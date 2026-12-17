@@ -1,7 +1,6 @@
 /**
- * Shared public access links to the two login interfaces. Rendered on every
- * customer-facing page so access to both logins is always available, without
- * exposing any dashboard itself.
+ * Shared public access links to the business and developer portals. Rendered
+ * on customer-facing pages without exposing either dashboard.
  */
 export function PublicAccessLinks({
   className = "",
@@ -21,7 +20,7 @@ export function PublicAccessLinks({
     >
       <a
         className={`inline-flex min-h-11 items-center rounded-control px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 ${linkColor}`}
-        href="/business/login"
+        href="/business/access"
       >
         Business Owner Access
       </a>

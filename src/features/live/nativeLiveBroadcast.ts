@@ -2,6 +2,7 @@ import { Capacitor } from "@capacitor/core";
 import {
   isNativePublisherAvailable,
   nativePublisher,
+  type NativeSkinBeautySettings,
   type NativePublishingStatus,
 } from "./nativePublisher";
 
@@ -66,6 +67,7 @@ export async function getYouTubePublisherReadiness(
 export async function startNativeLiveBroadcast(
   authToken: string | null,
   appearance: StreamAppearance,
+  skinBeauty: NativeSkinBeautySettings,
   onStatus: (status: NativePublishingStatus) => void,
 ): Promise<{ broadcastId: string; videoId: string }> {
   if (!isNativePublisherAvailable()) {
@@ -116,6 +118,8 @@ export async function startNativeLiveBroadcast(
       authToken,
       saturation: appearance.saturation,
       clarity: appearance.clarity,
+      skinSmoothing: skinBeauty.smoothing,
+      blemishReduction: skinBeauty.blemishReduction,
     });
     await subscription.ready;
 
@@ -295,6 +299,18 @@ function getPublisherReadinessMessage(
   if (errorCode === "no_eligible_channel") {
     return "No eligible YouTube channel was found. Ask the Developer to connect the Google account that manages the designated channel.";
   }
+  if (errorCode === "missing_google_oauth_configuration") {
+    return "Backend Google OAuth configuration is incomplete. Check APP_PUBLIC_ORIGIN, GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET, and GOOGLE_OAUTH_REDIRECT_URI in the server environment.";
+  }
+  if (errorCode === "invalid_google_oauth_redirect_uri") {
+    return "The backend Google OAuth callback does not match the application origin. Check APP_PUBLIC_ORIGIN and GOOGLE_OAUTH_REDIRECT_URI.";
+  }
+  if (errorCode === "missing_encryption_key") {
+    return "Secure YouTube token storage is not configured. Check YOUTUBE_OAUTH_ENCRYPTION_KEY in the server environment.";
+  }
+  if (errorCode === "persistent_storage_unavailable") {
+    return "Secure persistent YouTube storage is not configured. Check SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in the server environment.";
+  }
   if (errorCode === "insufficient_youtube_permissions") {
     return "The Developer must reconnect YouTube and grant the requested permissions.";
   }
@@ -318,12 +334,6 @@ function getPublisherReadinessMessage(
   }
   if (errorCode === "supabase_persistence_failed") {
     return "The YouTube connection could not be read from secure storage. Ask the Developer to check the backend database.";
-  }
-  if (
-    errorCode === "persistent_storage_unavailable" ||
-    errorCode === "missing_encryption_key"
-  ) {
-    return "Secure persistent YouTube token storage is unavailable. Ask the Developer to check backend configuration.";
   }
   if (errorCode === "publisher_readiness_unavailable") {
     return "YouTube publishing readiness could not be checked. Try again or contact the Developer.";

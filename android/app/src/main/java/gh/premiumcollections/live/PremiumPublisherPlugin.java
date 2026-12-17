@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.view.View;
@@ -39,11 +40,15 @@ import com.getcapacitor.annotation.Permission;
         }
 )
 public class PremiumPublisherPlugin extends Plugin
-        implements PublisherForegroundService.StatusListener {
+        implements PublisherForegroundService.StatusListener,
+        PublisherForegroundService.BeautyStatusListener {
+
+    private static final float PORTRAIT_PREVIEW_ASPECT_RATIO = 9f / 16f;
 
     @Override
     public void load() {
         PublisherForegroundService.setStatusListener(this);
+        PublisherForegroundService.setBeautyStatusListener(this);
     }
 
     private TextureView previewView;
@@ -56,6 +61,7 @@ public class PremiumPublisherPlugin extends Plugin
     protected void handleOnDestroy() {
         removePreview();
         PublisherForegroundService.setStatusListener(null);
+        PublisherForegroundService.setBeautyStatusListener(null);
     }
 
     @PluginMethod
@@ -119,10 +125,29 @@ public class PremiumPublisherPlugin extends Plugin
         layoutParams.width = pixelWidth;
         layoutParams.height = pixelHeight;
         previewView.setLayoutParams(layoutParams);
+        applyPortraitPreviewTransform(previewView, pixelWidth, pixelHeight);
         previewView.setX(left);
         previewView.setY(top);
         previewView.setVisibility(View.VISIBLE);
         call.resolve();
+    }
+
+    private static void applyPortraitPreviewTransform(
+            TextureView view,
+            int width,
+            int height
+    ) {
+        float viewAspectRatio = (float) width / height;
+        float scaleX = 1f;
+        float scaleY = 1f;
+        if (viewAspectRatio < PORTRAIT_PREVIEW_ASPECT_RATIO) {
+            scaleX = PORTRAIT_PREVIEW_ASPECT_RATIO / viewAspectRatio;
+        } else {
+            scaleY = viewAspectRatio / PORTRAIT_PREVIEW_ASPECT_RATIO;
+        }
+        Matrix transform = new Matrix();
+        transform.setScale(scaleX, scaleY, width / 2f, height / 2f);
+        view.setTransform(transform);
     }
 
     private void removePreview() {
@@ -153,6 +178,75 @@ public class PremiumPublisherPlugin extends Plugin
                         == PackageManager.PERMISSION_GRANTED
                 && ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO)
                         == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasCameraPermission() {
+        Activity activity = getActivity();
+        return activity != null
+                && ContextCompat.checkSelfPermission(
+                        activity,
+                        Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    @PluginMethod
+    public void requestCameraPreviewPermission(PluginCall call) {
+        if (hasCameraPermission()) {
+            call.resolve();
+            return;
+        }
+        requestPermissionForAliases(
+                new String[] { "camera" },
+                call,
+                "cameraPreviewPermissionResult"
+        );
+    }
+
+    @PermissionCallback
+    private void cameraPreviewPermissionResult(PluginCall call) {
+        if (hasCameraPermission()) {
+            call.resolve();
+        } else {
+            call.reject("Camera permission is required for the local preview.");
+        }
+    }
+
+    @PluginMethod
+    public void startPreview(PluginCall call) {
+        if (!hasCameraPermission()) {
+            call.reject("Camera permission is required for the local preview.");
+            return;
+        }
+        Intent intent = new Intent(getContext(), PublisherForegroundService.class);
+        intent.setAction(PublisherForegroundService.ACTION_PREVIEW_START);
+        intent.putExtra(
+                PublisherForegroundService.EXTRA_SATURATION,
+                call.getInt("saturation", 100)
+        );
+        intent.putExtra(
+                PublisherForegroundService.EXTRA_CLARITY,
+                call.getInt("clarity", 100)
+        );
+        intent.putExtra(
+                PublisherForegroundService.EXTRA_SKIN_SMOOTHING,
+                call.getInt("skinSmoothing", 0)
+        );
+        intent.putExtra(
+                PublisherForegroundService.EXTRA_BLEMISH_REDUCTION,
+                call.getInt("blemishReduction", 0)
+        );
+        getContext().startService(intent);
+        JSObject data = new JSObject();
+        data.put("status", "preview");
+        call.resolve(data);
+    }
+
+    @PluginMethod
+    public void stopPreview(PluginCall call) {
+        Intent intent = new Intent(getContext(), PublisherForegroundService.class);
+        intent.setAction(PublisherForegroundService.ACTION_PREVIEW_STOP);
+        getContext().startService(intent);
+        call.resolve();
     }
 
     @PluginMethod
@@ -214,6 +308,14 @@ public class PremiumPublisherPlugin extends Plugin
                 PublisherForegroundService.EXTRA_CLARITY,
                 call.getInt("clarity", 100)
         );
+        intent.putExtra(
+                PublisherForegroundService.EXTRA_SKIN_SMOOTHING,
+                call.getInt("skinSmoothing", 0)
+        );
+        intent.putExtra(
+                PublisherForegroundService.EXTRA_BLEMISH_REDUCTION,
+                call.getInt("blemishReduction", 0)
+        );
         ContextCompat.startForegroundService(getContext(), intent);
         JSObject data = new JSObject();
         data.put("status", "connecting");
@@ -244,13 +346,33 @@ public class PremiumPublisherPlugin extends Plugin
     }
 
     @PluginMethod
+    public void updateSkinBeauty(PluginCall call) {
+        PublisherForegroundService.updateSkinBeauty(
+                call.getInt("skinSmoothing", 0),
+                call.getInt("blemishReduction", 0)
+        );
+        call.resolve();
+    }
+
+    @PluginMethod
     public void getStatus(PluginCall call) {
         JSObject data = PublisherForegroundService.getStatusSnapshot();
+        call.resolve(data);
+    }
+
+    @PluginMethod
+    public void getBeautyStatus(PluginCall call) {
+        JSObject data = PublisherForegroundService.getBeautyStatusSnapshot();
         call.resolve(data);
     }
 
     @Override
     public void onStatusChanged(JSObject status) {
         notifyListeners("publishingStatus", status);
+    }
+
+    @Override
+    public void onBeautyStatusChanged(JSObject status) {
+        notifyListeners("beautyStatus", status);
     }
 }

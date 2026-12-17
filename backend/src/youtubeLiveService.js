@@ -42,11 +42,12 @@ export class YouTubeLiveService {
 
   get status() {
     const hosted = ["production", "staging"].includes(this.env.NODE_ENV);
-    const redirectUriValid = isValidOAuthRedirectUri(
+    const redirectDiagnostics = diagnoseOAuthRedirectConfiguration(
       this.env.GOOGLE_OAUTH_REDIRECT_URI,
       this.env.APP_PUBLIC_ORIGIN,
       hosted,
     );
+    const redirectUriValid = redirectDiagnostics.configurationValid;
     const oauthConfigured = Boolean(
       this.env.GOOGLE_OAUTH_CLIENT_ID &&
       this.env.GOOGLE_OAUTH_CLIENT_SECRET &&
@@ -78,6 +79,12 @@ export class YouTubeLiveService {
       encryptionConfigured,
       storageMode,
       configurationError,
+      redirectDiagnostics,
+      deploymentCommit:
+        typeof this.env.RENDER_GIT_COMMIT === "string" &&
+        /^[0-9a-f]{40}$/i.test(this.env.RENDER_GIT_COMMIT)
+          ? this.env.RENDER_GIT_COMMIT.toLowerCase()
+          : null,
     };
   }
 
@@ -802,15 +809,18 @@ export class YouTubeLiveService {
       availableChannels = [],
     } = {},
   ) {
+    const configuration = this.status;
     const authorizationPresent = Boolean(
       state?.tokens?.refresh_token || state?.tokens?.access_token,
     );
     const connected = connectionStatus === "connected" && Boolean(channel);
     return {
-      configured: this.status.configured,
-      oauthConfigured: this.status.oauthConfigured,
-      encryptionConfigured: this.status.encryptionConfigured,
-      storageMode: this.status.storageMode,
+      configured: configuration.configured,
+      oauthConfigured: configuration.oauthConfigured,
+      encryptionConfigured: configuration.encryptionConfigured,
+      storageMode: configuration.storageMode,
+      redirectDiagnostics: configuration.redirectDiagnostics,
+      deploymentCommit: configuration.deploymentCommit,
       authorizationPresent,
       authorized: connected,
       connected,
@@ -1075,34 +1085,201 @@ export class YouTubeLiveApiError extends Error {
   }
 }
 
-function isValidOAuthRedirectUri(redirectUri, appPublicOrigin, hosted) {
-  if (typeof redirectUri !== "string" || !redirectUri.trim()) {
-    return false;
+function diagnoseOAuthRedirectConfiguration(redirectUri, appPublicOrigin, hosted) {
+  const callbackPath = "/api/youtube/oauth/callback";
+  const publicOriginConfigured =
+    typeof appPublicOrigin === "string" && appPublicOrigin.trim().length > 0;
+  const redirectUriConfigured =
+    typeof redirectUri === "string" && redirectUri.trim().length > 0;
+  const failedConditions = new Set();
+  let publicOriginUrl = null;
+  let redirectUrl = null;
+
+  if (!publicOriginConfigured) {
+    failedConditions.add("missing_app_public_origin");
+  } else {
+    if (appPublicOrigin !== appPublicOrigin.trim()) {
+      failedConditions.add("app_public_origin_has_whitespace");
+    }
+    try {
+      publicOriginUrl = new URL(appPublicOrigin.trim());
+    } catch {
+      failedConditions.add("app_public_origin_is_not_a_url");
+    }
   }
-  try {
-    const redirect = new URL(redirectUri);
-    if (
-      redirect.pathname !== "/api/youtube/oauth/callback" ||
-      redirect.search ||
-      redirect.hash ||
-      redirect.username ||
-      redirect.password ||
-      (redirect.protocol !== "https:" &&
-        !(redirect.protocol === "http:" && ["localhost", "127.0.0.1"].includes(redirect.hostname)))
-    ) {
-      return false;
+
+  if (!redirectUriConfigured) {
+    failedConditions.add("missing_google_oauth_redirect_uri");
+  } else {
+    if (redirectUri !== redirectUri.trim()) {
+      failedConditions.add("google_oauth_redirect_uri_has_whitespace");
     }
-    if (!appPublicOrigin) {
-      return !hosted;
+    try {
+      redirectUrl = new URL(redirectUri.trim());
+    } catch {
+      failedConditions.add("google_oauth_redirect_uri_is_not_a_url");
     }
-    const publicOrigin = new URL(appPublicOrigin);
-    return (
-      publicOrigin.origin === redirect.origin &&
-      (!hosted || publicOrigin.protocol === "https:")
+  }
+
+  const originMatches = Boolean(
+    publicOriginUrl &&
+      redirectUrl &&
+      publicOriginUrl.origin === redirectUrl.origin,
+  );
+  const callbackPathMatches = Boolean(
+    redirectUrl && redirectUrl.pathname === callbackPath,
+  );
+  if (
+    publicOriginUrl &&
+    (
+      publicOriginUrl.username ||
+      publicOriginUrl.password ||
+      publicOriginUrl.pathname !== "/" ||
+      publicOriginUrl.search ||
+      publicOriginUrl.hash ||
+      (hosted && (publicOriginUrl.protocol !== "https:" || publicOriginUrl.port)) ||
+      (!hosted &&
+        publicOriginUrl.protocol !== "https:" &&
+        !(
+          publicOriginUrl.protocol === "http:" &&
+          ["localhost", "127.0.0.1"].includes(publicOriginUrl.hostname)
+        ))
+    )
+  ) {
+    failedConditions.add("app_public_origin_is_invalid");
+  }
+
+  if (redirectUrl) {
+    const redirectHasExtraComponents = Boolean(
+      redirectUrl.search ||
+        redirectUrl.hash ||
+        redirectUrl.username ||
+        redirectUrl.password,
     );
-  } catch {
-    return false;
+    const redirectProtocolAllowed =
+      redirectUrl.protocol === "https:" ||
+      (!hosted &&
+        redirectUrl.protocol === "http:" &&
+        ["localhost", "127.0.0.1"].includes(redirectUrl.hostname));
+    if (!callbackPathMatches) {
+      failedConditions.add("callback_path_mismatch");
+    }
+    if (redirectHasExtraComponents) {
+      failedConditions.add("redirect_uri_has_extra_components");
+    }
+    if (!redirectProtocolAllowed) {
+      failedConditions.add("redirect_uri_scheme_is_invalid");
+    }
+    if (redirectUrl.href !== redirectUri) {
+      failedConditions.add("redirect_uri_is_not_canonical");
+    }
   }
+
+  if (publicOriginUrl && redirectUrl && !originMatches) {
+    failedConditions.add("origin_mismatch");
+  }
+
+  const publicOriginIsCanonical = Boolean(
+    publicOriginUrl &&
+      (appPublicOrigin === publicOriginUrl.origin ||
+        appPublicOrigin === `${publicOriginUrl.origin}/`),
+  );
+  if (publicOriginUrl && !publicOriginIsCanonical) {
+    failedConditions.add("app_public_origin_is_not_canonical");
+  }
+
+  const productionConfigurationValid = Boolean(
+    publicOriginConfigured &&
+      redirectUriConfigured &&
+      publicOriginUrl &&
+      redirectUrl &&
+      publicOriginUrl.protocol === "https:" &&
+      publicOriginUrl.port === "" &&
+      publicOriginUrl.pathname === "/" &&
+      !publicOriginUrl.search &&
+      !publicOriginUrl.hash &&
+      !publicOriginUrl.username &&
+      !publicOriginUrl.password &&
+      redirectUrl.protocol === "https:" &&
+      redirectUrl.pathname === callbackPath &&
+      !redirectUrl.search &&
+      !redirectUrl.hash &&
+      !redirectUrl.username &&
+      !redirectUrl.password &&
+      redirectUrl.href === redirectUri &&
+      publicOriginIsCanonical &&
+      originMatches &&
+      appPublicOrigin === appPublicOrigin.trim() &&
+      redirectUri === redirectUri.trim(),
+  );
+  const productionFailedConditions = new Set(failedConditions);
+  if (
+    publicOriginUrl &&
+    (publicOriginUrl.protocol !== "https:" ||
+      publicOriginUrl.port !== "" ||
+      publicOriginUrl.pathname !== "/" ||
+      publicOriginUrl.search ||
+      publicOriginUrl.hash ||
+      publicOriginUrl.username ||
+      publicOriginUrl.password)
+  ) {
+    productionFailedConditions.add("app_public_origin_is_invalid_for_production");
+  }
+  if (redirectUrl && redirectUrl.protocol !== "https:") {
+    productionFailedConditions.add("redirect_uri_must_use_https_in_production");
+  }
+  const configurationValid = hosted
+    ? productionConfigurationValid
+    : Boolean(
+        redirectUriConfigured &&
+          redirectUrl &&
+          callbackPathMatches &&
+          !redirectUrl.search &&
+          !redirectUrl.hash &&
+          !redirectUrl.username &&
+          !redirectUrl.password &&
+          (redirectUrl.protocol === "https:" ||
+            (redirectUrl.protocol === "http:" &&
+              ["localhost", "127.0.0.1"].includes(redirectUrl.hostname))) &&
+          (!publicOriginConfigured ||
+            (publicOriginUrl &&
+              publicOriginIsCanonical &&
+              originMatches &&
+              !publicOriginUrl.username &&
+              !publicOriginUrl.password &&
+              publicOriginUrl.pathname === "/" &&
+              !publicOriginUrl.search &&
+              !publicOriginUrl.hash &&
+              (publicOriginUrl.protocol === "https:" ||
+                (publicOriginUrl.protocol === "http:" &&
+                  ["localhost", "127.0.0.1"].includes(
+                    publicOriginUrl.hostname,
+                  ))))) &&
+          redirectUrl.href === redirectUri &&
+          (!publicOriginConfigured ||
+            appPublicOrigin === appPublicOrigin.trim()) &&
+          redirectUri === redirectUri.trim(),
+      );
+
+  if (publicOriginConfigured && publicOriginUrl === null) {
+    failedConditions.add("app_public_origin_is_invalid");
+  }
+  if (redirectUriConfigured && redirectUrl === null) {
+    failedConditions.add("google_oauth_redirect_uri_is_invalid");
+  }
+
+  return {
+    publicOriginConfigured,
+    redirectUriConfigured,
+    originMatches,
+    callbackPathMatches,
+    productionConfigurationValid,
+    configurationValid,
+    failedConditions: configurationValid ? [] : [...failedConditions],
+    productionFailedConditions: productionConfigurationValid
+      ? []
+      : [...productionFailedConditions],
+  };
 }
 
 function configurationMessage(code) {

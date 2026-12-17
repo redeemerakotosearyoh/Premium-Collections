@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import bcrypt from "bcryptjs";
 import { createApp, startServer } from "../src/server.js";
@@ -84,6 +86,40 @@ const server = startServer({
 });
 await once(server, "listening");
 const origin = `http://127.0.0.1:${server.address().port}`;
+
+test("hosted backend startup does not load local dotenv values", () => {
+  const childEnvironment = {
+    ...process.env,
+    NODE_ENV: "production",
+    RENDER_SERVICE_ID: "render-runtime-test",
+  };
+  delete childEnvironment.APP_PUBLIC_ORIGIN;
+  delete childEnvironment.GOOGLE_OAUTH_REDIRECT_URI;
+  const serverModuleUrl = new URL("../src/server.js", import.meta.url).href;
+  const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
+  const script = [
+    `await import(${JSON.stringify(serverModuleUrl)});`,
+    "console.log(JSON.stringify({",
+    "  originLoaded: Boolean(process.env.APP_PUBLIC_ORIGIN),",
+    "  redirectLoaded: Boolean(process.env.GOOGLE_OAUTH_REDIRECT_URI),",
+    "}));",
+  ].join("\n");
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    {
+      cwd: repositoryRoot,
+      env: childEnvironment,
+      encoding: "utf8",
+    },
+  );
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout.trim()), {
+    originLoaded: false,
+    redirectLoaded: false,
+  });
+});
 
 test("production server binds externally and serves the built application", async () => {
   assert.equal(server.address().address, "0.0.0.0");

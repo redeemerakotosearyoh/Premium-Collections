@@ -1,3 +1,58 @@
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.TaskAction
+
+abstract class PrepareSkinBeautyModelTask extends DefaultTask {
+    @Input
+    abstract Property<String> getModelUrl()
+
+    @Input
+    abstract Property<String> getExpectedSha256()
+
+    @OutputDirectory
+    abstract DirectoryProperty getOutputDirectory()
+
+    @TaskAction
+    void prepareModel() {
+        File assetDirectory = outputDirectory.get().asFile
+        File modelFile = new File(assetDirectory, 'selfie_multiclass_256x256.tflite')
+        assetDirectory.mkdirs()
+
+        if (!modelFile.exists()) {
+            File temporaryFile = new File(assetDirectory, modelFile.name + '.download')
+            def connection = new URL(modelUrl.get()).openConnection()
+            connection.setConnectTimeout(15000)
+            connection.setReadTimeout(60000)
+            connection.getInputStream().withCloseable { input ->
+                temporaryFile.withOutputStream { output -> output << input }
+            }
+            String digest = java.security.MessageDigest.getInstance('SHA-256')
+                    .digest(temporaryFile.bytes)
+                    .encodeHex()
+                    .toString()
+            if (digest != expectedSha256.get()) {
+                temporaryFile.delete()
+                throw new GradleException('The downloaded skin segmentation model failed SHA-256 verification.')
+            }
+            if (!temporaryFile.renameTo(modelFile)) {
+                temporaryFile.delete()
+                throw new GradleException('The verified skin segmentation model could not be installed.')
+            }
+        } else {
+            String digest = java.security.MessageDigest.getInstance('SHA-256')
+                    .digest(modelFile.bytes)
+                    .encodeHex()
+                    .toString()
+            if (digest != expectedSha256.get()) {
+                throw new GradleException('The cached skin segmentation model failed SHA-256 verification.')
+            }
+        }
+    }
+}
+
 apply plugin: 'com.android.application'
 
 def androidxAppCompatVersion = rootProject.ext.androidxAppCompatVersion
@@ -30,12 +85,32 @@ android {
     }
 }
 
+def skinBeautyModelUrl = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/1/selfie_multiclass_256x256.tflite'
+def skinBeautyModelSha256 = 'c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0'
+def skinBeautyAssets = layout.buildDirectory.dir('generated/skinBeautyAssets')
+def prepareSkinBeautyModel = tasks.register('prepareSkinBeautyModel', PrepareSkinBeautyModelTask) {
+    modelUrl.set(skinBeautyModelUrl)
+    expectedSha256.set(skinBeautyModelSha256)
+    outputDirectory.set(skinBeautyAssets)
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.sources.assets.addGeneratedSourceDirectory(
+                prepareSkinBeautyModel,
+                { task -> task.outputDirectory }
+        )
+    }
+}
+
 dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation "com.github.pedroSG94.RootEncoder:library:2.8.2"
+    implementation "com.google.ai.edge.litert:litert:2.5.0"
+    implementation "com.google.android.gms:play-services-mlkit-face-detection:17.1.0"
     implementation project(':capacitor-android')
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"

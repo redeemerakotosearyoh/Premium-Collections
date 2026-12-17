@@ -67,3 +67,4 @@ Database migrations are under `supabase/migrations/`; their presence in the repo
 - [Application feature inventory](./APPLICATION_FEATURE_INVENTORY.md)
 - [Supabase setup and migration guidance](./supabase/README.md)
 - [YouTube Live performance and limitations](./docs/youtube-live-performance.md)
+- [Android live skin retouching](./docs/android-skin-retouching.md)

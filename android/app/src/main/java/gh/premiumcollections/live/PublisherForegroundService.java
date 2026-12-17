@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import android.os.IBinder;
@@ -36,11 +37,17 @@ public class PublisherForegroundService extends Service implements ConnectChecke
 
     public static final String ACTION_START = "gh.premiumcollections.live.action.START";
     public static final String ACTION_STOP = "gh.premiumcollections.live.action.STOP";
+    public static final String ACTION_PREVIEW_START =
+            "gh.premiumcollections.live.action.PREVIEW_START";
+    public static final String ACTION_PREVIEW_STOP =
+            "gh.premiumcollections.live.action.PREVIEW_STOP";
     public static final String EXTRA_BROADCAST_ID = "broadcastId";
     public static final String EXTRA_AUTH_TOKEN = "authToken";
     public static final String EXTRA_APP_ORIGIN = "appOrigin";
     public static final String EXTRA_SATURATION = "saturation";
     public static final String EXTRA_CLARITY = "clarity";
+    public static final String EXTRA_SKIN_SMOOTHING = "skinSmoothing";
+    public static final String EXTRA_BLEMISH_REDUCTION = "blemishReduction";
 
     private static final String CHANNEL_ID = "premium-collections-publishing";
     private static final int NOTIFICATION_ID = 4101;
@@ -51,6 +58,16 @@ public class PublisherForegroundService extends Service implements ConnectChecke
     private static Camera2Source cameraSource;
     private static SaturationFilterRender saturationFilter;
     private static ContrastFilterRender contrastFilter;
+    private static SkinBeautyFilterRender skinBeautyFilter;
+    private static SkinBeautyProcessor skinBeautyProcessor;
+    private static Context serviceContext;
+    private static int currentSaturation = 100;
+    private static int currentClarity = 100;
+    private static int currentSkinSmoothing;
+    private static int currentBlemishReduction;
+    private static volatile String currentBeautyStatus = "off";
+    private static volatile String currentBeautyMessage = "Skin retouching is off.";
+    private static volatile BeautyStatusListener beautyStatusListener;
     private static String currentStatus = "idle";
     private static String currentStatusMessage = "Publisher is idle.";
 
@@ -58,6 +75,10 @@ public class PublisherForegroundService extends Service implements ConnectChecke
 
     interface StatusListener {
         void onStatusChanged(JSObject status);
+    }
+
+    interface BeautyStatusListener {
+        void onBeautyStatusChanged(JSObject status);
     }
 
     public static void setStatusListener(StatusListener listener) {
@@ -72,6 +93,29 @@ public class PublisherForegroundService extends Service implements ConnectChecke
         data.put("status", currentStatus);
         data.put("message", currentStatusMessage);
         return data;
+    }
+
+    public static JSObject getBeautyStatusSnapshot() {
+        JSObject data = new JSObject();
+        data.put("status", currentBeautyStatus);
+        data.put("message", currentBeautyMessage);
+        return data;
+    }
+
+    public static void setBeautyStatusListener(BeautyStatusListener listener) {
+        beautyStatusListener = listener;
+        if (listener != null) {
+            listener.onBeautyStatusChanged(getBeautyStatusSnapshot());
+        }
+    }
+
+    private static void publishBeautyStatus(String status, String message) {
+        currentBeautyStatus = status;
+        currentBeautyMessage = message;
+        BeautyStatusListener listener = beautyStatusListener;
+        if (listener != null) {
+            listener.onBeautyStatusChanged(getBeautyStatusSnapshot());
+        }
     }
 
     public static void setPreviewView(TextureView view) {
@@ -105,10 +149,11 @@ public class PublisherForegroundService extends Service implements ConnectChecke
         synchronized (LOCK) {
             if (cameraSource != null) {
                 cameraSource.switchCamera();
-                publishStatus(
-                        "publishing",
-                        "Camera switched."
-                );
+                applyAppearance(currentSaturation, currentClarity);
+                recreateSkinBeautyProcessor();
+                if ("publishing".equals(currentStatus)) {
+                    publishStatus("publishing", "Camera switched.");
+                }
             }
         }
     }
@@ -121,9 +166,53 @@ public class PublisherForegroundService extends Service implements ConnectChecke
         }
     }
 
+    public static void updateSkinBeauty(int smoothing, int blemishReduction) {
+        int safeSmoothing = Math.max(0, Math.min(100, smoothing));
+        int safeBlemishReduction = Math.max(0, Math.min(100, blemishReduction));
+        synchronized (LOCK) {
+            currentSkinSmoothing = safeSmoothing;
+            currentBlemishReduction = safeBlemishReduction;
+            if (safeSmoothing == 0 && safeBlemishReduction == 0) {
+                if (skinBeautyProcessor != null) {
+                    skinBeautyProcessor.close();
+                    skinBeautyProcessor = null;
+                }
+                skinBeautyFilter = null;
+                applyAppearance(currentSaturation, currentClarity);
+                publishBeautyStatus("off", "Skin retouching is off.");
+                return;
+            }
+            if (stream == null || cameraSource == null) {
+                publishBeautyStatus(
+                        "waiting",
+                        "Skin retouching settings are saved for the next Android broadcast."
+                );
+                return;
+            }
+            if (skinBeautyFilter == null) {
+                skinBeautyFilter = new SkinBeautyFilterRender();
+                skinBeautyFilter.setStrengths(safeSmoothing, safeBlemishReduction);
+                stream.getGlInterface().addFilter(skinBeautyFilter);
+                skinBeautyProcessor = new SkinBeautyProcessor(
+                        serviceContext,
+                        cameraSource,
+                        skinBeautyFilter,
+                        safeSmoothing,
+                        safeBlemishReduction,
+                        PublisherForegroundService::publishBeautyStatus
+                );
+            } else if (skinBeautyProcessor != null) {
+                skinBeautyProcessor.setSettings(safeSmoothing, safeBlemishReduction);
+            } else {
+                skinBeautyFilter.setStrengths(safeSmoothing, safeBlemishReduction);
+            }
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
+        serviceContext = getApplicationContext();
         createNotificationChannel();
     }
 
@@ -138,6 +227,24 @@ public class PublisherForegroundService extends Service implements ConnectChecke
             stopSelf();
             return START_NOT_STICKY;
         }
+        if (ACTION_PREVIEW_STOP.equals(intent.getAction())) {
+            executor.execute(this::stopCameraPreview);
+            return START_NOT_STICKY;
+        }
+        if (ACTION_PREVIEW_START.equals(intent.getAction())) {
+            int saturation = intent.getIntExtra(EXTRA_SATURATION, 100);
+            int clarity = intent.getIntExtra(EXTRA_CLARITY, 100);
+            int skinSmoothing = intent.getIntExtra(EXTRA_SKIN_SMOOTHING, 0);
+            int blemishReduction =
+                    intent.getIntExtra(EXTRA_BLEMISH_REDUCTION, 0);
+            executor.execute(() -> startCameraPreview(
+                    saturation,
+                    clarity,
+                    skinSmoothing,
+                    blemishReduction
+            ));
+            return START_NOT_STICKY;
+        }
         if (!ACTION_START.equals(intent.getAction())) {
             return START_NOT_STICKY;
         }
@@ -150,6 +257,8 @@ public class PublisherForegroundService extends Service implements ConnectChecke
         String appOrigin = intent.getStringExtra(EXTRA_APP_ORIGIN);
         int saturation = intent.getIntExtra(EXTRA_SATURATION, 100);
         int clarity = intent.getIntExtra(EXTRA_CLARITY, 100);
+        int skinSmoothing = intent.getIntExtra(EXTRA_SKIN_SMOOTHING, 0);
+        int blemishReduction = intent.getIntExtra(EXTRA_BLEMISH_REDUCTION, 0);
 
         executor.execute(() ->
                 startPublishingFromBackend(
@@ -157,7 +266,9 @@ public class PublisherForegroundService extends Service implements ConnectChecke
                         authToken,
                         appOrigin,
                         saturation,
-                        clarity
+                        clarity,
+                        skinSmoothing,
+                        blemishReduction
                 )
         );
         return START_NOT_STICKY;
@@ -168,7 +279,9 @@ public class PublisherForegroundService extends Service implements ConnectChecke
             String authToken,
             String appOrigin,
             int saturation,
-            int clarity
+            int clarity,
+            int skinSmoothing,
+            int blemishReduction
     ) {
         HttpURLConnection connection = null;
         try {
@@ -217,7 +330,13 @@ public class PublisherForegroundService extends Service implements ConnectChecke
                     ingestionAddress.replaceAll("/+$", "")
                             + "/"
                             + streamName;
-            startNativeStream(urlWithKey, saturation, clarity);
+            startNativeStream(
+                    urlWithKey,
+                    saturation,
+                    clarity,
+                    skinSmoothing,
+                    blemishReduction
+            );
         } catch (Exception error) {
             publishStatus(
                     "failed",
@@ -232,9 +351,19 @@ public class PublisherForegroundService extends Service implements ConnectChecke
         }
     }
 
-    private void startNativeStream(String urlWithKey, int saturation, int clarity) {
+    private void startNativeStream(
+            String urlWithKey,
+            int saturation,
+            int clarity,
+            int skinSmoothing,
+            int blemishReduction
+    ) {
         synchronized (LOCK) {
             if (stream != null) {
+                closeSkinBeautyProcessor();
+                if (stream.isOnPreview()) {
+                    stream.stopPreview();
+                }
                 stream.stopStream();
                 stream.release();
                 stream = null;
@@ -249,6 +378,24 @@ public class PublisherForegroundService extends Service implements ConnectChecke
                 stream.prepareAudio(32000, false, 128 * 1000);
                 stream.getStreamClient().setReTries(10);
                 stream.getStreamClient().setCheckServerAlive(true);
+                int safeSmoothing = Math.max(0, Math.min(100, skinSmoothing));
+                int safeBlemishReduction = Math.max(0, Math.min(100, blemishReduction));
+                if (safeSmoothing > 0 || safeBlemishReduction > 0) {
+                    skinBeautyFilter = new SkinBeautyFilterRender();
+                    skinBeautyFilter.setStrengths(safeSmoothing, safeBlemishReduction);
+                    skinBeautyProcessor = new SkinBeautyProcessor(
+                            getApplicationContext(),
+                            cameraSource,
+                            skinBeautyFilter,
+                            safeSmoothing,
+                            safeBlemishReduction,
+                            PublisherForegroundService::publishBeautyStatus
+                    );
+                } else {
+                    skinBeautyFilter = null;
+                    skinBeautyProcessor = null;
+                    publishBeautyStatus("off", "Skin retouching is off.");
+                }
                 applyAppearance(saturation, clarity);
                 if (previewView != null) {
                     stream.startPreview(previewView);
@@ -264,6 +411,106 @@ public class PublisherForegroundService extends Service implements ConnectChecke
         }
     }
 
+    private void startCameraPreview(
+            int saturation,
+            int clarity,
+            int skinSmoothing,
+            int blemishReduction
+    ) {
+        synchronized (LOCK) {
+            if (stream != null && cameraSource != null
+                    && "preview".equals(currentStatus)) {
+                applyAppearance(saturation, clarity);
+                updateSkinBeauty(skinSmoothing, blemishReduction);
+                return;
+            }
+            if (stream != null && cameraSource != null
+                    && ("connecting".equals(currentStatus)
+                    || "publishing".equals(currentStatus)
+                    || "reconnecting".equals(currentStatus))) {
+                return;
+            }
+            if (stream != null) {
+                releaseStream();
+            }
+            try {
+                currentSkinSmoothing = Math.max(0, Math.min(100, skinSmoothing));
+                currentBlemishReduction =
+                        Math.max(0, Math.min(100, blemishReduction));
+                cameraSource = new Camera2Source(this);
+                stream = new GenericStream(this, this);
+                stream.changeVideoSource(cameraSource);
+                stream.prepareVideo(720, 1280, 2500 * 1000);
+                if (currentSkinSmoothing > 0 || currentBlemishReduction > 0) {
+                    skinBeautyFilter = new SkinBeautyFilterRender();
+                    skinBeautyFilter.setStrengths(
+                            currentSkinSmoothing,
+                            currentBlemishReduction
+                    );
+                    skinBeautyProcessor = new SkinBeautyProcessor(
+                            getApplicationContext(),
+                            cameraSource,
+                            skinBeautyFilter,
+                            currentSkinSmoothing,
+                            currentBlemishReduction,
+                            PublisherForegroundService::publishBeautyStatus
+                    );
+                } else {
+                    skinBeautyFilter = null;
+                    skinBeautyProcessor = null;
+                    publishBeautyStatus("off", "Skin retouching is off.");
+                }
+                applyAppearance(saturation, clarity);
+                if (previewView != null) {
+                    stream.startPreview(previewView);
+                }
+                publishStatus(
+                        "preview",
+                        "Camera preview is ready. YouTube is not receiving a broadcast."
+                );
+            } catch (Exception error) {
+                publishStatus("failed", "The local camera preview could not start.");
+                releaseStream();
+                stopSelf();
+            }
+        }
+    }
+
+    private void stopCameraPreview() {
+        synchronized (LOCK) {
+            if (!"preview".equals(currentStatus)) {
+                if (stream == null
+                        && !"connecting".equals(currentStatus)
+                        && !"publishing".equals(currentStatus)
+                        && !"reconnecting".equals(currentStatus)) {
+                    stopSelf();
+                }
+                return;
+            }
+            releaseStream();
+            publishBeautyStatus("off", "Skin retouching is off.");
+            publishStatus("idle", "Camera preview stopped.");
+            stopSelf();
+        }
+    }
+
+    private static void recreateSkinBeautyProcessor() {
+        if (skinBeautyProcessor == null || skinBeautyFilter == null
+                || cameraSource == null) {
+            return;
+        }
+        closeSkinBeautyProcessor();
+        skinBeautyFilter.setSkinMask(null);
+        skinBeautyProcessor = new SkinBeautyProcessor(
+                serviceContext,
+                cameraSource,
+                skinBeautyFilter,
+                currentSkinSmoothing,
+                currentBlemishReduction,
+                PublisherForegroundService::publishBeautyStatus
+        );
+    }
+
     private static void applyAppearance(int saturation, int clarity) {
         if (stream == null) {
             return;
@@ -271,6 +518,8 @@ public class PublisherForegroundService extends Service implements ConnectChecke
         stream.getGlInterface().clearFilters();
         int safeSaturation = Math.max(50, Math.min(200, saturation));
         int safeClarity = Math.max(50, Math.min(150, clarity));
+        currentSaturation = safeSaturation;
+        currentClarity = safeClarity;
         if (safeSaturation != 100) {
             saturationFilter = new SaturationFilterRender();
             saturationFilter.setSaturation(safeSaturation / 100f);
@@ -285,15 +534,20 @@ public class PublisherForegroundService extends Service implements ConnectChecke
         } else {
             contrastFilter = null;
         }
+        if (skinBeautyFilter != null) {
+            stream.getGlInterface().addFilter(skinBeautyFilter);
+        }
     }
 
     private void stopPublishing() {
         releaseStream();
+        publishBeautyStatus("off", "Skin retouching is off.");
         publishStatus("idle", "Publisher stopped.");
     }
 
     private void releaseStream() {
         synchronized (LOCK) {
+            closeSkinBeautyProcessor();
             if (stream != null) {
                 if (stream.isOnPreview()) {
                     stream.stopPreview();
@@ -303,6 +557,14 @@ public class PublisherForegroundService extends Service implements ConnectChecke
                 stream = null;
                 cameraSource = null;
             }
+            skinBeautyFilter = null;
+        }
+    }
+
+    private static void closeSkinBeautyProcessor() {
+        if (skinBeautyProcessor != null) {
+            skinBeautyProcessor.close();
+            skinBeautyProcessor = null;
         }
     }
 
