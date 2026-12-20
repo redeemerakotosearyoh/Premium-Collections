@@ -86,8 +86,11 @@ export async function startNativeLiveBroadcast(
   let broadcastId: string | null = null;
   let subscription: {
     ready: Promise<void>;
+    publisherAlreadyRunning: boolean;
     remove(): Promise<void>;
   } | null = null;
+  let shouldEndBroadcast = true;
+  let nativeShutdownRequired = false;
   try {
     const created = await requestJson(
       `${appOrigin}/api/youtube/live/broadcast`,
@@ -111,16 +114,21 @@ export async function startNativeLiveBroadcast(
       throw new Error("YouTube returned an invalid broadcast identifier.");
     }
     broadcastId = created.broadcastId;
+    shouldEndBroadcast = created.reused !== true;
 
     subscription = await watchNativePublishing(onStatus);
-    await nativePublisher.startPublishing({
-      broadcastId,
-      authToken,
-      saturation: appearance.saturation,
-      clarity: appearance.clarity,
-      skinSmoothing: skinBeauty.smoothing,
-      blemishReduction: skinBeauty.blemishReduction,
-    });
+    nativeShutdownRequired = subscription.publisherAlreadyRunning;
+    if (!subscription.publisherAlreadyRunning) {
+      nativeShutdownRequired = true;
+      await nativePublisher.startPublishing({
+        broadcastId,
+        authToken,
+        saturation: appearance.saturation,
+        clarity: appearance.clarity,
+        skinSmoothing: skinBeauty.smoothing,
+        blemishReduction: skinBeauty.blemishReduction,
+      });
+    }
     await subscription.ready;
 
     await requestJson(
@@ -138,25 +146,35 @@ export async function startNativeLiveBroadcast(
   } catch (error) {
     if (broadcastId) {
       const cleanupErrors: string[] = [];
-      try {
-        await nativePublisher.stopPublishing();
-      } catch {
-        cleanupErrors.push("Native publishing could not be stopped.");
+      let nativeShutdownConfirmed = !nativeShutdownRequired;
+      if (nativeShutdownRequired) {
+        try {
+          await stopNativePublishing();
+          nativeShutdownConfirmed = true;
+        } catch {
+          cleanupErrors.push("Native publishing could not be stopped.");
+        }
       }
-      try {
-        await requestJson(
-          `${appOrigin}/api/youtube/live/broadcast/end`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${authToken}`,
-              "Content-Type": "application/json",
+      if (shouldEndBroadcast && nativeShutdownConfirmed) {
+        try {
+          await requestJson(
+            `${appOrigin}/api/youtube/live/broadcast/end`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${authToken}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ broadcastId }),
             },
-            body: JSON.stringify({ broadcastId }),
-          },
+          );
+        } catch {
+          cleanupErrors.push("The unused YouTube broadcast could not be closed.");
+        }
+      } else if (shouldEndBroadcast) {
+        cleanupErrors.push(
+          "The YouTube broadcast was left open because native shutdown could not be confirmed.",
         );
-      } catch {
-        cleanupErrors.push("The unused YouTube broadcast could not be closed.");
       }
       if (cleanupErrors.length > 0) {
         throw new Error(
@@ -178,7 +196,11 @@ export async function stopNativePublishing(): Promise<void> {
 
 async function watchNativePublishing(
   onStatus: (status: NativePublishingStatus) => void,
-): Promise<{ ready: Promise<void>; remove(): Promise<void> }> {
+): Promise<{
+  ready: Promise<void>;
+  publisherAlreadyRunning: boolean;
+  remove(): Promise<void>;
+}> {
   let settled = false;
   let resolveReady!: () => void;
   let rejectReady!: (error: Error) => void;
@@ -188,6 +210,7 @@ async function watchNativePublishing(
   });
   void ready.catch(() => undefined);
   let timeout: number | null = null;
+  let publisherAlreadyRunning = false;
   const finish = (error?: Error) => {
     if (settled) return;
     settled = true;
@@ -197,6 +220,13 @@ async function watchNativePublishing(
   };
   const handleStatus = (status: NativePublishingStatus) => {
     onStatus(status);
+    if (
+      status.status === "connecting" ||
+      status.status === "publishing" ||
+      status.status === "reconnecting"
+    ) {
+      publisherAlreadyRunning = true;
+    }
     if (status.status === "publishing") {
       finish();
     } else if (status.status === "failed") {
@@ -214,7 +244,18 @@ async function watchNativePublishing(
   try {
     const current = await nativePublisher.getStatus();
     onStatus(current);
-    if (current.status === "publishing") finish();
+    if (
+      current.status === "connecting" ||
+      current.status === "publishing" ||
+      current.status === "reconnecting"
+    ) {
+      publisherAlreadyRunning = true;
+    }
+    if (current.status === "publishing") {
+      finish();
+    } else if (current.status === "failed") {
+      finish(new Error(current.message || "Native publishing failed."));
+    }
   } catch (error) {
     finish(
       error instanceof Error
@@ -224,6 +265,7 @@ async function watchNativePublishing(
   }
   return {
     ready,
+    publisherAlreadyRunning,
     async remove() {
       if (!settled) {
         settled = true;

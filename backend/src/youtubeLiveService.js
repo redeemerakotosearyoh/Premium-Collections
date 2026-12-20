@@ -2,6 +2,7 @@ import {
   createCipheriv,
   createDecipheriv,
   randomBytes,
+  randomUUID,
   scryptSync,
 } from "node:crypto";
 import {
@@ -20,6 +21,119 @@ const oauthScope = "https://www.googleapis.com/auth/youtube.force-ssl";
 const googleAuthorizeEndpoint = "https://accounts.google.com/o/oauth2/v2/auth";
 const googleTokenEndpoint = "https://oauth2.googleapis.com/token";
 const youtubeBaseEndpoint = "https://youtube.googleapis.com/youtube/v3";
+const broadcastCreationLeaseMs = 5 * 60_000;
+const broadcastReservationPrefix = "reservation-v1:";
+const broadcastReservationPhases = new Set([
+  "reserved",
+  "stream_pending",
+  "stream_created",
+  "broadcast_pending",
+  "broadcast_unknown",
+  "binding",
+]);
+const definitelyRejectedBroadcastStatuses = new Set([
+  400,
+  401,
+  403,
+  404,
+  405,
+  409,
+  410,
+  412,
+  413,
+  415,
+  422,
+  429,
+]);
+const recoverableBroadcastLifecycles = new Set([
+  "created",
+  "ready",
+  "testing",
+  "testStarting",
+  "live",
+  "liveStarting",
+  "liveStopping",
+]);
+const localStateWriteQueues = new Map();
+
+function isDefinitelyRejectedBroadcastCreation(error) {
+  return (
+    error instanceof YouTubeLiveApiError &&
+    definitelyRejectedBroadcastStatuses.has(error.status)
+  );
+}
+
+function hasActiveBroadcastReservation(broadcast) {
+  return Boolean(
+    broadcast?.reservation ||
+      broadcast?.status === "creating" ||
+      (typeof broadcast?.status === "string" &&
+        broadcast.status.startsWith(broadcastReservationPrefix)),
+  );
+}
+
+function encodeBroadcastReservation(reservation) {
+  const payload = {
+    version: 1,
+    ownerToken: reservation.ownerToken,
+    phase: reservation.phase,
+    title: reservation.title,
+    channelId: reservation.channelId,
+    scheduledStartTime: reservation.scheduledStartTime,
+    startedAt: reservation.startedAt,
+  };
+  return `${broadcastReservationPrefix}${Buffer.from(
+    JSON.stringify(payload),
+  ).toString("base64url")}`;
+}
+
+function decodeBroadcastReservation(status) {
+  if (typeof status !== "string" || !status.startsWith(broadcastReservationPrefix)) {
+    return null;
+  }
+  try {
+    const payload = JSON.parse(
+      Buffer.from(status.slice(broadcastReservationPrefix.length), "base64url")
+        .toString("utf8"),
+    );
+    if (
+      payload?.version !== 1 ||
+      typeof payload.ownerToken !== "string" ||
+      !/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i
+        .test(payload.ownerToken) ||
+      !broadcastReservationPhases.has(payload.phase) ||
+      typeof payload.title !== "string" ||
+      !payload.title ||
+      typeof payload.channelId !== "string" ||
+      !payload.channelId ||
+      typeof payload.scheduledStartTime !== "string" ||
+      !Number.isFinite(Date.parse(payload.scheduledStartTime))
+    ) {
+      return null;
+    }
+    return { ...payload, marker: status };
+  } catch {
+    return null;
+  }
+}
+
+async function serializeLocalStateWrite(filePath, action) {
+  const previous = localStateWriteQueues.get(filePath) ?? Promise.resolve();
+  let release;
+  const current = new Promise((resolvePromise) => {
+    release = resolvePromise;
+  });
+  localStateWriteQueues.set(filePath, current);
+  await previous;
+  try {
+    return await action();
+  } finally {
+    release();
+    if (localStateWriteQueues.get(filePath) === current) {
+      localStateWriteQueues.delete(filePath);
+    }
+  }
+}
 
 export class YouTubeLiveService {
   constructor({
@@ -150,7 +264,25 @@ export class YouTubeLiveService {
 
   async disconnect() {
     const state = await this.#readState();
+    if (hasActiveBroadcastReservation(state.broadcast)) {
+      throw new YouTubeLiveApiError(
+        "broadcast_creation_in_progress",
+        409,
+        {},
+      );
+    }
     const token = state.tokens?.refresh_token ?? state.tokens?.access_token;
+    if (!token && !state.account && !state.broadcast) {
+      return { revocationConfirmed: true };
+    }
+    await this.#writeState(
+      { account: null, tokens: null, broadcast: null },
+      {
+        includeBroadcast: true,
+        expectedBroadcast: state.broadcast ?? null,
+        expectedChannelId: state.account?.channelId ?? null,
+      },
+    );
     let revocationConfirmed = true;
     if (token) {
       try {
@@ -168,7 +300,6 @@ export class YouTubeLiveService {
         revocationConfirmed = false;
       }
     }
-    await this.#writeState({ account: null, tokens: null, broadcast: null });
     return { revocationConfirmed };
   }
 
@@ -208,7 +339,11 @@ export class YouTubeLiveService {
       );
       if (selectedChannel) {
         if (!sameChannelMetadata(currentState.account, selectedChannel)) {
-          await this.#saveSelectedChannel(currentState, selectedChannel);
+          await this.#saveSelectedChannel(
+            currentState,
+            selectedChannel,
+            { allowSameChannelDuringReservation: true },
+          );
         }
         return this.#publicStatus(
           await this.#readState(),
@@ -224,7 +359,11 @@ export class YouTubeLiveService {
         });
       }
       if (channels.length === 1) {
-        await this.#saveSelectedChannel(currentState, channels[0]);
+        await this.#saveSelectedChannel(
+          currentState,
+          channels[0],
+          { allowSameChannelDuringReservation: true },
+        );
         return this.#publicStatus(
           await this.#readState(),
           channels[0],
@@ -263,6 +402,13 @@ export class YouTubeLiveService {
       );
     }
     const state = await this.#readState();
+    if (hasActiveBroadcastReservation(state.broadcast)) {
+      throw new YouTubeLiveApiError(
+        "broadcast_creation_in_progress",
+        409,
+        {},
+      );
+    }
     if (["testing", "live"].includes(state.broadcast?.status)) {
       throw new YouTubeOAuthError(
         "active_broadcast",
@@ -286,7 +432,7 @@ export class YouTubeLiveService {
 
   async getCurrentBroadcast() {
     const state = await this.#readState();
-    if (!state.broadcast) {
+    if (!state.broadcast?.broadcastId) {
       return null;
     }
     return {
@@ -305,8 +451,9 @@ export class YouTubeLiveService {
         configurationMessage(this.status.configurationError),
       );
     }
-    const state = await this.#readState();
+    let state = await this.#readState();
     const accessToken = await this.#getAccessToken(state);
+    state = await this.#readState();
     const channels = await this.#getConnectedChannels(accessToken);
     const channel = channels.find(
       (candidate) => candidate.id === state.account?.channelId,
@@ -319,74 +466,201 @@ export class YouTubeLiveService {
           : "The developer-connected YouTube channel is unavailable. Reconnect it from Developer App Management.",
       );
     }
+    if (
+      state.broadcast?.reservation &&
+      state.broadcast.reservation.channelId !== channel.id
+    ) {
+      throw new YouTubeOAuthError(
+        "broadcast_channel_changed",
+        "The selected YouTube channel no longer matches the active broadcast reservation. Reconcile the reservation before retrying.",
+      );
+    }
+
+    const requestedStartTime = scheduledStartTime ?? new Date().toISOString();
+    let reservation = state.broadcast?.reservation ?? null;
 
     if (
       state.broadcast &&
-      ["testing", "live"].includes(state.broadcast.status)
+      !reservation &&
+      (state.broadcast.status === "creating" ||
+        (typeof state.broadcast.status === "string" &&
+          state.broadcast.status.startsWith(broadcastReservationPrefix)))
     ) {
-      throw new YouTubeLiveApiError(
-        "active_broadcast_already_exists",
-        409,
-        {
-          broadcastId: state.broadcast.broadcastId,
-        },
+      reservation = await this.#claimExpiredReservation(
+        state,
+        title,
+        channel,
       );
-    }
-
-    if (state.broadcast?.status === "created") {
-      throw new YouTubeLiveApiError(
-        "broadcast_already_created",
-        409,
-        {
-          broadcastId: state.broadcast.broadcastId,
-        },
-      );
-    }
-
-    let streamId = null;
-    let broadcastId = null;
-
-    try {
-      const streamPayload = await this.#youtubeRequest(
-        accessToken,
-        "/liveStreams",
-        "POST",
-        {
-          snippet: {
-            title: `${title} - ingest`,
-          },
-          cdn: {
-            frameRate: "30fps",
-            ingestionType: "rtmp",
-            resolution: "720p",
-          },
-          contentDetails: {
-            isReusable: false,
-          },
-        },
-        "cdn,contentDetails,snippet,status",
-      );
-
-      streamId = streamPayload?.id;
-      if (streamPayload?.snippet?.channelId !== channel.id) {
-        throw new YouTubeOAuthError(
-          "selected_channel_mismatch",
-          "YouTube did not create the live stream on the selected channel. No broadcast was started; verify the Google account's channel access and reconnect.",
+      if (!reservation) {
+        throw new YouTubeLiveApiError(
+          "broadcast_creation_in_progress",
+          409,
+          {},
         );
       }
-      const ingestion = streamPayload?.cdn?.ingestionInfo;
-      const ingestionAddress =
-        typeof ingestion?.rtmpsIngestionAddress === "string"
-          ? ingestion.rtmpsIngestionAddress
-          : ingestion?.ingestionAddress;
-      if (
-        !streamId ||
-        typeof ingestionAddress !== "string" ||
-        typeof ingestion?.streamName !== "string" ||
-        !ingestion.streamName
-      ) {
-        throw new Error("YouTube returned an incomplete live stream.");
+      state = await this.#readState();
+    } else if (reservation) {
+      reservation = await this.#claimExpiredReservation(state, title, channel);
+      if (!reservation) {
+        throw new YouTubeLiveApiError(
+          "broadcast_creation_in_progress",
+          409,
+          {},
+        );
       }
+      state = await this.#readState();
+    }
+
+    if (reservation) {
+      if (
+        reservation.phase === "broadcast_pending" ||
+        reservation.phase === "broadcast_unknown" ||
+        state.broadcast?.broadcastId
+      ) {
+        const recovery = await this.#recoverPendingBroadcast(
+          accessToken,
+          channel,
+          state,
+        );
+        if (recovery.kind === "recovered") {
+          return this.#broadcastResponse(recovery.broadcast, true);
+        }
+        state = await this.#readState();
+        if (recovery.kind === "terminal") {
+          reservation = null;
+        } else {
+          throw new YouTubeOAuthError(
+            "broadcast_recovery_pending",
+            "YouTube may have created the interrupted broadcast, but it is not currently visible for safe verification. No replacement broadcast was created. Retry later or reconcile the attempt in YouTube Studio.",
+          );
+        }
+      }
+      if (reservation) {
+        return this.#runReservedBroadcastCreation(
+          accessToken,
+          channel,
+          title,
+          state,
+          reservation,
+        );
+      }
+    }
+
+    if (state.broadcast?.broadcastId) {
+      const reconciliation = await this.#reconcileBroadcast(
+        accessToken,
+        channel,
+        state,
+      );
+      if (
+        reconciliation.kind === "reusable" ||
+        reconciliation.kind === "active"
+      ) {
+        return this.#broadcastResponse(state.broadcast, true);
+      }
+      await this.#writeBroadcastState(
+        { broadcast: null },
+        { expectedBroadcast: state.broadcast },
+      );
+      state = await this.#readState();
+    }
+
+    reservation = {
+      ownerToken: randomUUID(),
+      phase: "reserved",
+      title,
+      channelId: channel.id,
+      scheduledStartTime: requestedStartTime,
+      startedAt: new Date().toISOString(),
+    };
+    if (!(await this.#reserveBroadcastCreation(state, reservation))) {
+      throw new YouTubeLiveApiError(
+        "broadcast_creation_in_progress",
+        409,
+        {},
+      );
+    }
+    state = await this.#readState();
+    return this.#runReservedBroadcastCreation(
+      accessToken,
+      channel,
+      title,
+      state,
+      state.broadcast.reservation,
+    );
+  }
+
+  async #runReservedBroadcastCreation(
+    accessToken,
+    channel,
+    title,
+    state,
+    initialReservation,
+  ) {
+    let reservation = initialReservation;
+    let broadcast = {
+      ...state.broadcast,
+      broadcastId: state.broadcast?.broadcastId ?? null,
+      streamId: state.broadcast?.streamId ?? null,
+      ingestionAddress: state.broadcast?.ingestionAddress ?? null,
+      streamName: state.broadcast?.streamName ?? null,
+      scheduledStartTime: reservation.scheduledStartTime,
+      privacyStatus: "unlisted",
+    };
+
+    try {
+      if (!broadcast.streamId || !broadcast.ingestionAddress || !broadcast.streamName) {
+        ({ reservation, state } = await this.#updateReservation(
+          state,
+          reservation,
+          { phase: "stream_pending" },
+        ));
+        const stream = await this.#createStream(
+          accessToken,
+          reservation.title || title,
+        );
+        broadcast = { ...broadcast, streamId: stream.id };
+        if (stream.snippet?.channelId !== channel.id) {
+          throw new YouTubeOAuthError(
+            "selected_channel_mismatch",
+            "YouTube did not create the live stream on the selected channel. No broadcast was started.",
+          );
+        }
+        const ingestion = stream.cdn?.ingestionInfo;
+        const ingestionAddress =
+          typeof ingestion?.rtmpsIngestionAddress === "string"
+            ? ingestion.rtmpsIngestionAddress
+            : ingestion?.ingestionAddress;
+        const streamName = ingestion?.streamName;
+        if (
+          !stream.id ||
+          typeof ingestionAddress !== "string" ||
+          typeof streamName !== "string" ||
+          !streamName
+        ) {
+          throw new Error("YouTube returned incomplete live-stream publishing details.");
+        }
+        broadcast = {
+          ...broadcast,
+          streamId: stream.id,
+          ingestionAddress,
+          streamName,
+        };
+        ({ reservation, state } = await this.#updateReservation(
+          state,
+          reservation,
+          {
+            phase: "stream_created",
+            broadcast,
+          },
+        ));
+      }
+
+      ({ reservation, state } = await this.#updateReservation(
+        state,
+        reservation,
+        { phase: "broadcast_pending", broadcast },
+      ));
 
       const broadcastPayload = await this.#youtubeRequest(
         accessToken,
@@ -394,9 +668,8 @@ export class YouTubeLiveService {
         "POST",
         {
           snippet: {
-            title,
-            scheduledStartTime:
-              scheduledStartTime ?? new Date().toISOString(),
+            title: reservation.title || title,
+            scheduledStartTime: reservation.scheduledStartTime,
           },
           status: {
             privacyStatus: "unlisted",
@@ -412,79 +685,349 @@ export class YouTubeLiveService {
         "id,snippet,status,contentDetails",
       );
 
-      broadcastId = broadcastPayload?.id;
+      const broadcastId = broadcastPayload?.id;
+      if (broadcastId) {
+        broadcast = { ...broadcast, broadcastId };
+        ({ reservation, state } = await this.#updateReservation(
+          state,
+          reservation,
+          {
+            phase: "binding",
+            broadcast,
+          },
+        ));
+      }
       if (!broadcastId) {
-        throw new Error("YouTube did not return a broadcast ID.");
+        throw new YouTubeOAuthError(
+          "broadcast_recovery_pending",
+          "YouTube accepted the broadcast request without returning a verifiable broadcast ID. No cleanup or replacement was attempted; retry to reconcile it.",
+        );
       }
       if (broadcastPayload?.snippet?.channelId !== channel.id) {
         throw new YouTubeOAuthError(
           "selected_channel_mismatch",
-          "YouTube returned a broadcast for a different channel. It will not be published; verify the Google account's channel access.",
+          "YouTube returned a broadcast for a different channel. It will not be bound or published.",
         );
       }
 
+      await this.#renewReservation(state, reservation);
       await this.#youtubeRequest(
         accessToken,
-        `/liveBroadcasts/bind?id=${encodeURIComponent(broadcastId)}&streamId=${encodeURIComponent(streamId)}&part=id,status,contentDetails,snippet`,
+        `/liveBroadcasts/bind?id=${encodeURIComponent(broadcastId)}&streamId=${encodeURIComponent(broadcast.streamId)}&part=id,status,contentDetails,snippet`,
         "POST",
         null,
       );
 
-      const broadcast = {
-        broadcastId,
-        streamId,
-        ingestionAddress,
-        streamName: ingestion.streamName,
-        privacyStatus: "unlisted",
-        status: "created",
-        scheduledStartTime:
-          scheduledStartTime ?? new Date().toISOString(),
-        createdAt: new Date().toISOString(),
-      };
-      await this.#writeState({
-        ...state,
-        broadcast,
-      });
+      const verified = await this.#getBroadcast(accessToken, broadcastId);
+      if (
+        !verified ||
+        verified.snippet?.channelId !== channel.id ||
+        verified.snippet?.title !== reservation.title ||
+        Date.parse(verified.snippet?.scheduledStartTime ?? "") !==
+          Date.parse(reservation.scheduledStartTime) ||
+        verified.contentDetails?.boundStreamId !== broadcast.streamId
+      ) {
+        throw new YouTubeOAuthError(
+          "broadcast_binding_mismatch",
+          "YouTube did not confirm the expected channel, schedule, and stream binding. The reservation was retained for safe recovery.",
+        );
+      }
 
-      return {
-        broadcastId,
-        streamId,
-        videoId: broadcastId,
-        privacyStatus: "unlisted",
-        status: "created",
-        scheduledStartTime: broadcast.scheduledStartTime,
-        ingestionAddressConfigured: true,
-        streamKeyConfigured: true,
+      const lifecycle = verified.status?.lifeCycleStatus;
+      if (!recoverableBroadcastLifecycles.has(lifecycle)) {
+        throw new YouTubeOAuthError(
+          "broadcast_lifecycle_unverified",
+          "YouTube did not confirm a supported lifecycle state after binding. The reservation was retained for safe recovery.",
+        );
+      }
+      broadcast = {
+        ...broadcast,
+        status: ["created", "ready"].includes(lifecycle)
+          ? "created"
+          : lifecycle,
+        privacyStatus: verified.status?.privacyStatus ?? "unlisted",
       };
+      await this.#finishReservation(state, reservation, broadcast);
+      return this.#broadcastResponse(broadcast);
     } catch (error) {
-      if (broadcastId) {
-        await this.#youtubeRequest(
-          accessToken,
-          `/liveBroadcasts/transition?broadcastStatus=complete&id=${encodeURIComponent(broadcastId)}&part=id,status,contentDetails,snippet`,
-          "POST",
-          null,
-        ).catch(() => null);
-      } else if (streamId) {
-        await this.#youtubeRequest(
-          accessToken,
-          `/liveStreams?id=${encodeURIComponent(streamId)}`,
-          "DELETE",
-          null,
-        ).catch(() => null);
+      if (error?.code === "broadcast_reservation_lost") {
+        throw error;
+      }
+      const definitelyRejected =
+        isDefinitelyRejectedBroadcastCreation(error);
+      if (
+        reservation.phase === "broadcast_pending" &&
+        !definitelyRejected
+      ) {
+        let recovery;
+        try {
+          recovery = await this.#recoverPendingBroadcast(
+            accessToken,
+            channel,
+            state,
+          );
+        } catch (recoveryError) {
+          if (recoveryError?.code === "broadcast_reservation_lost") {
+            throw recoveryError;
+          }
+          if (
+            [
+              "broadcast_recovery_ambiguous",
+              "broadcast_recovery_incomplete",
+              "broadcast_binding_mismatch",
+              "broadcast_stream_unavailable",
+            ].includes(recoveryError?.code)
+          ) {
+            throw recoveryError;
+          }
+          const pendingError = new YouTubeOAuthError(
+            "broadcast_recovery_pending",
+            "YouTube may have created the interrupted broadcast, but it could not be verified safely. The stream and reservation were retained. Reconcile this attempt in YouTube Studio before retrying.",
+          );
+          pendingError.cause = recoveryError;
+          throw pendingError;
+        }
+        if (recovery.kind === "recovered") {
+          return this.#broadcastResponse(recovery.broadcast, true);
+        }
+        throw new YouTubeOAuthError(
+          "broadcast_recovery_pending",
+          recovery.kind === "terminal"
+            ? "The interrupted broadcast is terminal. The reservation was cleared without deleting its stream; retry only after reviewing the broadcast in YouTube Studio."
+            : "YouTube may have created the interrupted broadcast, but it is not uniquely verified. The stream and reservation were retained. Reconcile this attempt in YouTube Studio before retrying.",
+        );
+      }
+      if (reservation.phase === "broadcast_pending" && definitelyRejected) {
+        ({ reservation, state } = await this.#updateReservation(
+          state,
+          reservation,
+          { phase: "stream_created", broadcast },
+        ));
+        try {
+          await this.#deleteOwnedStream(accessToken, state, reservation, broadcast);
+          await this.#releaseBroadcastReservation(state, reservation);
+        } catch (cleanupFailure) {
+          if (cleanupFailure?.code === "broadcast_reservation_lost") {
+            throw cleanupFailure;
+          }
+          throw new YouTubeOAuthError(
+            "broadcast_cleanup_failed",
+            "YouTube rejected the broadcast request, but stream cleanup could not be confirmed. The verified reservation was retained for a safe retry.",
+          );
+        }
+      } else if (
+        reservation.phase !== "broadcast_pending" &&
+        reservation.phase !== "binding"
+      ) {
+        try {
+          await this.#deleteOwnedStream(accessToken, state, reservation, broadcast);
+          await this.#releaseBroadcastReservation(state, reservation);
+        } catch (cleanupFailure) {
+          if (cleanupFailure?.code === "broadcast_reservation_lost") {
+            throw cleanupFailure;
+          }
+          throw new YouTubeOAuthError(
+            "broadcast_cleanup_failed",
+            "Broadcast setup failed and stream cleanup could not be confirmed. The reservation was retained for a safe retry.",
+          );
+        }
       }
       throw error;
     }
+  }
+
+  async #claimExpiredReservation(state, requestedTitle, channel) {
+    const current = state.broadcast;
+    if (!current) return null;
+
+    let reservation = current.reservation;
+    let oldMarker = reservation?.marker ?? current.status;
+    if (!reservation && current.status === "creating") {
+      reservation = {
+        phase: "broadcast_pending",
+        title: requestedTitle,
+        channelId: channel.id,
+        scheduledStartTime: current.scheduledStartTime,
+        startedAt: current.createdAt ?? current.updatedAt,
+      };
+    } else if (!reservation) {
+      throw new YouTubeOAuthError(
+        "broadcast_recovery_incomplete",
+        "The saved broadcast reservation is malformed. Reconcile it in YouTube Studio before starting another broadcast.",
+      );
+    }
+
+    const updatedAt = current.updatedAt ?? current.createdAt;
+    const timestamp = Date.parse(updatedAt ?? "");
+    if (!Number.isFinite(timestamp)) {
+      throw new YouTubeOAuthError(
+        "broadcast_recovery_incomplete",
+        "The saved broadcast reservation has no verifiable lease timestamp. Reconcile it in YouTube Studio before retrying.",
+      );
+    }
+    if (
+      typeof reservation.title !== "string" ||
+      typeof reservation.scheduledStartTime !== "string"
+    ) {
+      throw new YouTubeOAuthError(
+        "broadcast_recovery_incomplete",
+        "The saved broadcast reservation is missing its title or schedule. Reconcile it in YouTube Studio before retrying.",
+      );
+    }
+    if (Date.now() - timestamp < broadcastCreationLeaseMs) {
+      return null;
+    }
+
+    const takeover = {
+      ...reservation,
+      ownerToken: randomUUID(),
+      phase: reservation.phase,
+      channelId: reservation.channelId ?? channel.id,
+      title: reservation.title ?? requestedTitle,
+      scheduledStartTime:
+        reservation.scheduledStartTime ?? current.scheduledStartTime,
+      startedAt: reservation.startedAt ?? updatedAt,
+    };
+    const marker = encodeBroadcastReservation(takeover);
+    const body = {
+      broadcast_status: marker,
+      scheduled_start_time: takeover.scheduledStartTime,
+    };
+    if (this.client.isConfigured) {
+      const rows = await this.client.request(
+        "PATCH",
+        "youtube_oauth_broadcast_accounts",
+        {
+          query: {
+            account_subject: "eq.daavi-youtube",
+            broadcast_status: `eq.${oldMarker}`,
+            updated_at: `eq.${updatedAt}`,
+          },
+          prefer: "return=representation",
+          body,
+        },
+      );
+      if (!Array.isArray(rows) || rows.length !== 1) return null;
+    } else {
+      const nextBroadcast = {
+        ...current,
+        status: takeover.phase,
+        scheduledStartTime: takeover.scheduledStartTime,
+        reservation: { ...takeover, marker },
+      };
+      const changed = await this.#writeBroadcastState(
+        { broadcast: nextBroadcast },
+        { expectedBroadcast: current },
+      );
+      if (!changed) return null;
+    }
+    return { ...takeover, marker };
+  }
+
+  async #updateReservation(state, reservation, updates) {
+    const nextReservation = {
+      ...reservation,
+      ...updates,
+      phase: updates.phase ?? reservation.phase,
+      ownerToken: reservation.ownerToken,
+    };
+    const marker = encodeBroadcastReservation(nextReservation);
+    const previousBroadcast = state.broadcast ?? {};
+    const nextBroadcast = {
+      ...previousBroadcast,
+      ...(updates.broadcast ?? {}),
+      status: nextReservation.phase,
+      reservation: { ...nextReservation, marker },
+      scheduledStartTime: nextReservation.scheduledStartTime,
+    };
+    await this.#patchOwnedBroadcastState(reservation.marker, nextBroadcast);
+    const persistedReservation = { ...nextReservation, marker };
+    return {
+      reservation: persistedReservation,
+      state: {
+        ...state,
+        broadcast: {
+          ...nextBroadcast,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    };
+  }
+
+  async #renewReservation(state, reservation) {
+    const broadcast = {
+      ...state.broadcast,
+      status: reservation.phase,
+      reservation,
+      scheduledStartTime: reservation.scheduledStartTime,
+    };
+    await this.#patchOwnedBroadcastState(reservation.marker, broadcast);
+    return {
+      ...state,
+      broadcast: {
+        ...broadcast,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+  }
+
+  async #finishReservation(state, reservation, broadcast) {
+    const finalBroadcast = {
+      ...broadcast,
+      status: broadcast.status ?? "created",
+      reservation: null,
+      createdAt: new Date().toISOString(),
+    };
+    const changed = await this.#patchOwnedBroadcastState(
+      reservation.marker,
+      finalBroadcast,
+    );
+    if (!changed) {
+      throw new YouTubeOAuthError(
+        "broadcast_reservation_lost",
+        "This backend no longer owns the broadcast reservation.",
+      );
+    }
+    return this.#readState();
+  }
+
+  async #releaseBroadcastReservation(state, reservation) {
+    return this.#patchOwnedBroadcastState(reservation.marker, {
+      broadcastId: null,
+      streamId: null,
+      ingestionAddress: null,
+      streamName: null,
+      status: null,
+      privacyStatus: null,
+      scheduledStartTime: null,
+      reservation: null,
+    });
+  }
+
+  async #deleteOwnedStream(accessToken, state, reservation, broadcast) {
+    if (!broadcast.streamId) return;
+    await this.#renewReservation(state, reservation);
+    await this.#youtubeRequest(
+      accessToken,
+      `/liveStreams?id=${encodeURIComponent(broadcast.streamId)}`,
+      "DELETE",
+      null,
+    );
   }
 
   async transitionBroadcast(broadcastId, status) {
     if (!["testing", "live", "complete"].includes(status)) {
       throw new Error("The YouTube broadcast transition is invalid.");
     }
-    const state = await this.#readState();
+    let state = await this.#readState();
     if (state.broadcast?.broadcastId !== broadcastId) {
       throw new Error("The YouTube broadcast is no longer the current broadcast.");
     }
     const accessToken = await this.#getAccessToken(state);
+    state = await this.#readState();
+    if (state.broadcast?.broadcastId !== broadcastId) {
+      throw new Error("The YouTube broadcast is no longer the current broadcast.");
+    }
 
     if (status === "testing" || status === "live") {
       await this.waitForStreamActive(
@@ -496,24 +1039,514 @@ export class YouTubeLiveService {
       );
     }
 
+    const currentBroadcast = await this.#getBroadcast(
+      accessToken,
+      broadcastId,
+    );
+    if (!currentBroadcast) {
+      throw new YouTubeOAuthError(
+        "broadcast_reconciliation_failed",
+        "YouTube no longer has the current broadcast. Refresh the live session before trying again.",
+      );
+    }
+    if (currentBroadcast.snippet?.channelId !== state.account?.channelId) {
+      throw new YouTubeOAuthError(
+        "selected_channel_mismatch",
+        "The current YouTube broadcast belongs to a different channel.",
+      );
+    }
+    if (currentBroadcast.status?.lifeCycleStatus === status) {
+      await this.#writeBroadcastState(
+        {
+          broadcast: {
+            ...state.broadcast,
+            status,
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        { expectedBroadcast: state.broadcast },
+      );
+      return { broadcastId, status, videoId: broadcastId };
+    }
+
     const payload = await this.#youtubeRequest(
       accessToken,
       `/liveBroadcasts/transition?broadcastStatus=${encodeURIComponent(status)}&id=${encodeURIComponent(broadcastId)}&part=id,status,contentDetails,snippet`,
       "POST",
       null,
     );
-    await this.#writeState({
-      ...state,
-      broadcast: {
-        ...state.broadcast,
-        status,
-        updatedAt: new Date().toISOString(),
+    await this.#writeBroadcastState(
+      {
+        broadcast: {
+          ...state.broadcast,
+          status,
+          updatedAt: new Date().toISOString(),
+        },
       },
-    });
+      { expectedBroadcast: state.broadcast },
+    );
     return {
       broadcastId,
       status: payload?.status?.lifeCycleStatus ?? status,
       videoId: broadcastId,
+    };
+  }
+
+  async #reserveBroadcastCreation(state, reservation) {
+    const marker = encodeBroadcastReservation(reservation);
+    const broadcast = {
+      broadcastId: null,
+      streamId: null,
+      ingestionAddress: null,
+      streamName: null,
+      status: reservation.phase,
+      scheduledStartTime: reservation.scheduledStartTime,
+      reservation: { ...reservation, marker },
+    };
+    if (!this.client.isConfigured) {
+      return this.#writeBroadcastState(
+        { broadcast },
+        { expectedBroadcast: null },
+      );
+    }
+    const rows = await this.client.request(
+      "PATCH",
+      "youtube_oauth_broadcast_accounts",
+      {
+        query: {
+          account_subject: "eq.daavi-youtube",
+          broadcast_id: "is.null",
+          broadcast_status: "is.null",
+          youtube_channel_id: `eq.${reservation.channelId}`,
+          encrypted_refresh_token: "not.is.null",
+        },
+        prefer: "return=representation",
+        body: {
+          broadcast_id: null,
+          stream_id: null,
+          encrypted_ingestion_address: null,
+          encrypted_stream_name: null,
+          broadcast_status: marker,
+          privacy_status: null,
+          scheduled_start_time: reservation.scheduledStartTime,
+        },
+      },
+    );
+    return Array.isArray(rows) && rows.length === 1;
+  }
+
+  async #reconcileBroadcast(accessToken, channel, state) {
+    const broadcast = await this.#getBroadcast(
+      accessToken,
+      state.broadcast.broadcastId,
+    );
+    if (!broadcast) {
+      return { kind: "terminal" };
+    }
+    if (broadcast.snippet?.channelId !== channel.id) {
+      throw new YouTubeOAuthError(
+        "selected_channel_mismatch",
+        "The saved YouTube broadcast belongs to a different channel. It will not be reused.",
+      );
+    }
+
+    const lifecycle = broadcast.status?.lifeCycleStatus;
+    if (lifecycle === "complete" || lifecycle === "revoked") {
+      return { kind: "terminal" };
+    }
+    const activeLifecycle = [
+      "testing",
+      "testStarting",
+      "live",
+      "liveStarting",
+      "liveStopping",
+    ].includes(lifecycle);
+    if (!activeLifecycle && lifecycle !== "created" && lifecycle !== "ready") {
+      throw new YouTubeOAuthError(
+        "broadcast_reconciliation_failed",
+        "YouTube returned an unsupported lifecycle state for the saved broadcast. It will not be replaced automatically.",
+      );
+    }
+
+    let boundStreamId = broadcast.contentDetails?.boundStreamId;
+    let stream = null;
+    if (
+      !boundStreamId &&
+      state.broadcast.status === "binding" &&
+      state.broadcast.streamId
+    ) {
+      stream = await this.#getStream(
+        accessToken,
+        state.broadcast.streamId,
+      );
+      if (
+        !stream ||
+        stream.id !== state.broadcast.streamId ||
+        stream.snippet?.channelId !== channel.id
+      ) {
+        throw new YouTubeOAuthError(
+          "broadcast_stream_unavailable",
+          "The saved YouTube stream is unavailable or belongs to a different channel. It will not be bound.",
+        );
+      }
+      await this.#youtubeRequest(
+        accessToken,
+        `/liveBroadcasts/bind?id=${encodeURIComponent(state.broadcast.broadcastId)}&streamId=${encodeURIComponent(state.broadcast.streamId)}&part=id,status,contentDetails,snippet`,
+        "POST",
+        null,
+      );
+      const rebound = await this.#getBroadcast(
+        accessToken,
+        state.broadcast.broadcastId,
+      );
+      boundStreamId = rebound?.contentDetails?.boundStreamId;
+    }
+    if (
+      typeof boundStreamId !== "string" ||
+      boundStreamId !== state.broadcast.streamId
+    ) {
+      throw new YouTubeOAuthError(
+        "broadcast_binding_mismatch",
+        "The saved YouTube broadcast is not bound to its expected live stream. It will not be reused.",
+      );
+    }
+    if (!stream) {
+      stream = await this.#getStream(accessToken, boundStreamId);
+    }
+    if (
+      !stream ||
+      stream.snippet?.channelId !== channel.id ||
+      stream.id !== boundStreamId
+    ) {
+      throw new YouTubeOAuthError(
+        "broadcast_stream_unavailable",
+        "The saved YouTube live stream is unavailable or belongs to a different channel. It will not be reused.",
+      );
+    }
+    const ingestion = stream.cdn?.ingestionInfo;
+    const ingestionAddress =
+      typeof ingestion?.rtmpsIngestionAddress === "string"
+        ? ingestion.rtmpsIngestionAddress
+        : ingestion?.ingestionAddress;
+    if (
+      typeof ingestionAddress !== "string" ||
+      typeof ingestion?.streamName !== "string" ||
+      !ingestion.streamName
+    ) {
+      throw new YouTubeOAuthError(
+        "broadcast_stream_unavailable",
+        "YouTube did not return valid publishing details for the saved stream.",
+      );
+    }
+    const previousBroadcast = state.broadcast;
+    state.broadcast = {
+      ...state.broadcast,
+      ingestionAddress,
+      streamName: ingestion.streamName,
+      privacyStatus: broadcast.status?.privacyStatus ??
+        state.broadcast.privacyStatus ??
+        "unlisted",
+      status: activeLifecycle ? lifecycle : "created",
+    };
+    await this.#writeBroadcastState(
+      { broadcast: state.broadcast },
+      { expectedBroadcast: previousBroadcast },
+    );
+    return { kind: activeLifecycle ? "active" : "reusable" };
+  }
+
+  async #recoverPendingBroadcast(accessToken, channel, state) {
+    const reservation = state.broadcast?.reservation;
+    const scheduledStartTime =
+      reservation?.scheduledStartTime ?? state.broadcast?.scheduledStartTime;
+    const title = reservation?.title;
+    if (!scheduledStartTime || !title) {
+      throw new YouTubeOAuthError(
+        "broadcast_recovery_incomplete",
+        "The interrupted broadcast is missing its saved title or schedule. Reconcile it in YouTube Studio before retrying.",
+      );
+    }
+    if (reservation.channelId !== channel.id) {
+      throw new YouTubeOAuthError(
+        "broadcast_recovery_ambiguous",
+        "The selected YouTube channel differs from the interrupted creation attempt. Reconcile it in YouTube Studio before retrying.",
+      );
+    }
+
+    const hasPersistedBroadcastId = Boolean(state.broadcast?.broadcastId);
+    let broadcast = hasPersistedBroadcastId
+      ? await this.#getBroadcast(accessToken, state.broadcast.broadcastId)
+      : null;
+    if (hasPersistedBroadcastId && !broadcast) {
+      throw new YouTubeOAuthError(
+        "broadcast_recovery_pending",
+        "The saved YouTube broadcast ID is not currently verifiable. The stream and reservation were retained for manual reconciliation.",
+      );
+    }
+    if (!hasPersistedBroadcastId) {
+      const matches = await this.#findBroadcastsBySchedule(
+        accessToken,
+        title,
+        scheduledStartTime,
+      );
+      if (matches.length > 1) {
+        throw new YouTubeOAuthError(
+          "broadcast_recovery_ambiguous",
+          "More than one YouTube broadcast matches the interrupted start request. Resolve it in YouTube Studio before trying again.",
+        );
+      }
+      broadcast = matches[0] ?? null;
+    }
+    if (!broadcast) {
+      if (reservation.phase === "stream_pending" ||
+          reservation.phase === "stream_created" ||
+          reservation.phase === "reserved") {
+        await this.#releaseBroadcastReservation(state, reservation);
+        return { kind: "terminal" };
+      }
+      return { kind: "pending" };
+    }
+    if (
+      broadcast.snippet?.channelId !== channel.id ||
+      broadcast.snippet?.title !== title ||
+      Date.parse(broadcast.snippet?.scheduledStartTime ?? "") !==
+        Date.parse(scheduledStartTime)
+    ) {
+      throw new YouTubeOAuthError(
+        "broadcast_recovery_ambiguous",
+        "The interrupted YouTube broadcast does not match the saved channel, title, and schedule. Reconcile it in YouTube Studio before retrying.",
+      );
+    }
+    let lifecycle = broadcast.status?.lifeCycleStatus;
+    const terminalLifecycle =
+      lifecycle === "complete" || lifecycle === "revoked";
+    if (
+      !terminalLifecycle &&
+      !recoverableBroadcastLifecycles.has(lifecycle)
+    ) {
+      throw new YouTubeOAuthError(
+        "broadcast_recovery_ambiguous",
+        "YouTube returned an unsupported lifecycle state for the interrupted broadcast. Reconcile it in YouTube Studio before retrying.",
+      );
+    }
+
+    const expectedStreamId = state.broadcast?.streamId;
+    const boundStreamId = broadcast.contentDetails?.boundStreamId ?? null;
+    if (
+      boundStreamId &&
+      expectedStreamId &&
+      boundStreamId !== expectedStreamId
+    ) {
+      throw new YouTubeOAuthError(
+        "broadcast_binding_mismatch",
+        "The recovered broadcast is bound to a different stream than the saved reservation. It will not be reused.",
+      );
+    }
+    if (!expectedStreamId) {
+      throw new YouTubeOAuthError(
+        "broadcast_recovery_incomplete",
+        "The interrupted creation has no saved stream identity. It will not be bound to a new stream.",
+      );
+    }
+    if (!hasPersistedBroadcastId && boundStreamId !== expectedStreamId) {
+      throw new YouTubeOAuthError(
+        "broadcast_recovery_ambiguous",
+        "The matching YouTube broadcast is not already bound to the stream from the interrupted attempt. Its identity cannot be verified safely; reconcile it in YouTube Studio.",
+      );
+    }
+    if (terminalLifecycle) {
+      await this.#releaseBroadcastReservation(state, reservation);
+      return { kind: "terminal" };
+    }
+    const streamId = expectedStreamId;
+    const stream = await this.#getStream(accessToken, streamId);
+    if (!stream || stream.id !== streamId || stream.snippet?.channelId !== channel.id) {
+      throw new YouTubeOAuthError(
+        "broadcast_stream_unavailable",
+        "The recovered broadcast stream is unavailable or belongs to a different channel. It will not be replaced.",
+      );
+    }
+    if (!boundStreamId) {
+      await this.#renewReservation(state, reservation);
+      await this.#youtubeRequest(
+        accessToken,
+        `/liveBroadcasts/bind?id=${encodeURIComponent(broadcast.id)}&streamId=${encodeURIComponent(streamId)}&part=id,status,contentDetails,snippet`,
+        "POST",
+        null,
+      );
+      broadcast = await this.#getBroadcast(accessToken, broadcast.id);
+      if (broadcast?.contentDetails?.boundStreamId !== streamId) {
+        throw new YouTubeOAuthError(
+          "broadcast_binding_mismatch",
+          "YouTube did not confirm the recovered broadcast's expected stream binding.",
+        );
+      }
+      if (
+        broadcast.snippet?.channelId !== channel.id ||
+        broadcast.snippet?.title !== title ||
+        Date.parse(broadcast.snippet?.scheduledStartTime ?? "") !==
+          Date.parse(scheduledStartTime)
+      ) {
+        throw new YouTubeOAuthError(
+          "broadcast_recovery_ambiguous",
+          "The broadcast metadata changed during recovery. The reservation was retained for manual reconciliation.",
+        );
+      }
+      lifecycle = broadcast.status?.lifeCycleStatus;
+      if (lifecycle === "complete" || lifecycle === "revoked") {
+        await this.#releaseBroadcastReservation(state, reservation);
+        return { kind: "terminal" };
+      }
+      if (!recoverableBroadcastLifecycles.has(lifecycle)) {
+        throw new YouTubeOAuthError(
+          "broadcast_recovery_ambiguous",
+          "YouTube returned an unsupported lifecycle after binding. The reservation was retained for manual reconciliation.",
+        );
+      }
+    }
+    const ingestion = stream.cdn?.ingestionInfo;
+    const ingestionAddress =
+      typeof ingestion?.rtmpsIngestionAddress === "string"
+        ? ingestion.rtmpsIngestionAddress
+        : ingestion?.ingestionAddress;
+    if (
+      typeof ingestionAddress !== "string" ||
+      typeof ingestion?.streamName !== "string" ||
+      !ingestion.streamName
+    ) {
+      throw new YouTubeOAuthError(
+        "broadcast_stream_unavailable",
+        "YouTube did not return valid publishing details for the recovered stream.",
+      );
+    }
+    const { reservation: currentReservation, state: currentState } =
+      await this.#updateReservation(state, reservation, {
+        phase: "binding",
+        broadcast: {
+          ...state.broadcast,
+          broadcastId: broadcast.id,
+          streamId,
+          ingestionAddress,
+          streamName: ingestion.streamName,
+          privacyStatus: broadcast.status?.privacyStatus ?? "unlisted",
+        },
+      });
+    const recovered = {
+      ...currentState.broadcast,
+      broadcastId: broadcast.id,
+      streamId,
+      ingestionAddress,
+      streamName: ingestion.streamName,
+      privacyStatus: broadcast.status?.privacyStatus ?? "unlisted",
+      status: ["created", "ready"].includes(lifecycle)
+        ? "created"
+        : lifecycle,
+    };
+    await this.#finishReservation(currentState, currentReservation, recovered);
+    return { kind: "recovered", broadcast: recovered };
+  }
+
+  async #findBroadcastsBySchedule(accessToken, title, scheduledStartTime) {
+    const matches = [];
+    const targetTime = Date.parse(scheduledStartTime);
+    const seenPageTokens = new Set();
+    let pageToken = null;
+    let pageCount = 0;
+    do {
+      const query = new URLSearchParams({
+        mine: "true",
+        maxResults: "50",
+        broadcastType: "all",
+      });
+      if (pageToken) query.set("pageToken", pageToken);
+      const payload = await this.#youtubeRequest(
+        accessToken,
+        `/liveBroadcasts?${query.toString()}`,
+        "GET",
+        null,
+        "id,snippet,status,contentDetails",
+      );
+      for (const item of Array.isArray(payload?.items) ? payload.items : []) {
+        if (
+          item?.snippet?.title === title &&
+          Date.parse(item?.snippet?.scheduledStartTime ?? "") === targetTime
+        ) {
+          matches.push(item);
+        }
+      }
+      pageToken = typeof payload?.nextPageToken === "string"
+        ? payload.nextPageToken
+        : null;
+      pageCount += 1;
+      if (pageToken && (seenPageTokens.has(pageToken) || pageCount >= 20)) {
+        throw new YouTubeOAuthError(
+          "broadcast_recovery_incomplete",
+          "YouTube returned an incomplete list while recovering the interrupted broadcast. Try again before creating another broadcast.",
+        );
+      }
+      if (pageToken) seenPageTokens.add(pageToken);
+    } while (pageToken);
+    return matches;
+  }
+
+  async #getBroadcast(accessToken, broadcastId) {
+    const payload = await this.#youtubeRequest(
+      accessToken,
+      `/liveBroadcasts?id=${encodeURIComponent(broadcastId)}`,
+      "GET",
+      null,
+      "id,snippet,status,contentDetails",
+    );
+    return Array.isArray(payload?.items) ? payload.items[0] ?? null : null;
+  }
+
+  async #getStream(accessToken, streamId) {
+    const payload = await this.#youtubeRequest(
+      accessToken,
+      `/liveStreams?id=${encodeURIComponent(streamId)}`,
+      "GET",
+      null,
+      "id,snippet,status,cdn",
+    );
+    return Array.isArray(payload?.items) ? payload.items[0] ?? null : null;
+  }
+
+  async #createStream(accessToken, title) {
+    const payload = await this.#youtubeRequest(
+      accessToken,
+      "/liveStreams",
+      "POST",
+      {
+        snippet: { title: `${title} - ingest` },
+        cdn: {
+          frameRate: "30fps",
+          ingestionType: "rtmp",
+          resolution: "720p",
+        },
+        contentDetails: { isReusable: false },
+      },
+      "cdn,contentDetails,snippet,status",
+    );
+    if (!payload?.id) {
+      throw new YouTubeOAuthError(
+        "broadcast_stream_unavailable",
+        "YouTube did not return a live-stream ID.",
+      );
+    }
+    return payload;
+  }
+
+  #broadcastResponse(broadcast, reused = false) {
+    return {
+      broadcastId: broadcast.broadcastId,
+      streamId: broadcast.streamId,
+      videoId: broadcast.broadcastId,
+      reused,
+      privacyStatus: broadcast.privacyStatus ?? "unlisted",
+      status: broadcast.status,
+      scheduledStartTime: broadcast.scheduledStartTime,
+      ingestionAddressConfigured: Boolean(broadcast.ingestionAddress),
+      streamKeyConfigured: Boolean(broadcast.streamName),
     };
   }
 
@@ -672,7 +1705,13 @@ export class YouTubeLiveService {
       ).toISOString(),
       refresh_token: payload.refresh_token ?? tokens.refresh_token,
     };
-    await this.#writeState({ ...state, tokens: nextTokens });
+    await this.#writeState(
+      { ...state, tokens: nextTokens },
+      {
+        expectedBroadcast: state.broadcast ?? null,
+        expectedChannelId: state.account?.channelId ?? null,
+      },
+    );
     return nextTokens.access_token;
   }
 
@@ -762,6 +1801,16 @@ export class YouTubeLiveService {
     );
     const channel =
       priorChannel ?? (channels.length === 1 ? channels[0] : null);
+    if (
+      hasActiveBroadcastReservation(previous.broadcast) &&
+      channel?.id !== previous.account?.channelId
+    ) {
+      throw new YouTubeLiveApiError(
+        "broadcast_creation_in_progress",
+        409,
+        {},
+      );
+    }
     await this.#writeState({
       ...previous,
       tokens: {
@@ -785,10 +1834,28 @@ export class YouTubeLiveService {
             channelTitle: null,
             customUrl: null,
           },
+    }, {
+      expectedBroadcast: previous.broadcast ?? null,
+      expectedChannelId: previous.account?.channelId ?? null,
     });
   }
 
-  async #saveSelectedChannel(state, channel) {
+  async #saveSelectedChannel(
+    state,
+    channel,
+    { allowSameChannelDuringReservation = false } = {},
+  ) {
+    if (
+      hasActiveBroadcastReservation(state.broadcast) &&
+      (!allowSameChannelDuringReservation ||
+        channel.id !== state.account?.channelId)
+    ) {
+      throw new YouTubeLiveApiError(
+        "broadcast_creation_in_progress",
+        409,
+        {},
+      );
+    }
     await this.#writeState({
       ...state,
       account: {
@@ -797,6 +1864,9 @@ export class YouTubeLiveService {
         channelTitle: channel.title,
         customUrl: channel.customUrl,
       },
+    }, {
+      expectedBroadcast: state.broadcast ?? null,
+      expectedChannelId: state.account?.channelId ?? null,
     });
   }
 
@@ -831,7 +1901,7 @@ export class YouTubeLiveService {
       channel: connected ? channel : null,
       availableChannels,
       broadcast:
-        state?.broadcast
+        state?.broadcast?.broadcastId
           ? {
               broadcastId: state.broadcast.broadcastId,
               streamId: state.broadcast.streamId,
@@ -852,7 +1922,7 @@ export class YouTubeLiveService {
           query: {
             account_subject: "eq.daavi-youtube",
             select:
-              "account_subject,encrypted_access_token,encrypted_refresh_token,token_expires_at,authorized_at,youtube_channel_id,youtube_channel_title,broadcast_id,stream_id,encrypted_ingestion_address,encrypted_stream_name,broadcast_status,privacy_status,scheduled_start_time",
+              "account_subject,encrypted_access_token,encrypted_refresh_token,token_expires_at,authorized_at,youtube_channel_id,youtube_channel_title,broadcast_id,stream_id,encrypted_ingestion_address,encrypted_stream_name,broadcast_status,privacy_status,scheduled_start_time,updated_at",
             limit: "1",
           },
         },
@@ -873,6 +1943,7 @@ export class YouTubeLiveService {
               expires_at: row.token_expires_at,
             }
           : null;
+      const reservation = decodeBroadcastReservation(row.broadcast_status);
       return {
         account: row.authorized_at
           || row.youtube_channel_id
@@ -884,7 +1955,7 @@ export class YouTubeLiveService {
             }
           : null,
         tokens,
-        broadcast: row.broadcast_id
+        broadcast: row.broadcast_id || row.broadcast_status
           ? {
               broadcastId: row.broadcast_id,
               streamId: row.stream_id,
@@ -894,9 +1965,11 @@ export class YouTubeLiveService {
               streamName: row.encrypted_stream_name
                 ? this.#decrypt(row.encrypted_stream_name)
                 : null,
-              status: row.broadcast_status,
+              status: reservation?.phase ?? row.broadcast_status,
+              reservation,
               privacyStatus: row.privacy_status,
               scheduledStartTime: row.scheduled_start_time,
+              updatedAt: row.updated_at,
             }
           : null,
       };
@@ -918,6 +1991,8 @@ export class YouTubeLiveService {
         broadcast: payload.broadcast
           ? {
               ...payload.broadcast,
+              reservation: payload.broadcast.reservation ??
+                decodeBroadcastReservation(payload.broadcast.status),
               ingestionAddress: payload.broadcast.ingestionAddress
                 ? this.#decrypt(payload.broadcast.ingestionAddress)
                 : null,
@@ -935,46 +2010,260 @@ export class YouTubeLiveService {
     }
   }
 
-  async #writeState(state) {
+  async #writeState(state, options = {}) {
     this.#assertStorage();
+    const includeBroadcast = options.includeBroadcast === true;
+    const hasExpectedBroadcast =
+      Object.hasOwn(options, "expectedBroadcast") ||
+      Object.hasOwn(state, "broadcast");
+    const expectedBroadcast = Object.hasOwn(options, "expectedBroadcast")
+      ? options.expectedBroadcast
+      : state.broadcast;
+    const hasExpectedChannel = Object.hasOwn(options, "expectedChannelId");
+    const expectedChannelId = options.expectedChannelId ?? null;
     if (this.client.isConfigured) {
       const accountSubject = "daavi-youtube";
-      await this.client.request(
-        "POST",
+      const body = {
+        encrypted_access_token: state.tokens?.access_token
+          ? this.#encrypt(state.tokens.access_token)
+          : null,
+        encrypted_refresh_token: state.tokens?.refresh_token
+          ? this.#encrypt(state.tokens.refresh_token)
+          : null,
+        token_expires_at: state.tokens?.expires_at ?? null,
+        authorized_at: state.account?.authorizedAt ?? null,
+        youtube_channel_id: state.account?.channelId ?? null,
+        youtube_channel_title: state.account?.channelTitle ?? null,
+      };
+      if (includeBroadcast) {
+        Object.assign(body, this.#broadcastDatabaseFields(state.broadcast));
+      }
+      const query = { account_subject: `eq.${accountSubject}` };
+      if (hasExpectedChannel) {
+        query.youtube_channel_id = expectedChannelId
+          ? `eq.${expectedChannelId}`
+          : "is.null";
+      }
+      if (hasExpectedBroadcast) {
+        if (!expectedBroadcast) {
+          query.broadcast_id = "is.null";
+          query.broadcast_status = "is.null";
+        } else {
+          query.broadcast_id = expectedBroadcast.broadcastId
+            ? `eq.${expectedBroadcast.broadcastId}`
+            : "is.null";
+          const expectedStatus =
+            expectedBroadcast.reservation?.marker ?? expectedBroadcast.status;
+          query.broadcast_status = expectedStatus
+            ? `eq.${expectedStatus}`
+            : "is.null";
+          if (expectedBroadcast.updatedAt) {
+            query.updated_at = `eq.${expectedBroadcast.updatedAt}`;
+          }
+        }
+      }
+      const rows = await this.client.request(
+        "PATCH",
         "youtube_oauth_broadcast_accounts",
         {
-          query: { on_conflict: "account_subject" },
-          prefer: "resolution=merge-duplicates,return=minimal",
-          body: {
-            account_subject: accountSubject,
-            encrypted_access_token: state.tokens?.access_token
-              ? this.#encrypt(state.tokens.access_token)
-              : null,
-            encrypted_refresh_token: state.tokens?.refresh_token
-              ? this.#encrypt(state.tokens.refresh_token)
-              : null,
-            token_expires_at: state.tokens?.expires_at ?? null,
-            authorized_at: state.account?.authorizedAt ?? null,
-            youtube_channel_id: state.account?.channelId ?? null,
-            youtube_channel_title: state.account?.channelTitle ?? null,
-            broadcast_id: state.broadcast?.broadcastId ?? null,
-            stream_id: state.broadcast?.streamId ?? null,
-            encrypted_ingestion_address:
-              state.broadcast?.ingestionAddress
-                ? this.#encrypt(state.broadcast.ingestionAddress)
-                : null,
-            encrypted_stream_name: state.broadcast?.streamName
-              ? this.#encrypt(state.broadcast.streamName)
-              : null,
-            broadcast_status: state.broadcast?.status ?? null,
-            privacy_status: state.broadcast?.privacyStatus ?? null,
-            scheduled_start_time:
-              state.broadcast?.scheduledStartTime ?? null,
-          },
+          query,
+          prefer: "return=representation",
+          body,
         },
       );
+      if (!Array.isArray(rows)) {
+        throw new YouTubeOAuthError(
+          "broadcast_state_write_failed",
+          "The saved YouTube account state could not be verified after writing.",
+        );
+      }
+      if (rows.length === 0) {
+        const mayInsertInitialAccount =
+          hasExpectedBroadcast &&
+          expectedBroadcast === null &&
+          hasExpectedChannel &&
+          expectedChannelId === null &&
+          Boolean(state.tokens?.access_token || state.tokens?.refresh_token);
+        if (mayInsertInitialAccount) {
+          const inserted = await this.client.request(
+            "POST",
+            "youtube_oauth_broadcast_accounts",
+            {
+              query: { on_conflict: "account_subject" },
+              prefer: "resolution=ignore-duplicates,return=representation",
+              body: {
+                account_subject: accountSubject,
+                ...body,
+              },
+            },
+          );
+          if (Array.isArray(inserted) && inserted.length === 1) {
+            return;
+          }
+        }
+        throw new YouTubeOAuthError(
+          "broadcast_state_changed",
+          "The saved YouTube account or broadcast state changed while settings were being updated. Refresh and retry.",
+        );
+      }
+      if (rows.length !== 1) {
+        throw new YouTubeOAuthError(
+          "broadcast_state_write_failed",
+          "The saved YouTube account state could not be verified after writing.",
+        );
+      }
       return;
     }
+    await serializeLocalStateWrite(this.filePath, async () => {
+      const current = await this.#readState();
+      if (
+        hasExpectedBroadcast &&
+        !this.#sameStoredBroadcast(
+          current.broadcast,
+          expectedBroadcast,
+        )
+      ) {
+        throw new YouTubeOAuthError(
+          "broadcast_state_changed",
+          "The saved broadcast changed while YouTube settings were being updated. Refresh and retry.",
+        );
+      }
+      if (
+        hasExpectedChannel &&
+        (current.account?.channelId ?? null) !== expectedChannelId
+      ) {
+        throw new YouTubeOAuthError(
+          "broadcast_state_changed",
+          "The selected YouTube channel changed while settings were being updated. Refresh and retry.",
+        );
+      }
+      const nextState = {
+        ...current,
+        ...state,
+        broadcast: includeBroadcast
+          ? state.broadcast ?? null
+          : current.broadcast
+            ? {
+                ...current.broadcast,
+                updatedAt: new Date().toISOString(),
+              }
+            : null,
+      };
+      await this.#persistLocalState(nextState);
+    });
+  }
+
+  async #writeBroadcastState(
+    state,
+    { expectedBroadcast = undefined, expectedReservationMarker = null } = {},
+  ) {
+    this.#assertStorage();
+    const broadcast = state.broadcast ?? null;
+    if (this.client.isConfigured) {
+      const query = { account_subject: "eq.daavi-youtube" };
+      if (expectedReservationMarker) {
+        query.broadcast_status = `eq.${expectedReservationMarker}`;
+      } else if (expectedBroadcast === null) {
+        query.broadcast_id = "is.null";
+        query.broadcast_status = "is.null";
+      } else if (expectedBroadcast) {
+        query.broadcast_id = expectedBroadcast.broadcastId
+          ? `eq.${expectedBroadcast.broadcastId}`
+          : "is.null";
+        const expectedStatus =
+          expectedBroadcast.reservation?.marker ?? expectedBroadcast.status;
+        query.broadcast_status = expectedStatus
+          ? `eq.${expectedStatus}`
+          : "is.null";
+        if (expectedBroadcast.updatedAt) {
+          query.updated_at = `eq.${expectedBroadcast.updatedAt}`;
+        }
+      }
+      const rows = await this.client.request(
+        "PATCH",
+        "youtube_oauth_broadcast_accounts",
+        {
+          query,
+          prefer: "return=representation",
+          body: this.#broadcastDatabaseFields(broadcast),
+        },
+      );
+      return Array.isArray(rows) && rows.length === 1;
+    }
+
+    return serializeLocalStateWrite(this.filePath, async () => {
+      const current = await this.#readState();
+      if (expectedReservationMarker) {
+        if (
+          current.broadcast?.reservation?.marker !==
+          expectedReservationMarker
+        ) {
+          return false;
+        }
+      } else if (expectedBroadcast === null) {
+        if (current.broadcast) return false;
+      } else if (
+        expectedBroadcast &&
+        !this.#sameStoredBroadcast(current.broadcast, expectedBroadcast)
+      ) {
+        return false;
+      }
+      await this.#persistLocalState({
+        ...current,
+        broadcast: broadcast
+          ? { ...broadcast, updatedAt: new Date().toISOString() }
+          : null,
+      });
+      return true;
+    });
+  }
+
+  async #patchOwnedBroadcastState(expectedReservationMarker, broadcast) {
+    const changed = await this.#writeBroadcastState(
+      { broadcast },
+      { expectedReservationMarker },
+    );
+    if (!changed) {
+      throw new YouTubeOAuthError(
+        "broadcast_reservation_lost",
+        "This backend no longer owns the broadcast reservation.",
+      );
+    }
+    return true;
+  }
+
+  #broadcastDatabaseFields(broadcast) {
+    const reservation = broadcast?.reservation;
+    return {
+      broadcast_id: broadcast?.broadcastId ?? null,
+      stream_id: broadcast?.streamId ?? null,
+      encrypted_ingestion_address: broadcast?.ingestionAddress
+        ? this.#encrypt(broadcast.ingestionAddress)
+        : null,
+      encrypted_stream_name: broadcast?.streamName
+        ? this.#encrypt(broadcast.streamName)
+        : null,
+      broadcast_status: reservation
+        ? reservation.marker ?? encodeBroadcastReservation(reservation)
+        : broadcast?.status ?? null,
+      privacy_status: broadcast?.privacyStatus ?? null,
+      scheduled_start_time: broadcast?.scheduledStartTime ?? null,
+    };
+  }
+
+  #sameStoredBroadcast(current, expected) {
+    if (!expected) return !current;
+    if (!current) return false;
+    const currentMarker =
+      current.reservation?.marker ?? current.status ?? null;
+    const expectedMarker =
+      expected.reservation?.marker ?? expected.status ?? null;
+    return (current.broadcastId ?? null) === (expected.broadcastId ?? null) &&
+      currentMarker === expectedMarker &&
+      (!expected.updatedAt || current.updatedAt === expected.updatedAt);
+  }
+
+  async #persistLocalState(state) {
     await mkdir(dirname(this.filePath), { recursive: true });
     const safeState = {
       account: state.account ?? null,

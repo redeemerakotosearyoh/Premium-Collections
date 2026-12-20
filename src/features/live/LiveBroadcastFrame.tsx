@@ -1,5 +1,5 @@
 import { LoaderCircle, Video } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { YouTubeLivePlayer } from "./YouTubeLivePlayer";
 import {
   INITIAL_YOUTUBE_PLAYBACK,
@@ -8,6 +8,8 @@ import {
 import type { YouTubePlayer } from "./youtubeIframeApi";
 import type { StreamAppearanceSettings } from "./sharedLiveSessionContext";
 import {
+  getBufferingRecoveryDelayMs,
+  youtubeLivePlaybackPolicy,
   shouldShowBufferingRecoveryStatus,
   shouldShowInitialPlaybackOverlay,
 } from "./youtubeLivePlaybackPolicy.js";
@@ -58,6 +60,14 @@ export function LiveBroadcastFrame({
     nonce: 0,
     attempts: 0,
   });
+  const [bufferingRecovery, setBufferingRecovery] = useState<{
+    videoId: string | null;
+    attempts: number;
+    lastRecoveryAt: number | null;
+  }>({ videoId, attempts: 0, lastRecoveryAt: null });
+  const bufferingStartedAtRef = useRef<number | null>(null);
+  const playbackStatusRef = useRef<YouTubePlaybackState["status"]>("checking");
+  const activeVideoIdRef = useRef(videoId);
   const playbackState =
     reportedPlayback.videoId === videoId
       ? reportedPlayback.state
@@ -66,6 +76,10 @@ export function LiveBroadcastFrame({
     recovery.videoId === videoId
       ? recovery
       : { videoId, nonce: 0, attempts: 0 };
+  const activeBufferingRecovery =
+    bufferingRecovery.videoId === videoId
+      ? bufferingRecovery
+      : { videoId, attempts: 0, lastRecoveryAt: null };
   const reconnectNonce = activeRecovery.nonce;
   const reconnectAttempts = activeRecovery.attempts;
   const playbackFailed =
@@ -79,6 +93,11 @@ export function LiveBroadcastFrame({
     playbackState.status,
   );
 
+  useEffect(() => {
+    playbackStatusRef.current = playbackState.status;
+    activeVideoIdRef.current = videoId;
+  }, [playbackState.status, videoId]);
+
   const handleStatus = (
     state: YouTubePlaybackState,
     playerInstanceId: string,
@@ -87,13 +106,24 @@ export function LiveBroadcastFrame({
     reportedReadinessEpoch?: number,
   ) => {
     setReportedPlayback({ videoId, state });
+    if (state.status !== "buffering") {
+      bufferingStartedAtRef.current = null;
+    }
     if (state.status === "playing") {
       setRecovery((current) =>
         current.videoId === videoId
           ? { ...current, attempts: 0 }
           : current,
       );
+      setBufferingRecovery((current) => {
+        const currentVideoRecovery =
+          current.videoId === videoId
+            ? current
+            : { videoId, attempts: 0, lastRecoveryAt: null };
+        return { ...currentVideoRecovery, attempts: 0 };
+      });
     }
+    playbackStatusRef.current = state.status;
     onPlaybackStatusChange?.(
       state,
       playerInstanceId,
@@ -159,6 +189,91 @@ export function LiveBroadcastFrame({
     return undefined;
   }, [allowPlayerReconnect, playbackFailed, reconnectAttempts, videoId]);
 
+  useEffect(() => {
+    if (!isBuffering) {
+      bufferingStartedAtRef.current = null;
+      return undefined;
+    }
+
+    const now = Date.now();
+    if (bufferingStartedAtRef.current === null) {
+      bufferingStartedAtRef.current = now;
+    }
+    const bufferingDurationMs = now - bufferingStartedAtRef.current;
+    const timeSinceLastRecoveryMs =
+      activeBufferingRecovery.lastRecoveryAt === null
+        ? null
+        : now - activeBufferingRecovery.lastRecoveryAt;
+    const delayMs = getBufferingRecoveryDelayMs(
+      activeBufferingRecovery.attempts,
+      bufferingDurationMs,
+      timeSinceLastRecoveryMs,
+    );
+    if (delayMs === null) {
+      return undefined;
+    }
+
+    const timer = window.setTimeout(() => {
+      if (
+        playbackStatusRef.current !== "buffering" ||
+        activeVideoIdRef.current !== videoId
+      ) {
+        return;
+      }
+      const recoveredAt = Date.now();
+      setBufferingRecovery((current) => {
+        const currentVideoRecovery =
+          current.videoId === videoId
+            ? current
+            : { videoId, attempts: 0, lastRecoveryAt: null };
+        if (
+          currentVideoRecovery.attempts >=
+          youtubeLivePlaybackPolicy.maxBufferingRecoveryAttempts
+        ) {
+          return currentVideoRecovery;
+        }
+        return {
+          ...currentVideoRecovery,
+          attempts: currentVideoRecovery.attempts + 1,
+          lastRecoveryAt: recoveredAt,
+        };
+      });
+      setRecovery((current) => {
+        const currentVideoRecovery =
+          current.videoId === videoId
+            ? current
+            : { videoId, nonce: 0, attempts: 0 };
+        return {
+          ...currentVideoRecovery,
+          nonce: currentVideoRecovery.nonce + 1,
+        };
+      });
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [
+    activeBufferingRecovery.attempts,
+    activeBufferingRecovery.lastRecoveryAt,
+    isBuffering,
+    videoId,
+  ]);
+
+  const retryAfterBufferingRecovery = () => {
+    const now = Date.now();
+    bufferingStartedAtRef.current = null;
+    setBufferingRecovery({ videoId, attempts: 0, lastRecoveryAt: now });
+    setRecovery((current) => {
+      const currentVideoRecovery =
+        current.videoId === videoId
+          ? current
+          : { videoId, nonce: 0, attempts: 0 };
+      return {
+        ...currentVideoRecovery,
+        nonce: currentVideoRecovery.nonce + 1,
+        attempts: 0,
+      };
+    });
+  };
+
   return (
     <div
       className={`${className} relative overflow-hidden bg-charcoal text-white`}
@@ -210,6 +325,18 @@ export function LiveBroadcastFrame({
               Buffering temporarily — waiting for YouTube to recover.
             </div>
           )}
+          {isBuffering &&
+            activeBufferingRecovery.attempts >=
+              youtubeLivePlaybackPolicy.maxBufferingRecoveryAttempts && (
+              <button
+                aria-label="Reconnect video"
+                className="absolute bottom-14 left-1/2 z-40 -translate-x-1/2 rounded-full border border-white/20 bg-charcoal px-4 py-2 text-sm font-semibold text-white shadow-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                onClick={retryAfterBufferingRecovery}
+                type="button"
+              >
+                Reconnect video
+              </button>
+            )}
           {allowPlayerReconnect &&
             playbackFailed &&
             reconnectAttempts < 3 && (

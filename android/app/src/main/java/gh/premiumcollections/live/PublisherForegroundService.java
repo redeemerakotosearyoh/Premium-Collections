@@ -7,8 +7,11 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.SurfaceTexture;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.view.TextureView;
 
 import androidx.annotation.Nullable;
@@ -32,6 +35,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 public class PublisherForegroundService extends Service implements ConnectChecker {
 
@@ -42,6 +46,7 @@ public class PublisherForegroundService extends Service implements ConnectChecke
     public static final String ACTION_PREVIEW_STOP =
             "gh.premiumcollections.live.action.PREVIEW_STOP";
     public static final String EXTRA_BROADCAST_ID = "broadcastId";
+    public static final String EXTRA_STOP_REQUEST_ID = "stopRequestId";
     public static final String EXTRA_AUTH_TOKEN = "authToken";
     public static final String EXTRA_APP_ORIGIN = "appOrigin";
     public static final String EXTRA_SATURATION = "saturation";
@@ -50,16 +55,22 @@ public class PublisherForegroundService extends Service implements ConnectChecke
     public static final String EXTRA_BLEMISH_REDUCTION = "blemishReduction";
 
     private static final String CHANNEL_ID = "premium-collections-publishing";
+    private static final String TAG = "PublisherForegroundService";
     private static final int NOTIFICATION_ID = 4101;
     private static final Object LOCK = new Object();
+    private static final Handler MAIN_THREAD_HANDLER =
+            new Handler(Looper.getMainLooper());
     private static StatusListener statusListener;
     private static GenericStream stream;
     private static TextureView previewView;
+    private static PreviewSurface previewSurface;
+    private static volatile PublisherForegroundService serviceInstance;
     private static Camera2Source cameraSource;
     private static SaturationFilterRender saturationFilter;
     private static ContrastFilterRender contrastFilter;
     private static SkinBeautyFilterRender skinBeautyFilter;
     private static SkinBeautyProcessor skinBeautyProcessor;
+    private static SurfaceTexture activePreviewSurface;
     private static Context serviceContext;
     private static int currentSaturation = 100;
     private static int currentClarity = 100;
@@ -119,29 +130,168 @@ public class PublisherForegroundService extends Service implements ConnectChecke
     }
 
     public static void setPreviewView(TextureView view) {
-        synchronized (LOCK) {
-            previewView = view;
-            if (stream == null) {
-                return;
-            }
-            if (view == null) {
-                if (stream.isOnPreview()) {
-                    stream.stopPreview();
+        if (!MAIN_THREAD_HANDLER.post(() -> setPreviewViewOnMainThread(view))) {
+            android.util.Log.w(
+                    "PublisherForegroundService",
+                    "Main thread is unavailable; ignoring a preview view update."
+            );
+        }
+    }
+
+    private static void setPreviewViewOnMainThread(TextureView view) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            throw new IllegalStateException("Preview views must be accessed on the main thread.");
+        }
+        TextureView oldView = previewView;
+        if (oldView != null && oldView != view) {
+            oldView.setSurfaceTextureListener(null);
+        }
+        previewView = view;
+        if (view == null) {
+            enqueuePreviewSurface(null);
+            return;
+        }
+        view.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override
+            public void onSurfaceTextureAvailable(
+                    SurfaceTexture surface,
+                    int width,
+                    int height
+            ) {
+                if (previewView == view) {
+                    enqueuePreviewSurface(new PreviewSurface(surface, width, height));
                 }
-            } else {
-                stream.startPreview(view);
+            }
+
+            @Override
+            public void onSurfaceTextureSizeChanged(
+                    SurfaceTexture surface,
+                    int width,
+                    int height
+            ) {
+                if (previewView == view) {
+                    enqueuePreviewSurface(new PreviewSurface(surface, width, height));
+                }
+            }
+
+            @Override
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
+                if (previewView == view) {
+                    enqueuePreviewSurface(null);
+                }
+                return true;
+            }
+
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture surface) {
+            }
+        });
+        if (view.isAvailable()) {
+            SurfaceTexture surface = view.getSurfaceTexture();
+            if (surface != null) {
+                enqueuePreviewSurface(
+                        new PreviewSurface(surface, view.getWidth(), view.getHeight())
+                );
+            }
+        } else {
+            enqueuePreviewSurface(null);
+        }
+    }
+
+    private static void enqueuePreviewSurface(PreviewSurface surface) {
+        synchronized (LOCK) {
+            previewSurface = surface;
+        }
+        PublisherForegroundService service = serviceInstance;
+        if (service != null && !service.executor.isShutdown()) {
+            try {
+                service.executor.execute(() -> service.applyPreviewSurface(surface));
+            } catch (RejectedExecutionException error) {
+                android.util.Log.w(
+                        "PublisherForegroundService",
+                        "Publisher stopped before the preview surface could be updated.",
+                        error
+                );
             }
         }
     }
 
+    private void applyPreviewSurface(PreviewSurface surface) {
+        synchronized (LOCK) {
+            if (previewSurface != surface) {
+                return;
+            }
+            if (stream == null) {
+                return;
+            }
+            try {
+                if (surface == null) {
+                    if (stream.isOnPreview()) {
+                        stream.stopPreview();
+                    }
+                    activePreviewSurface = null;
+                } else {
+                    if (stream.isOnPreview()) {
+                        if (activePreviewSurface == surface.surfaceTexture) {
+                            return;
+                        }
+                        stream.stopPreview();
+                    }
+                    startPreview(surface);
+                }
+            } catch (RuntimeException error) {
+                android.util.Log.e(
+                        "PublisherForegroundService",
+                        "Failed to attach the native preview surface.",
+                        error
+                );
+                publishStatus("failed", "The native camera preview could not be attached.");
+                releaseStream();
+            }
+        }
+    }
+
+    private static void startPreview(PreviewSurface surface) {
+        stream.startPreview(
+                surface.surfaceTexture,
+                surface.width,
+                surface.height
+        );
+        activePreviewSurface = surface.surfaceTexture;
+    }
+
+    private static final class PreviewSurface {
+        private final SurfaceTexture surfaceTexture;
+        private final int width;
+        private final int height;
+
+        private PreviewSurface(SurfaceTexture surfaceTexture, int width, int height) {
+            this.surfaceTexture = surfaceTexture;
+            this.width = Math.max(1, width);
+            this.height = Math.max(1, height);
+        }
+    }
+
     private static void publishStatus(String status, String message) {
+        publishStatus(status, message, null);
+    }
+
+    private static void publishStatus(
+            String status,
+            String message,
+            String stopRequestId
+    ) {
         synchronized (LOCK) {
             currentStatus = status;
             currentStatusMessage = message;
         }
         StatusListener listener = statusListener;
         if (listener != null) {
-            listener.onStatusChanged(getStatusSnapshot());
+            JSObject data = getStatusSnapshot();
+            if (stopRequestId != null) {
+                data.put("stopRequestId", stopRequestId);
+            }
+            listener.onStatusChanged(data);
         }
     }
 
@@ -213,6 +363,7 @@ public class PublisherForegroundService extends Service implements ConnectChecke
     public void onCreate() {
         super.onCreate();
         serviceContext = getApplicationContext();
+        serviceInstance = this;
         createNotificationChannel();
     }
 
@@ -222,9 +373,7 @@ public class PublisherForegroundService extends Service implements ConnectChecke
             return START_NOT_STICKY;
         }
         if (ACTION_STOP.equals(intent.getAction())) {
-            stopPublishing();
-            stopForeground(true);
-            stopSelf();
+            enqueueStop(intent.getStringExtra(EXTRA_STOP_REQUEST_ID));
             return START_NOT_STICKY;
         }
         if (ACTION_PREVIEW_STOP.equals(intent.getAction())) {
@@ -397,8 +546,10 @@ public class PublisherForegroundService extends Service implements ConnectChecke
                     publishBeautyStatus("off", "Skin retouching is off.");
                 }
                 applyAppearance(saturation, clarity);
-                if (previewView != null) {
-                    stream.startPreview(previewView);
+                PreviewSurface currentPreviewSurface = previewSurface;
+                if (currentPreviewSurface != null
+                        && previewSurface == currentPreviewSurface) {
+                    startPreview(currentPreviewSurface);
                 }
                 publishStatus("connecting", "Starting native RTMP publishing.");
                 stream.startStream(urlWithKey);
@@ -461,8 +612,10 @@ public class PublisherForegroundService extends Service implements ConnectChecke
                     publishBeautyStatus("off", "Skin retouching is off.");
                 }
                 applyAppearance(saturation, clarity);
-                if (previewView != null) {
-                    stream.startPreview(previewView);
+                PreviewSurface currentPreviewSurface = previewSurface;
+                if (currentPreviewSurface != null
+                        && previewSurface == currentPreviewSurface) {
+                    startPreview(currentPreviewSurface);
                 }
                 publishStatus(
                         "preview",
@@ -540,9 +693,42 @@ public class PublisherForegroundService extends Service implements ConnectChecke
     }
 
     private void stopPublishing() {
+        stopPublishing(null);
+    }
+
+    private void stopPublishing(String stopRequestId) {
         releaseStream();
         publishBeautyStatus("off", "Skin retouching is off.");
-        publishStatus("idle", "Publisher stopped.");
+        publishStatus("idle", "Publisher stopped.", stopRequestId);
+    }
+
+    private void enqueueStop(String stopRequestId) {
+        try {
+            executor.execute(() -> {
+                try {
+                    stopPublishing(stopRequestId);
+                } catch (RuntimeException error) {
+                    android.util.Log.e(TAG, "Failed to stop the native publisher.", error);
+                    publishStatus(
+                            "failed",
+                            "The native publisher could not be stopped.",
+                            stopRequestId
+                    );
+                    return;
+                }
+                MAIN_THREAD_HANDLER.post(() -> {
+                    stopForeground(true);
+                    stopSelf();
+                });
+            });
+        } catch (RejectedExecutionException error) {
+            android.util.Log.e(TAG, "Could not schedule native publisher shutdown.", error);
+            publishStatus(
+                    "failed",
+                    "The native publisher shutdown could not be scheduled.",
+                    stopRequestId
+            );
+        }
     }
 
     private void releaseStream() {
@@ -556,6 +742,7 @@ public class PublisherForegroundService extends Service implements ConnectChecke
                 stream.release();
                 stream = null;
                 cameraSource = null;
+                activePreviewSurface = null;
             }
             skinBeautyFilter = null;
         }
@@ -606,12 +793,31 @@ public class PublisherForegroundService extends Service implements ConnectChecke
 
     @Override
     public void onDestroy() {
-        if ("failed".equals(currentStatus)) {
-            releaseStream();
-        } else {
-            stopPublishing();
+        try {
+            executor.execute(() -> {
+                try {
+                    if ("failed".equals(currentStatus)) {
+                        releaseStream();
+                    } else {
+                        stopPublishing();
+                    }
+                } catch (RuntimeException error) {
+                    android.util.Log.e(TAG, "Failed to release the native publisher.", error);
+                    publishStatus("failed", "The native publisher could not be stopped.");
+                } finally {
+                    executor.shutdown();
+                }
+            });
+        } catch (RejectedExecutionException error) {
+            android.util.Log.e(TAG, "Could not schedule publisher release.", error);
+            if (!"idle".equals(currentStatus)) {
+                publishStatus("failed", "The native publisher could not be stopped.");
+            }
+            executor.shutdown();
         }
-        executor.shutdownNow();
+        if (serviceInstance == this) {
+            serviceInstance = null;
+        }
         super.onDestroy();
     }
 

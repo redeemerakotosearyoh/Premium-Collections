@@ -56,3 +56,22 @@ export function shouldShowInitialPlaybackOverlay(status) {
 export function shouldShowBufferingRecoveryStatus(status) {
   return status === "buffering";
 }
+
+export function getBufferingRecoveryDelayMs(
+  attempts,
+  bufferingDurationMs,
+  timeSinceLastRecoveryMs,
+) {
+  if (attempts >= youtubeLivePlaybackPolicy.maxBufferingRecoveryAttempts) {
+    return null;
+  }
+
+  const delayUntilRecovery =
+    youtubeLivePlaybackPolicy.bufferingRecoveryDelayMs - bufferingDurationMs;
+  const delayUntilCooldownEnds =
+    timeSinceLastRecoveryMs === null
+      ? 0
+      : youtubeLivePlaybackPolicy.bufferingRecoveryCooldownMs -
+        timeSinceLastRecoveryMs;
+  return Math.max(0, delayUntilRecovery, delayUntilCooldownEnds);
+}

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import {
+  getBufferingRecoveryDelayMs,
   isRetryableYouTubePlayerState,
   shouldShowBufferingRecoveryStatus,
   shouldShowInitialPlaybackOverlay,
@@ -41,6 +42,13 @@ test("buffering is not interpreted as a retryable paused state", () => {
     isRetryableYouTubePlayerState(playerStates.CUED, playerStates),
     true,
   );
+});
+
+test("sustained buffering triggers bounded recovery after its delay and cooldown", () => {
+  assert.equal(getBufferingRecoveryDelayMs(0, 0, null), 30_000);
+  assert.equal(getBufferingRecoveryDelayMs(0, 12_000, null), 18_000);
+  assert.equal(getBufferingRecoveryDelayMs(1, 25_000, 10_000), 20_000);
+  assert.equal(getBufferingRecoveryDelayMs(3, 60_000, 60_000), null);
 });
 
 test("verified buffering remains in the active live room", () => {
@@ -83,6 +91,9 @@ test("embed configuration starts muted for stable browser autoplay", () => {
   assert.equal(embedUrl.searchParams.get("mute"), "1");
   assert.equal(embedUrl.searchParams.get("autoplay"), "1");
   assert.equal(embedUrl.searchParams.get("playsinline"), "1");
+  assert.equal(embedUrl.searchParams.get("controls"), "0");
+  assert.equal(embedUrl.searchParams.get("disablekb"), "1");
+  assert.equal(embedUrl.searchParams.get("fs"), "0");
 });
 
 test("stream appearance applies iframe saturation and contrast without recreating the player", async () => {

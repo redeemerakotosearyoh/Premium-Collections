@@ -40,3 +40,9 @@ export function getLiveEdgeEstimate(
 export function shouldShowInitialPlaybackOverlay(status: string): boolean;
 
 export function shouldShowBufferingRecoveryStatus(status: string): boolean;
+
+export function getBufferingRecoveryDelayMs(
+  attempts: number,
+  bufferingDurationMs: number,
+  timeSinceLastRecoveryMs: number | null,
+): number | null;

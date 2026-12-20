@@ -3,15 +3,303 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { PGlite } from "@electric-sql/pglite";
 import {
   YouTubeLiveService,
   YouTubeOAuthError,
 } from "../src/youtubeLiveService.js";
 
+async function createPostgresBackedYouTubeHarness(t, options = {}) {
+  const db = new PGlite();
+  await db.exec(`
+    create table youtube_oauth_broadcast_accounts (
+      account_subject text primary key,
+      encrypted_access_token text,
+      encrypted_refresh_token text,
+      token_expires_at timestamptz,
+      authorized_at timestamptz,
+      youtube_channel_id text,
+      youtube_channel_title text,
+      broadcast_id text,
+      stream_id text,
+      encrypted_ingestion_address text,
+      encrypted_stream_name text,
+      broadcast_status text,
+      privacy_status text,
+      scheduled_start_time timestamptz,
+      updated_at timestamptz not null default clock_timestamp()
+    );
+  `);
+  t.after(async () => db.close());
+
+  const broadcasts = new Map();
+  const streams = new Map();
+  const stats = {
+    broadcastCreateCalls: 0,
+    broadcastBindCalls: 0,
+    streamCreateCalls: 0,
+    streamDeleteCalls: 0,
+    tokenRefreshCalls: 0,
+    revokeCalls: 0,
+  };
+  const providerResponse = (body, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  });
+  const postgresFetch = async (url, init) => {
+    const body = init.body ? JSON.parse(init.body) : {};
+    const urlFilters = [...url.searchParams.entries()].filter(
+      ([field]) => !["select", "limit", "on_conflict"].includes(field),
+    );
+    if (init.method === "GET") {
+      const filters = urlFilters
+        .filter(([, value]) => value.startsWith("eq."))
+        .map(([field, value]) => [field, value.slice(3)]);
+      const where = filters.map(([field], index) => `${field} = $${index + 1}`);
+      const result = await db.query(
+        `select * from youtube_oauth_broadcast_accounts${where.length ? ` where ${where.join(" and ")}` : ""} limit 1`,
+        filters.map(([, value]) => value),
+      );
+      return new Response(JSON.stringify(result.rows), { status: 200 });
+    }
+    if (init.method === "PATCH") {
+      if (options.beforePatch) {
+        await options.beforePatch({ db, url, init });
+      }
+      const values = [];
+      const where = [];
+      for (const [field, filter] of urlFilters) {
+        if (filter === "is.null") {
+          where.push(`${field} is null`);
+        } else if (filter === "not.is.null") {
+          where.push(`${field} is not null`);
+        } else if (filter.startsWith("eq.")) {
+          values.push(filter.slice(3));
+          where.push(
+            `${field} = $${values.length}${field === "updated_at" ? "::timestamptz" : ""}`,
+          );
+        }
+      }
+      const assignments = Object.entries(body).map(([field, value]) => {
+        values.push(value);
+        return `${field} = $${values.length}`;
+      });
+      assignments.push("updated_at = clock_timestamp()");
+      const result = await db.query(
+        `update youtube_oauth_broadcast_accounts set ${assignments.join(", ")} where ${where.join(" and ")} returning *`,
+        values,
+      );
+      if (result.rows.length === 0 && options.afterEmptyPatch) {
+        await options.afterEmptyPatch({ db, url, init });
+      }
+      return new Response(JSON.stringify(result.rows), { status: 200 });
+    }
+    if (init.method === "POST") {
+      if (options.beforeAccountInsert) {
+        await options.beforeAccountInsert({ db, url, init });
+      }
+      const fields = Object.keys(body);
+      const values = fields.map((field) => body[field]);
+      const columns = fields.join(", ");
+      const placeholders = fields.map((_, index) => `$${index + 1}`).join(", ");
+      const updates = fields
+        .filter((field) => field !== "account_subject")
+        .map((field) => `${field} = excluded.${field}`);
+      const ignoreDuplicates = init.headers?.Prefer?.includes(
+        "resolution=ignore-duplicates",
+      );
+      const result = await db.query(
+        ignoreDuplicates
+          ? `insert into youtube_oauth_broadcast_accounts (${columns}) values (${placeholders}) on conflict (account_subject) do nothing returning *`
+          : `insert into youtube_oauth_broadcast_accounts (${columns}) values (${placeholders}) on conflict (account_subject) do update set ${updates.join(", ")}, updated_at = clock_timestamp() returning *`,
+        values,
+      );
+      return new Response(JSON.stringify(result.rows), { status: 200 });
+    }
+    return new Response("", { status: 405 });
+  };
+  const legacyMergeUpsert = async (body) => {
+    const response = await postgresFetch(
+      new URL(
+        "https://example.supabase.co/rest/v1/youtube_oauth_broadcast_accounts?on_conflict=account_subject",
+      ),
+      {
+        method: "POST",
+        headers: {
+          Prefer: "resolution=merge-duplicates,return=minimal",
+        },
+        body: JSON.stringify(body),
+      },
+    );
+    if (!response.ok) {
+      throw new Error("The simulated legacy account upsert failed.");
+    }
+  };
+  const fetchImpl = async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.hostname === "example.supabase.co") {
+      return postgresFetch(url, init);
+    }
+    if (url.href === "https://oauth2.googleapis.com/token") {
+      if (
+        new URLSearchParams(init.body).get("grant_type") === "refresh_token"
+      ) {
+        stats.tokenRefreshCalls += 1;
+      }
+      return providerResponse({
+        access_token: "postgres-test-access-token",
+        refresh_token: "postgres-test-refresh-token",
+        expires_in: 3600,
+        scope: "https://www.googleapis.com/auth/youtube.force-ssl",
+      });
+    }
+    if (url.href === "https://oauth2.googleapis.com/revoke") {
+      stats.revokeCalls += 1;
+      return providerResponse({});
+    }
+    if (url.pathname.endsWith("/channels")) {
+      return providerResponse({
+        items: (typeof options.channels === "function"
+          ? options.channels()
+          : options.channels ?? [{
+              id: "postgres-test-channel",
+              snippet: { title: "Postgres test channel" },
+            }]).map((channel) => ({
+              id: channel.id,
+              snippet: {
+                title: channel.title ?? channel.snippet?.title,
+              },
+            })),
+      });
+    }
+    if (url.pathname.endsWith("/liveStreams") && init.method === "POST") {
+      stats.streamCreateCalls += 1;
+      const stream = {
+        id: `postgres-test-stream-${stats.streamCreateCalls}`,
+        snippet: { channelId: "postgres-test-channel" },
+        cdn: {
+          ingestionInfo: {
+            rtmpsIngestionAddress: "rtmps://a.rtmps.youtube.com/live2",
+            streamName: `postgres-test-secret-${stats.streamCreateCalls}`,
+          },
+        },
+      };
+      streams.set(stream.id, stream);
+      return providerResponse(stream);
+    }
+    if (url.pathname.endsWith("/liveStreams") && init.method === "GET") {
+      const stream = streams.get(url.searchParams.get("id"));
+      return providerResponse({ items: stream ? [stream] : [] });
+    }
+    if (url.pathname.endsWith("/liveStreams") && init.method === "DELETE") {
+      stats.streamDeleteCalls += 1;
+      streams.delete(url.searchParams.get("id"));
+      return providerResponse({});
+    }
+    if (url.pathname.endsWith("/liveBroadcasts") && init.method === "POST") {
+      stats.broadcastCreateCalls += 1;
+      const request = JSON.parse(init.body);
+      const broadcast = {
+        id: `postgres-test-broadcast-${stats.broadcastCreateCalls}`,
+        snippet: {
+          channelId: "postgres-test-channel",
+          title: request.snippet.title,
+          scheduledStartTime: request.snippet.scheduledStartTime,
+        },
+        status: { lifeCycleStatus: "created", privacyStatus: "unlisted" },
+        contentDetails: {},
+      };
+      if (options.beforeBroadcastCreate) {
+        await options.beforeBroadcastCreate(broadcast, broadcasts);
+      }
+      broadcasts.set(broadcast.id, broadcast);
+      const postResult = options.broadcastPost
+        ? await options.broadcastPost(broadcast)
+        : broadcast;
+      if (postResult?.httpStatus) {
+        if (
+          postResult.discardCreatedBroadcast ||
+          [400, 401, 403, 404, 405, 409, 410, 412, 413, 415, 422, 429]
+            .includes(postResult.httpStatus)
+        ) {
+          broadcasts.delete(broadcast.id);
+        }
+        return providerResponse(postResult.body ?? {}, postResult.httpStatus);
+      }
+      return providerResponse(postResult ?? broadcast);
+    }
+    if (url.pathname.endsWith("/liveBroadcasts/bind")) {
+      stats.broadcastBindCalls += 1;
+      const broadcast = broadcasts.get(url.searchParams.get("id"));
+      if (options.beforeBroadcastBind) {
+        await options.beforeBroadcastBind(broadcast, stats.broadcastBindCalls);
+      }
+      if (broadcast) {
+        broadcast.contentDetails.boundStreamId = url.searchParams.get("streamId");
+        broadcast.status.lifeCycleStatus =
+          typeof options.lifecycleAfterBind === "function"
+            ? options.lifecycleAfterBind(broadcast)
+            : options.lifecycleAfterBind ?? "ready";
+        if (options.afterBroadcastBind) {
+          await options.afterBroadcastBind(broadcast, stats.broadcastBindCalls);
+        }
+      }
+      return providerResponse(broadcast ?? {});
+    }
+    if (url.pathname.endsWith("/liveBroadcasts") && init.method === "GET") {
+      const id = url.searchParams.get("id");
+      if (options.liveBroadcastListStatus) {
+        return providerResponse(
+          { error: { status: "SERVICE_UNAVAILABLE" } },
+          options.liveBroadcastListStatus,
+        );
+      }
+      const items = id
+        ? [broadcasts.get(id)].filter(Boolean)
+        : [...broadcasts.values()];
+      return providerResponse({ items });
+    }
+    return providerResponse({}, 404);
+  };
+  const env = {
+    NODE_ENV: "production",
+    GOOGLE_OAUTH_CLIENT_ID: "postgres-test-client",
+    GOOGLE_OAUTH_CLIENT_SECRET: "postgres-test-secret",
+    GOOGLE_OAUTH_REDIRECT_URI: "https://example.com/api/youtube/oauth/callback",
+    APP_PUBLIC_ORIGIN: "https://example.com",
+    YOUTUBE_OAUTH_ENCRYPTION_KEY: "y".repeat(32),
+    SUPABASE_URL: "https://example.supabase.co",
+    SUPABASE_SERVICE_ROLE_KEY: "postgres-test-service-role",
+  };
+  const createService = () =>
+    new YouTubeLiveService({ env, fetchImpl });
+  return { db, createService, legacyMergeUpsert, broadcasts, streams, stats };
+}
+
+async function createPendingPostgresReservation(t, options = {}) {
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    broadcastPost: async () => {
+      throw new Error("simulated lost create response");
+    },
+    ...options,
+  });
+  const service = harness.createService();
+  await service.exchangeAuthorizationCode("test-code");
+  await assert.rejects(
+    service.createBroadcast({ title: "Premium Collections Live" }),
+    (error) =>
+      error?.code === "broadcast_recovery_ambiguous" ||
+      error?.code === "broadcast_recovery_pending",
+  );
+  return { harness, service };
+}
+
 test("YouTube OAuth and broadcast creation keep secrets out of public status", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "premium-youtube-oauth-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const requests = [];
+  const broadcasts = new Map();
   const fetchImpl = async (input, init = {}) => {
     const url = String(input);
     requests.push({ url, init });
@@ -55,15 +343,42 @@ test("YouTube OAuth and broadcast creation keep secrets out of public status", a
         }),
       };
     }
-    if (url.includes("/liveBroadcasts") && init.method === "POST") {
+    if (
+      new URL(url).pathname === "/youtube/v3/liveBroadcasts" &&
+      init.method === "POST"
+    ) {
+      const body = JSON.parse(init.body);
+      const broadcast = {
+        id: "dQw4w9WgXcQ",
+        snippet: {
+          channelId: "test-channel-id",
+          title: body.snippet.title,
+          scheduledStartTime: body.snippet.scheduledStartTime,
+        },
+        status: { lifeCycleStatus: "created", privacyStatus: "unlisted" },
+        contentDetails: {},
+      };
+      broadcasts.set(broadcast.id, broadcast);
       return {
         ok: true,
-        json: async () => ({
-          id: "dQw4w9WgXcQ",
-          snippet: { channelId: "test-channel-id" },
-          status: { lifeCycleStatus: "created" },
-        }),
+        json: async () => broadcast,
       };
+    }
+    if (new URL(url).pathname === "/youtube/v3/liveBroadcasts/bind") {
+      const broadcast = broadcasts.get(new URL(url).searchParams.get("id"));
+      if (broadcast) {
+        broadcast.contentDetails.boundStreamId =
+          new URL(url).searchParams.get("streamId");
+        broadcast.status.lifeCycleStatus = "ready";
+      }
+      return { ok: true, json: async () => broadcast ?? {} };
+    }
+    if (
+      new URL(url).pathname === "/youtube/v3/liveBroadcasts" &&
+      init.method === "GET"
+    ) {
+      const broadcast = broadcasts.get(new URL(url).searchParams.get("id"));
+      return { ok: true, json: async () => ({ items: broadcast ? [broadcast] : [] }) };
     }
     return {
       ok: false,
@@ -164,10 +479,137 @@ test("YouTube OAuth and broadcast creation keep secrets out of public status", a
   );
 });
 
+test("broadcast creation retains refreshed OAuth tokens", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "premium-youtube-refresh-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filePath = join(directory, "youtube-oauth.enc");
+  let refreshRequests = 0;
+  const youtubeAuthorizationHeaders = [];
+  const broadcasts = new Map();
+  const fetchImpl = async (input, init = {}) => {
+    const url = String(input);
+    if (url === "https://oauth2.googleapis.com/token") {
+      const requestBody = new URLSearchParams(init.body);
+      if (requestBody.get("grant_type") === "refresh_token") {
+        refreshRequests += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            access_token: "refreshed-access-token",
+            expires_in: 3600,
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          access_token: "initial-access-token",
+          refresh_token: "durable-refresh-token",
+          expires_in: 3600,
+          scope: "https://www.googleapis.com/auth/youtube.force-ssl",
+        }),
+      };
+    }
+    youtubeAuthorizationHeaders.push(init.headers?.Authorization);
+    if (url.includes("/channels?")) {
+      return {
+        ok: true,
+        json: async () => ({
+          items: [{
+            id: "test-channel-id",
+            snippet: { title: "Test channel" },
+          }],
+        }),
+      };
+    }
+    if (url.includes("/liveStreams") && init.method === "POST") {
+      return {
+        ok: true,
+        json: async () => ({
+          id: "test-stream-id",
+          snippet: { channelId: "test-channel-id" },
+          cdn: {
+            ingestionInfo: {
+              rtmpsIngestionAddress: "rtmps://a.rtmps.youtube.com/live2",
+              streamName: "test-secret-stream-key",
+            },
+          },
+        }),
+      };
+    }
+    if (
+      new URL(url).pathname === "/youtube/v3/liveBroadcasts" &&
+      init.method === "POST"
+    ) {
+      const body = JSON.parse(init.body);
+      const broadcast = {
+        id: "dQw4w9WgXcQ",
+        snippet: {
+          channelId: "test-channel-id",
+          title: body.snippet.title,
+          scheduledStartTime: body.snippet.scheduledStartTime,
+        },
+        status: { lifeCycleStatus: "created", privacyStatus: "unlisted" },
+        contentDetails: {},
+      };
+      broadcasts.set(broadcast.id, broadcast);
+      return {
+        ok: true,
+        json: async () => broadcast,
+      };
+    }
+    if (url.includes("/liveBroadcasts/bind")) {
+      const broadcast = broadcasts.get(new URL(url).searchParams.get("id"));
+      if (broadcast) {
+        broadcast.contentDetails.boundStreamId =
+          new URL(url).searchParams.get("streamId");
+        broadcast.status.lifeCycleStatus = "ready";
+      }
+      return { ok: true, json: async () => broadcast ?? {} };
+    }
+    if (
+      new URL(url).pathname === "/youtube/v3/liveBroadcasts" &&
+      init.method === "GET"
+    ) {
+      const broadcast = broadcasts.get(new URL(url).searchParams.get("id"));
+      return { ok: true, json: async () => ({ items: broadcast ? [broadcast] : [] }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  const service = new YouTubeLiveService({
+    env: {
+      GOOGLE_OAUTH_CLIENT_ID: "test-client-id",
+      GOOGLE_OAUTH_CLIENT_SECRET: "test-client-secret",
+      GOOGLE_OAUTH_REDIRECT_URI: "https://example.com/api/youtube/oauth/callback",
+      YOUTUBE_OAUTH_ENCRYPTION_KEY: "x".repeat(32),
+    },
+    filePath,
+    fetchImpl,
+  });
+  await service.exchangeAuthorizationCode("test-code");
+  const storedState = JSON.parse(await readFile(filePath, "utf8"));
+  storedState.tokens.expires_at = new Date(0).toISOString();
+  await writeFile(filePath, JSON.stringify(storedState));
+  youtubeAuthorizationHeaders.length = 0;
+
+  await service.createBroadcast({ title: "Premium Collections Live" });
+  const status = await service.getStatus();
+
+  assert.equal(status.connectionStatus, "connected");
+  assert.equal(refreshRequests, 1);
+  assert.ok(youtubeAuthorizationHeaders.length > 0);
+  assert.ok(
+    youtubeAuthorizationHeaders.every(
+      (header) => header === "Bearer refreshed-access-token",
+    ),
+  );
+});
+
 test("YouTube live transition waits for an active stream", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "premium-youtube-readiness-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const requests = [];
+  const broadcasts = new Map();
   const fetchImpl = async (input, init = {}) => {
     const url = String(input);
     requests.push({ url, init });
@@ -221,10 +663,13 @@ test("YouTube live transition waits for an active stream", async (t) => {
       };
     }
     if (url.includes("/liveBroadcasts") && url.includes("/bind")) {
-      return {
-        ok: true,
-        json: async () => ({ id: "dQw4w9WgXcQ" }),
-      };
+      const query = new URL(url).searchParams;
+      const broadcast = broadcasts.get(query.get("id"));
+      if (broadcast) {
+        broadcast.contentDetails.boundStreamId = query.get("streamId");
+        broadcast.status.lifeCycleStatus = "ready";
+      }
+      return { ok: true, json: async () => broadcast ?? {} };
     }
     if (url.includes("/liveBroadcasts/transition")) {
       return {
@@ -235,14 +680,36 @@ test("YouTube live transition waits for an active stream", async (t) => {
         }),
       };
     }
-    if (url.includes("/liveBroadcasts")) {
+    if (
+      new URL(url).pathname === "/youtube/v3/liveBroadcasts" &&
+      init.method === "POST"
+    ) {
+      const body = JSON.parse(init.body);
+      const broadcast = {
+        id: "dQw4w9WgXcQ",
+        snippet: {
+          channelId: "test-channel-id",
+          title: body.snippet.title,
+          scheduledStartTime: body.snippet.scheduledStartTime,
+        },
+        status: {
+          lifeCycleStatus: "created",
+          privacyStatus: "unlisted",
+        },
+        contentDetails: {},
+      };
+      broadcasts.set(broadcast.id, broadcast);
       return {
         ok: true,
-        json: async () => ({
-          id: "dQw4w9WgXcQ",
-          snippet: { channelId: "test-channel-id" },
-          status: { lifeCycleStatus: "created" },
-        }),
+        json: async () => broadcast,
+      };
+    }
+    if (url.includes("/liveBroadcasts") && init.method === "GET") {
+      const query = new URL(url).searchParams;
+      const byId = broadcasts.get(query.get("id"));
+      return {
+        ok: true,
+        json: async () => ({ items: byId ? [byId] : [...broadcasts.values()] }),
       };
     }
     return {
@@ -271,10 +738,13 @@ test("YouTube live transition waits for an active stream", async (t) => {
   );
 });
 
-test("YouTube broadcast creation rejects a stale active broadcast", async (t) => {
+test("YouTube broadcast retries reuse a verified broadcast and replace completed ones", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "premium-youtube-stale-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   let streamCreateCalls = 0;
+  let broadcastCreateCalls = 0;
+  const streams = new Map();
+  const broadcasts = new Map();
   const fetchImpl = async (input, init = {}) => {
     const url = String(input);
     if (url === "https://oauth2.googleapis.com/token") {
@@ -300,34 +770,87 @@ test("YouTube broadcast creation rejects a stale active broadcast", async (t) =>
     }
     if (url.includes("/liveStreams") && init.method === "POST") {
       streamCreateCalls += 1;
+      const id = `test-stream-${streamCreateCalls}`;
+      const stream = {
+        id,
+        snippet: { channelId: "test-channel-id" },
+        cdn: {
+          ingestionInfo: {
+            rtmpsIngestionAddress: "rtmps://a.rtmps.youtube.com/live2",
+            streamName: `test-stream-key-${streamCreateCalls}`,
+          },
+        },
+        status: { streamStatus: "inactive" },
+      };
+      streams.set(id, stream);
+      return { ok: true, json: async () => stream };
+    }
+    if (url.includes("/liveStreams?id=") && init.method === "DELETE") {
+      streams.delete(new URL(url).searchParams.get("id"));
+      return { ok: true, json: async () => ({}) };
+    }
+    if (
+      new URL(url).pathname === "/youtube/v3/liveStreams" &&
+      init.method !== "DELETE"
+    ) {
+      const stream = streams.get(new URL(url).searchParams.get("id"));
       return {
         ok: true,
-        json: async () => ({
-          id: "test-stream-id",
-          snippet: { channelId: "test-channel-id" },
-          cdn: {
-            ingestionInfo: {
-              rtmpsIngestionAddress: "rtmps://a.rtmps.youtube.com/live2",
-              streamName: "test-stream-key",
-            },
-          },
-        }),
+        json: async () => ({ items: stream ? [stream] : [] }),
       };
     }
-    if (url.includes("/liveBroadcasts") && init.method === "POST") {
-      return {
-        ok: true,
-        json: async () => ({
-          id: "dQw4w9WgXcQ",
-          snippet: { channelId: "test-channel-id" },
-          status: { lifeCycleStatus: "created" },
-        }),
+    if (
+      new URL(url).pathname === "/youtube/v3/liveBroadcasts" &&
+      init.method === "POST"
+    ) {
+      broadcastCreateCalls += 1;
+      const body = JSON.parse(init.body);
+      const id = broadcastCreateCalls === 1
+        ? "dQw4w9WgXcQ"
+        : "eQw4w9WgXcQ";
+      const broadcast = {
+        id,
+        snippet: {
+          channelId: "test-channel-id",
+          title: body.snippet.title,
+          scheduledStartTime: body.snippet.scheduledStartTime,
+        },
+        status: {
+          lifeCycleStatus: "created",
+          privacyStatus: "unlisted",
+        },
+        contentDetails: {},
       };
+      broadcasts.set(id, broadcast);
+      return { ok: true, json: async () => broadcast };
     }
     if (url.includes("/liveBroadcasts/bind")) {
+      const query = new URL(url).searchParams;
+      const broadcast = broadcasts.get(query.get("id"));
+      if (broadcast) {
+        broadcast.contentDetails.boundStreamId = query.get("streamId");
+        broadcast.status.lifeCycleStatus = "ready";
+      }
+      return { ok: true, json: async () => broadcast ?? {} };
+    }
+    if (url.includes("/liveBroadcasts/transition")) {
+      const query = new URL(url).searchParams;
+      const broadcast = broadcasts.get(query.get("id"));
+      const status = query.get("broadcastStatus");
+      if (broadcast) broadcast.status.lifeCycleStatus = status;
       return {
         ok: true,
-        json: async () => ({ id: "dQw4w9WgXcQ" }),
+        json: async () => ({
+          id: query.get("id"),
+          status: { lifeCycleStatus: status },
+        }),
+      };
+    }
+    if (url.includes("/liveBroadcasts?id=")) {
+      const broadcast = broadcasts.get(new URL(url).searchParams.get("id"));
+      return {
+        ok: true,
+        json: async () => ({ items: broadcast ? [broadcast] : [] }),
       };
     }
     return {
@@ -347,15 +870,1125 @@ test("YouTube broadcast creation rejects a stale active broadcast", async (t) =>
     fetchImpl,
   });
   await service.exchangeAuthorizationCode("test-code");
-  await service.createBroadcast({ title: "Premium Collections Live" });
-  await assert.rejects(
-    service.createBroadcast({ title: "Duplicate Premium Collections Live" }),
-    (error) => error.status === 409,
-  );
+  const first = await service.createBroadcast({
+    title: "Premium Collections Live",
+  });
+  assert.equal(first.reused, false);
+  const retry = await service.createBroadcast({
+    title: "Premium Collections Live",
+  });
+  assert.equal(retry.broadcastId, first.broadcastId);
+  assert.equal(retry.streamId, first.streamId);
+  assert.equal(retry.reused, true);
   assert.equal(streamCreateCalls, 1);
+  streams.get(first.streamId).status.streamStatus = "active";
+  broadcasts.get(first.broadcastId).status.lifeCycleStatus = "live";
+  const liveRetry = await service.createBroadcast({
+    title: "Premium Collections Live",
+  });
+  assert.equal(liveRetry.broadcastId, first.broadcastId);
+  assert.equal(liveRetry.status, "live");
+  assert.equal(liveRetry.reused, true);
+  assert.equal(
+    (await service.transitionBroadcast(first.broadcastId, "live")).status,
+    "live",
+  );
+  const boundStreamId = broadcasts.get(first.broadcastId)
+    .contentDetails.boundStreamId;
+  broadcasts.get(first.broadcastId).contentDetails.boundStreamId =
+    "unexpected-stream-id";
+  await assert.rejects(
+    service.createBroadcast({ title: "Premium Collections Live" }),
+    (error) => error.code === "broadcast_binding_mismatch",
+  );
+  broadcasts.get(first.broadcastId).contentDetails.boundStreamId =
+    boundStreamId;
   await service.transitionBroadcast("dQw4w9WgXcQ", "complete");
   await service.createBroadcast({ title: "Premium Collections Next Live" });
   assert.equal(streamCreateCalls, 2);
+  assert.equal(broadcastCreateCalls, 2);
+});
+
+test("Supabase broadcast reservation prevents simultaneous cross-instance creation", async (t) => {
+  let storedRow = null;
+  let streamCreateCalls = 0;
+  let broadcastCreateCalls = 0;
+  let channelBarrierEnabled = false;
+  let channelCalls = 0;
+  let releaseChannelBarrier;
+  const channelBarrier = new Promise((resolve) => {
+    releaseChannelBarrier = resolve;
+  });
+  const response = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => null },
+    text: async () => body === null ? "" : JSON.stringify(body),
+    json: async () => body,
+  });
+  const broadcasts = new Map();
+  const fetchImpl = async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.hostname === "example.supabase.co") {
+      if (init.method === "GET") {
+        return response(200, storedRow ? [storedRow] : []);
+      }
+      if (init.method === "PATCH") {
+        const matches = storedRow && [...url.searchParams.entries()].every(
+          ([field, filter]) => {
+            if (field === "account_subject" && filter.startsWith("eq.")) {
+              return storedRow.account_subject === filter.slice(3);
+            }
+            if (filter === "is.null") return storedRow[field] == null;
+            if (filter.startsWith("eq.")) {
+              return String(storedRow[field]) === filter.slice(3);
+            }
+            return true;
+          },
+        );
+        if (matches) {
+          Object.assign(storedRow, JSON.parse(init.body), {
+            updated_at: new Date().toISOString(),
+          });
+          return response(200, [storedRow]);
+        }
+        return response(200, []);
+      }
+      if (init.method === "POST") {
+        const body = JSON.parse(init.body);
+        const ignoreDuplicates = init.headers?.Prefer?.includes(
+          "resolution=ignore-duplicates",
+        );
+        if (storedRow && ignoreDuplicates) {
+          return response(200, []);
+        }
+        storedRow = {
+          ...storedRow,
+          ...body,
+          updated_at: new Date().toISOString(),
+        };
+        return response(200, [storedRow]);
+      }
+    }
+
+    if (url.href === "https://oauth2.googleapis.com/token") {
+      return {
+        ok: true,
+        json: async () => ({
+          access_token: "test-access-token",
+          refresh_token: "test-refresh-token",
+          expires_in: 3600,
+          scope: "https://www.googleapis.com/auth/youtube.force-ssl",
+        }),
+      };
+    }
+    if (url.pathname.endsWith("/channels")) {
+      if (channelBarrierEnabled) {
+        channelCalls += 1;
+        if (channelCalls === 2) releaseChannelBarrier();
+        await channelBarrier;
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          items: [{
+            id: "test-channel-id",
+            snippet: { title: "Test channel" },
+          }],
+        }),
+      };
+    }
+    if (url.pathname.endsWith("/liveStreams") && init.method === "POST") {
+      streamCreateCalls += 1;
+      return {
+        ok: true,
+        json: async () => ({
+          id: "test-stream-id",
+          snippet: { channelId: "test-channel-id" },
+          cdn: {
+            ingestionInfo: {
+              rtmpsIngestionAddress: "rtmps://a.rtmps.youtube.com/live2",
+              streamName: "test-stream-key",
+            },
+          },
+        }),
+      };
+    }
+    if (url.pathname.endsWith("/liveBroadcasts") && init.method === "POST") {
+      broadcastCreateCalls += 1;
+      const body = JSON.parse(init.body);
+      const broadcast = {
+        id: "dQw4w9WgXcQ",
+        snippet: {
+          channelId: "test-channel-id",
+          title: body.snippet.title,
+          scheduledStartTime: body.snippet.scheduledStartTime,
+        },
+        status: { lifeCycleStatus: "created", privacyStatus: "unlisted" },
+        contentDetails: {},
+      };
+      broadcasts.set(broadcast.id, broadcast);
+      return {
+        ok: true,
+        json: async () => broadcast,
+      };
+    }
+    if (url.pathname.endsWith("/liveBroadcasts/bind")) {
+      const broadcast = broadcasts.get(url.searchParams.get("id"));
+      if (broadcast) {
+        broadcast.contentDetails.boundStreamId = url.searchParams.get("streamId");
+        broadcast.status.lifeCycleStatus = "ready";
+      }
+      return { ok: true, json: async () => broadcast ?? {} };
+    }
+    if (url.pathname.endsWith("/liveBroadcasts") && init.method === "GET") {
+      const broadcast = broadcasts.get(url.searchParams.get("id"));
+      return {
+        ok: true,
+        json: async () => ({ items: broadcast ? [broadcast] : [] }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  const env = {
+    NODE_ENV: "production",
+    GOOGLE_OAUTH_CLIENT_ID: "test-client-id",
+    GOOGLE_OAUTH_CLIENT_SECRET: "test-client-secret",
+    GOOGLE_OAUTH_REDIRECT_URI: "https://example.com/api/youtube/oauth/callback",
+    APP_PUBLIC_ORIGIN: "https://example.com",
+    YOUTUBE_OAUTH_ENCRYPTION_KEY: "x".repeat(32),
+    SUPABASE_URL: "https://example.supabase.co",
+    SUPABASE_SERVICE_ROLE_KEY: "test-service-role-key",
+  };
+  const firstService = new YouTubeLiveService({ env, fetchImpl });
+  await firstService.exchangeAuthorizationCode("test-code");
+  const secondService = new YouTubeLiveService({ env, fetchImpl });
+  channelBarrierEnabled = true;
+
+  const results = await Promise.allSettled([
+    firstService.createBroadcast({ title: "Premium Collections Live" }),
+    secondService.createBroadcast({ title: "Premium Collections Live" }),
+  ]);
+  const fulfilled = results.filter((result) => result.status === "fulfilled");
+  const rejected = results.filter((result) => result.status === "rejected");
+
+  assert.equal(
+    fulfilled.length,
+    1,
+    results
+      .filter((result) => result.status === "rejected")
+      .map((result) => `${result.reason?.code ?? ""}: ${result.reason?.message ?? result.reason}`)
+      .join("; "),
+  );
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0].reason.status, 409);
+  assert.equal(rejected[0].reason.reason, "broadcast_creation_in_progress");
+  assert.equal(streamCreateCalls, 1);
+  assert.equal(broadcastCreateCalls, 1);
+  assert.equal(storedRow.broadcast_status, "created");
+});
+
+test("a lost YouTube create response with an unbound match fails closed and retains recovery state", async (t) => {
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    broadcastPost: async () => {
+      throw new Error("simulated lost create response");
+    },
+  });
+  const firstService = harness.createService();
+  await firstService.exchangeAuthorizationCode("test-code");
+
+  await assert.rejects(
+    firstService.createBroadcast({ title: "Premium Collections Live" }),
+    (error) => error?.code === "broadcast_recovery_ambiguous",
+  );
+  const interrupted = await harness.db.query(
+    "select broadcast_id, stream_id, encrypted_stream_name, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(interrupted.rows[0].broadcast_id, null);
+  assert.ok(interrupted.rows[0].stream_id);
+  assert.ok(interrupted.rows[0].encrypted_stream_name);
+  assert.ok(interrupted.rows[0].broadcast_status.startsWith("reservation-v1:"));
+  assert.equal(harness.stats.broadcastCreateCalls, 1);
+  assert.equal(harness.stats.streamDeleteCalls, 0);
+
+  await harness.db.query(`
+    update youtube_oauth_broadcast_accounts
+    set updated_at = clock_timestamp() - interval '10 minutes'
+  `);
+  await assert.rejects(
+    harness.createService().createBroadcast({
+      title: "A different retry title must not replace the saved request",
+    }),
+    (error) => error?.code === "broadcast_recovery_ambiguous",
+  );
+  const preserved = await harness.db.query(
+    "select broadcast_id, stream_id, encrypted_stream_name, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+
+  assert.equal(preserved.rows[0].broadcast_id, null);
+  assert.equal(preserved.rows[0].stream_id, "postgres-test-stream-1");
+  assert.ok(preserved.rows[0].encrypted_stream_name);
+  assert.ok(preserved.rows[0].broadcast_status.startsWith("reservation-v1:"));
+  assert.equal(harness.stats.broadcastCreateCalls, 1);
+  assert.equal(harness.stats.streamDeleteCalls, 0);
+});
+
+test("HTTP 408 is ambiguous and cannot delete the stream or release the reservation", async (t) => {
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    broadcastPost: async () => ({
+      httpStatus: 408,
+      body: { error: { status: "REQUEST_TIMEOUT" } },
+    }),
+  });
+  const service = harness.createService();
+  await service.exchangeAuthorizationCode("test-code");
+
+  await assert.rejects(
+    service.createBroadcast({ title: "Premium Collections Live" }),
+    (error) => error?.code === "broadcast_recovery_ambiguous",
+  );
+  const persisted = await harness.db.query(
+    "select broadcast_id, stream_id, encrypted_stream_name, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(persisted.rows[0].broadcast_id, null);
+  assert.ok(persisted.rows[0].stream_id);
+  assert.ok(persisted.rows[0].encrypted_stream_name);
+  assert.ok(persisted.rows[0].broadcast_status.startsWith("reservation-v1:"));
+  assert.equal(harness.stats.broadcastCreateCalls, 1);
+  assert.equal(harness.stats.streamDeleteCalls, 0);
+});
+
+test("HTTP 500 is ambiguous and retains the stream and reservation", async (t) => {
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    broadcastPost: async () => ({
+      httpStatus: 500,
+      body: { error: { status: "INTERNAL" } },
+    }),
+  });
+  const service = harness.createService();
+  await service.exchangeAuthorizationCode("test-code");
+
+  await assert.rejects(
+    service.createBroadcast({ title: "Premium Collections Live" }),
+    (error) => error?.code === "broadcast_recovery_ambiguous",
+  );
+  const persisted = await harness.db.query(
+    "select broadcast_id, stream_id, encrypted_stream_name, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(persisted.rows[0].broadcast_id, null);
+  assert.ok(persisted.rows[0].stream_id);
+  assert.ok(persisted.rows[0].encrypted_stream_name);
+  assert.ok(persisted.rows[0].broadcast_status.startsWith("reservation-v1:"));
+  assert.equal(harness.stats.streamDeleteCalls, 0);
+});
+
+for (const status of [401, 403]) {
+  test(`HTTP ${status} conclusively rejects creation and allows safe cleanup`, async (t) => {
+    const harness = await createPostgresBackedYouTubeHarness(t, {
+      broadcastPost: async () => ({
+        httpStatus: status,
+        body: { error: { status: status === 401 ? "UNAUTHENTICATED" : "FORBIDDEN" } },
+      }),
+    });
+    const service = harness.createService();
+    await service.exchangeAuthorizationCode("test-code");
+
+    await assert.rejects(
+      service.createBroadcast({ title: "Premium Collections Live" }),
+      (error) => error?.status === status,
+    );
+    const persisted = await harness.db.query(
+      "select stream_id, broadcast_status from youtube_oauth_broadcast_accounts",
+    );
+    assert.equal(persisted.rows[0].stream_id, null);
+    assert.equal(persisted.rows[0].broadcast_status, null);
+    assert.equal(harness.stats.streamDeleteCalls, 1);
+  });
+}
+
+test("HTTP 429 is a conclusive YouTube creation rejection", async (t) => {
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    broadcastPost: async () => ({
+      httpStatus: 429,
+      body: { error: { status: "RATE_LIMIT_EXCEEDED" } },
+    }),
+  });
+  const service = harness.createService();
+  await service.exchangeAuthorizationCode("test-code");
+
+  await assert.rejects(
+    service.createBroadcast({ title: "Premium Collections Live" }),
+    (error) => error?.status === 429,
+  );
+  const persisted = await harness.db.query(
+    "select stream_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(persisted.rows[0].stream_id, null);
+  assert.equal(persisted.rows[0].broadcast_status, null);
+  assert.equal(harness.stats.streamDeleteCalls, 1);
+});
+
+test("a unique unrelated broadcast is not bound to the interrupted stream", async (t) => {
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    beforeBroadcastCreate: (attempt, broadcasts) => {
+      broadcasts.set("unrelated-broadcast", {
+        id: "unrelated-broadcast",
+        snippet: {
+          channelId: "another-channel",
+          title: attempt.snippet.title,
+          scheduledStartTime: attempt.snippet.scheduledStartTime,
+        },
+        status: { lifeCycleStatus: "created", privacyStatus: "unlisted" },
+        contentDetails: {},
+      });
+    },
+    broadcastPost: async () => ({
+      httpStatus: 408,
+      discardCreatedBroadcast: true,
+      body: { error: { status: "REQUEST_TIMEOUT" } },
+    }),
+  });
+  const service = harness.createService();
+  await service.exchangeAuthorizationCode("test-code");
+
+  await assert.rejects(
+    service.createBroadcast({ title: "Premium Collections Live" }),
+    (error) => error?.code === "broadcast_recovery_ambiguous",
+  );
+  const persisted = await harness.db.query(
+    "select broadcast_id, stream_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(persisted.rows[0].broadcast_id, null);
+  assert.equal(persisted.rows[0].stream_id, "postgres-test-stream-1");
+  assert.ok(persisted.rows[0].broadcast_status.startsWith("reservation-v1:"));
+  assert.equal(harness.stats.broadcastBindCalls, 0);
+  assert.equal(harness.stats.streamDeleteCalls, 0);
+});
+
+test("a recovered broadcast bound to the wrong stream is preserved for reconciliation", async (t) => {
+  const { harness } = await createPendingPostgresReservation(t);
+  const [broadcast] = harness.broadcasts.values();
+  broadcast.contentDetails.boundStreamId = "unrelated-stream";
+  await harness.db.query(`
+    update youtube_oauth_broadcast_accounts
+    set updated_at = clock_timestamp() - interval '10 minutes'
+  `);
+
+  await assert.rejects(
+    harness.createService().createBroadcast({
+      title: "Premium Collections Live",
+    }),
+    (error) => error?.code === "broadcast_binding_mismatch",
+  );
+  const persisted = await harness.db.query(
+    "select broadcast_id, stream_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(persisted.rows[0].broadcast_id, null);
+  assert.equal(persisted.rows[0].stream_id, "postgres-test-stream-1");
+  assert.ok(persisted.rows[0].broadcast_status.startsWith("reservation-v1:"));
+  assert.equal(harness.stats.broadcastCreateCalls, 1);
+  assert.equal(harness.stats.streamDeleteCalls, 0);
+});
+
+test("a recovered broadcast from the wrong channel is rejected", async (t) => {
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    broadcastPost: async () => {
+      throw new Error("simulated lost create response");
+    },
+  });
+  const service = harness.createService();
+  await service.exchangeAuthorizationCode("test-code");
+  await assert.rejects(
+    service.createBroadcast({ title: "Premium Collections Live" }),
+  );
+  const [broadcast] = harness.broadcasts.values();
+  broadcast.snippet.channelId = "different-channel";
+  broadcast.contentDetails.boundStreamId = "postgres-test-stream-1";
+  await harness.db.query(`
+    update youtube_oauth_broadcast_accounts
+    set updated_at = clock_timestamp() - interval '10 minutes'
+  `);
+
+  await assert.rejects(
+    harness.createService().createBroadcast({
+      title: "Premium Collections Live",
+    }),
+    (error) => error?.code === "broadcast_recovery_ambiguous",
+  );
+  const persisted = await harness.db.query(
+    "select broadcast_id, stream_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(persisted.rows[0].broadcast_id, null);
+  assert.equal(persisted.rows[0].stream_id, "postgres-test-stream-1");
+  assert.ok(persisted.rows[0].broadcast_status.startsWith("reservation-v1:"));
+  assert.equal(harness.stats.streamDeleteCalls, 0);
+});
+
+test("YouTube API failure during recovery preserves state for reconciliation", async (t) => {
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    broadcastPost: async () => {
+      throw new Error("simulated lost create response");
+    },
+  });
+  const service = harness.createService();
+  await service.exchangeAuthorizationCode("test-code");
+  await assert.rejects(
+    service.createBroadcast({ title: "Premium Collections Live" }),
+  );
+  await harness.db.query(`
+    update youtube_oauth_broadcast_accounts
+    set updated_at = clock_timestamp() - interval '10 minutes'
+  `);
+  const unavailable = await createPostgresBackedYouTubeHarness(t, {
+    broadcastPost: async () => {
+      throw new Error("simulated lost create response");
+    },
+    liveBroadcastListStatus: 503,
+  });
+  await unavailable.createService().exchangeAuthorizationCode("test-code");
+  await assert.rejects(
+    unavailable.createService().createBroadcast({
+      title: "Premium Collections Live",
+    }),
+  );
+  const persisted = await unavailable.db.query(
+    "select stream_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.ok(persisted.rows[0].stream_id);
+  assert.ok(persisted.rows[0].broadcast_status.startsWith("reservation-v1:"));
+  assert.equal(unavailable.stats.streamDeleteCalls, 0);
+});
+
+test("a persisted broadcast ID is recovered and verified after interrupted binding", async (t) => {
+  let loseFirstBindResponse = true;
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    beforeBroadcastBind: () => {
+      if (loseFirstBindResponse) {
+        loseFirstBindResponse = false;
+        throw new Error("simulated lost bind response");
+      }
+    },
+  });
+  const service = harness.createService();
+  await service.exchangeAuthorizationCode("test-code");
+
+  await assert.rejects(
+    service.createBroadcast({ title: "Premium Collections Live" }),
+    /YouTube API request failed/,
+  );
+  const interrupted = await harness.db.query(
+    "select broadcast_id, stream_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(interrupted.rows[0].broadcast_id, "postgres-test-broadcast-1");
+  assert.equal(interrupted.rows[0].stream_id, "postgres-test-stream-1");
+
+  await harness.db.query(`
+    update youtube_oauth_broadcast_accounts
+    set updated_at = clock_timestamp() - interval '10 minutes'
+  `);
+  const recovered = await harness.createService().createBroadcast({
+    title: "Premium Collections Live",
+  });
+  const completed = await harness.db.query(
+    "select broadcast_id, stream_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+
+  assert.equal(recovered.reused, true);
+  assert.equal(recovered.broadcastId, "postgres-test-broadcast-1");
+  assert.equal(recovered.streamId, "postgres-test-stream-1");
+  assert.equal(harness.stats.broadcastCreateCalls, 1);
+  assert.equal(harness.stats.broadcastBindCalls, 2);
+  assert.equal(harness.stats.streamDeleteCalls, 0);
+  assert.equal(completed.rows[0].broadcast_status, "created");
+});
+
+test("an unsupported lifecycle after recovery binding remains reserved", async (t) => {
+  let loseFirstBindResponse = true;
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    beforeBroadcastBind: () => {
+      if (loseFirstBindResponse) {
+        loseFirstBindResponse = false;
+        throw new Error("simulated lost bind response");
+      }
+    },
+    lifecycleAfterBind: "archived",
+  });
+  const service = harness.createService();
+  await service.exchangeAuthorizationCode("test-code");
+  await assert.rejects(
+    service.createBroadcast({ title: "Premium Collections Live" }),
+    /YouTube API request failed/,
+  );
+  await harness.db.query(`
+    update youtube_oauth_broadcast_accounts
+    set updated_at = clock_timestamp() - interval '10 minutes'
+  `);
+
+  await assert.rejects(
+    harness.createService().createBroadcast({
+      title: "Premium Collections Live",
+    }),
+    (error) => error?.code === "broadcast_recovery_ambiguous",
+  );
+  const persisted = await harness.db.query(
+    "select broadcast_id, stream_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(persisted.rows[0].broadcast_id, "postgres-test-broadcast-1");
+  assert.equal(persisted.rows[0].stream_id, "postgres-test-stream-1");
+  assert.ok(persisted.rows[0].broadcast_status.startsWith("reservation-v1:"));
+  assert.equal(harness.stats.broadcastCreateCalls, 1);
+  assert.equal(harness.stats.streamDeleteCalls, 0);
+});
+
+test("a stale channel update cannot overwrite a reservation acquired before insert fallback", async (t) => {
+  let raceStep = "idle";
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    channels: () => [
+      { id: "channel-one", title: "Channel One" },
+      { id: "channel-two", title: "Channel Two" },
+    ],
+    beforePatch: async ({ db }) => {
+      if (raceStep !== "miss") return;
+      raceStep = "failed";
+      await db.query(
+        `update youtube_oauth_broadcast_accounts
+         set youtube_channel_id = 'backend-b-channel',
+             updated_at = clock_timestamp()
+         where account_subject = 'daavi-youtube'`,
+      );
+    },
+    beforeAccountInsert: async ({ db }) => {
+      if (raceStep !== "failed") return;
+      raceStep = "complete";
+      await db.query(
+        `update youtube_oauth_broadcast_accounts
+         set stream_id = 'backend-b-stream',
+             broadcast_status = 'reservation-v1:backend-b',
+             updated_at = clock_timestamp()
+         where account_subject = 'daavi-youtube'`,
+      );
+    },
+  });
+  const service = harness.createService();
+  await service.exchangeAuthorizationCode("test-code");
+  raceStep = "miss";
+
+  await assert.rejects(
+    service.selectChannel("channel-two"),
+    (error) => error?.code === "broadcast_state_changed",
+  );
+  const persisted = await harness.db.query(
+    "select youtube_channel_id, stream_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(persisted.rows[0].youtube_channel_id, "backend-b-channel");
+  assert.equal(persisted.rows[0].stream_id, "backend-b-stream");
+  assert.equal(persisted.rows[0].broadcast_status, "reservation-v1:backend-b");
+  assert.equal(raceStep, "complete");
+  assert.equal(harness.stats.broadcastCreateCalls, 0);
+  assert.equal(harness.stats.streamDeleteCalls, 0);
+});
+
+test("OAuth reconnect cannot change the selected channel during a reservation", async (t) => {
+  let channels = [{
+    id: "postgres-test-channel",
+    title: "Postgres test channel",
+  }];
+  const { harness, service } = await createPendingPostgresReservation(t, {
+    channels: () => channels,
+  });
+  const before = await harness.db.query(
+    "select youtube_channel_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  channels = [{ id: "replacement-channel", title: "Replacement channel" }];
+
+  await assert.rejects(
+    service.exchangeAuthorizationCode("reconnect-code"),
+    (error) =>
+      error?.reason === "broadcast_creation_in_progress" &&
+      error?.status === 409,
+  );
+  const after = await harness.db.query(
+    "select youtube_channel_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(after.rows[0].youtube_channel_id, "postgres-test-channel");
+  assert.equal(after.rows[0].broadcast_status, before.rows[0].broadcast_status);
+});
+
+test("channel selection is rejected while a reservation is active", async (t) => {
+  let channels = [{
+    id: "postgres-test-channel",
+    title: "Postgres test channel",
+  }];
+  const { harness, service } = await createPendingPostgresReservation(t, {
+    channels: () => channels,
+  });
+  channels = [
+    { id: "postgres-test-channel", title: "Postgres test channel" },
+    { id: "replacement-channel", title: "Replacement channel" },
+  ];
+
+  await assert.rejects(
+    service.selectChannel("replacement-channel"),
+    (error) =>
+      error?.reason === "broadcast_creation_in_progress" &&
+      error?.status === 409,
+  );
+  const persisted = await harness.db.query(
+    "select youtube_channel_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(persisted.rows[0].youtube_channel_id, "postgres-test-channel");
+  assert.ok(persisted.rows[0].broadcast_status.startsWith("reservation-v1:"));
+});
+
+test("channel selection's conditional update loses safely to a concurrent reservation", async (t) => {
+  let installReservation = false;
+  const channels = [
+    { id: "channel-one", title: "Channel One" },
+    { id: "channel-two", title: "Channel Two" },
+  ];
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    channels: () => channels,
+    beforePatch: async ({ db }) => {
+      if (!installReservation) return;
+      installReservation = false;
+      await db.query(
+        `update youtube_oauth_broadcast_accounts
+         set broadcast_status = 'reservation-v1:backend-b',
+             stream_id = 'backend-b-stream',
+             updated_at = clock_timestamp()
+         where account_subject = 'daavi-youtube'`,
+      );
+    },
+  });
+  const service = harness.createService();
+  await service.exchangeAuthorizationCode("test-code");
+  installReservation = true;
+
+  await assert.rejects(
+    service.selectChannel("channel-two"),
+    (error) => error?.code === "broadcast_state_changed",
+  );
+  const persisted = await harness.db.query(
+    "select youtube_channel_id, stream_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(persisted.rows[0].youtube_channel_id, null);
+  assert.equal(persisted.rows[0].stream_id, "backend-b-stream");
+  assert.equal(persisted.rows[0].broadcast_status, "reservation-v1:backend-b");
+});
+
+test("disconnect cannot revoke OAuth or clear an active reservation", async (t) => {
+  const { harness, service } = await createPendingPostgresReservation(t);
+  const before = await harness.db.query(
+    "select broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+
+  await assert.rejects(
+    service.disconnect(),
+    (error) =>
+      error?.reason === "broadcast_creation_in_progress" &&
+      error?.status === 409,
+  );
+  const after = await harness.db.query(
+    "select encrypted_refresh_token, youtube_channel_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.ok(after.rows[0].encrypted_refresh_token);
+  assert.equal(after.rows[0].youtube_channel_id, "postgres-test-channel");
+  assert.equal(after.rows[0].broadcast_status, before.rows[0].broadcast_status);
+  assert.equal(harness.stats.revokeCalls, 0);
+});
+
+test("disconnect still clears OAuth when no reservation is active", async (t) => {
+  const harness = await createPostgresBackedYouTubeHarness(t);
+  const service = harness.createService();
+  await service.exchangeAuthorizationCode("test-code");
+
+  const result = await service.disconnect();
+  const persisted = await harness.db.query(
+    "select encrypted_refresh_token, youtube_channel_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(result.revocationConfirmed, true);
+  assert.equal(persisted.rows[0].encrypted_refresh_token, null);
+  assert.equal(persisted.rows[0].youtube_channel_id, null);
+  assert.equal(persisted.rows[0].broadcast_status, null);
+  assert.equal(harness.stats.revokeCalls, 1);
+});
+
+test("token refresh updates tokens without overwriting an active reservation", async (t) => {
+  const { harness, service } = await createPendingPostgresReservation(t);
+  const before = await harness.db.query(
+    "select broadcast_status, stream_id from youtube_oauth_broadcast_accounts",
+  );
+  await harness.db.query(
+    "update youtube_oauth_broadcast_accounts set token_expires_at = to_timestamp(0)",
+  );
+
+  await assert.rejects(
+    service.createBroadcast({ title: "Premium Collections Live" }),
+    (error) =>
+      error?.reason === "broadcast_creation_in_progress" &&
+      error?.status === 409,
+  );
+  const after = await harness.db.query(
+    "select broadcast_status, stream_id, token_expires_at from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(after.rows[0].broadcast_status, before.rows[0].broadcast_status);
+  assert.equal(after.rows[0].stream_id, before.rows[0].stream_id);
+  assert.ok(Date.parse(after.rows[0].token_expires_at) > Date.now());
+  assert.equal(harness.stats.tokenRefreshCalls, 1);
+  assert.equal(harness.stats.streamDeleteCalls, 0);
+});
+
+test("expired reservations are fenced and fresh renewal prevents premature takeover", async (t) => {
+  let signalBindStarted;
+  let continueBind;
+  const bindStarted = new Promise((resolvePromise) => {
+    signalBindStarted = resolvePromise;
+  });
+  const bindResponse = new Promise((resolvePromise) => {
+    continueBind = resolvePromise;
+  });
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    afterBroadcastBind: async () => {
+      signalBindStarted();
+      await bindResponse;
+    },
+  });
+  const backendA = harness.createService();
+  await backendA.exchangeAuthorizationCode("test-code");
+  const pendingA = backendA.createBroadcast({
+    title: "Premium Collections Live",
+  });
+  await bindStarted;
+  const backendB = harness.createService();
+
+  await assert.rejects(
+    backendB.createBroadcast({ title: "Premium Collections Live" }),
+    (error) =>
+      error.status === 409 &&
+      error.reason === "broadcast_creation_in_progress",
+  );
+  assert.equal(harness.stats.broadcastCreateCalls, 1);
+
+  await harness.db.query(`
+    update youtube_oauth_broadcast_accounts
+    set updated_at = clock_timestamp() - interval '10 minutes'
+  `);
+  const takeoverAttempts = await Promise.allSettled([
+    backendB.createBroadcast({ title: "Premium Collections Live" }),
+    harness.createService().createBroadcast({
+      title: "Premium Collections Live",
+    }),
+  ]);
+  const successfulTakeovers = takeoverAttempts
+    .filter((result) => result.status === "fulfilled")
+    .map((result) => result.value);
+  assert.ok(successfulTakeovers.length >= 1);
+  const takeover = successfulTakeovers[0];
+  assert.ok(
+    successfulTakeovers.every(
+      (result) => result.broadcastId === takeover.broadcastId,
+    ),
+  );
+  assert.equal(harness.stats.broadcastCreateCalls, 1);
+
+  continueBind();
+  await assert.rejects(
+    pendingA,
+    (error) => error?.code === "broadcast_reservation_lost",
+  );
+  const persisted = await harness.db.query(
+    "select broadcast_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(persisted.rows[0].broadcast_id, takeover.broadcastId);
+  assert.equal(persisted.rows[0].broadcast_status, "created");
+  assert.equal(harness.stats.streamDeleteCalls, 0);
+});
+
+test("legacy merge-upsert overwrites a fenced reservation and the current owner rejects its stale write", async (t) => {
+  let signalBindStarted;
+  let releaseBind;
+  const bindStarted = new Promise((resolve) => {
+    signalBindStarted = resolve;
+  });
+  const bindRelease = new Promise((resolve) => {
+    releaseBind = resolve;
+  });
+  t.after(() => releaseBind());
+
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    afterBroadcastBind: async () => {
+      signalBindStarted();
+      await bindRelease;
+    },
+  });
+  const service = harness.createService();
+  await service.exchangeAuthorizationCode("test-code");
+
+  const pendingCreation = service.createBroadcast({
+    title: "Premium Collections Live",
+  });
+  await bindStarted;
+
+  await harness.db.query(`
+    update youtube_oauth_broadcast_accounts
+    set updated_at = clock_timestamp() - interval '1 second'
+  `);
+  const before = await harness.db.query(`
+    select * from youtube_oauth_broadcast_accounts
+  `);
+  const beforeRow = before.rows[0];
+  const oldMarker = beforeRow.broadcast_status;
+  assert.ok(oldMarker.startsWith("reservation-v1:"));
+  const oldReservation = JSON.parse(
+    Buffer.from(
+      oldMarker.slice("reservation-v1:".length),
+      "base64url",
+    ).toString("utf8"),
+  );
+  assert.equal(oldReservation.phase, "binding");
+  assert.ok(oldReservation.ownerToken);
+
+  await harness.legacyMergeUpsert({
+    account_subject: "daavi-youtube",
+    encrypted_access_token: beforeRow.encrypted_access_token,
+    encrypted_refresh_token: beforeRow.encrypted_refresh_token,
+    token_expires_at: beforeRow.token_expires_at,
+    authorized_at: beforeRow.authorized_at,
+    youtube_channel_id: beforeRow.youtube_channel_id,
+    youtube_channel_title: beforeRow.youtube_channel_title,
+    broadcast_id: "legacy-broadcast-id",
+    stream_id: "legacy-stream-id",
+    encrypted_ingestion_address: "legacy-encrypted-ingestion-address",
+    encrypted_stream_name: "legacy-encrypted-stream-name",
+    broadcast_status: "created",
+    privacy_status: "unlisted",
+    scheduled_start_time: beforeRow.scheduled_start_time,
+  });
+
+  const overwritten = await harness.db.query(`
+    select broadcast_id, stream_id, broadcast_status, updated_at
+    from youtube_oauth_broadcast_accounts
+  `);
+  const overwrittenRow = overwritten.rows[0];
+  assert.equal(overwrittenRow.broadcast_id, "legacy-broadcast-id");
+  assert.equal(overwrittenRow.stream_id, "legacy-stream-id");
+  assert.equal(overwrittenRow.broadcast_status, "created");
+  assert.notEqual(overwrittenRow.broadcast_status, oldMarker);
+  assert.equal(
+    overwrittenRow.broadcast_status.startsWith("reservation-v1:"),
+    false,
+  );
+  assert.equal(
+    overwrittenRow.broadcast_status.includes(oldReservation.ownerToken),
+    false,
+  );
+  assert.ok(Date.parse(overwrittenRow.updated_at) > Date.parse(beforeRow.updated_at));
+
+  releaseBind();
+  await assert.rejects(
+    pendingCreation,
+    (error) => error?.code === "broadcast_reservation_lost",
+  );
+
+  const finalState = await harness.db.query(`
+    select broadcast_id, stream_id, broadcast_status
+    from youtube_oauth_broadcast_accounts
+  `);
+  assert.deepEqual(finalState.rows[0], {
+    broadcast_id: "legacy-broadcast-id",
+    stream_id: "legacy-stream-id",
+    broadcast_status: "created",
+  });
+  assert.equal(harness.stats.broadcastCreateCalls, 1);
+});
+
+test("ambiguous broadcast recovery refuses multiple candidates and preserves its stream", async (t) => {
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    broadcastPost: async () => {
+      throw new Error("simulated lost create response");
+    },
+  });
+  await harness.createService().exchangeAuthorizationCode("test-code");
+  await assert.rejects(
+    harness.createService().createBroadcast({
+      title: "Premium Collections Live",
+    }),
+    (error) => error?.code === "broadcast_recovery_ambiguous",
+  );
+
+  const original = [...harness.broadcasts.values()][0];
+  harness.broadcasts.set("duplicate-broadcast", {
+    ...original,
+    id: "duplicate-broadcast",
+    contentDetails: {},
+  });
+  await harness.db.query(`
+    update youtube_oauth_broadcast_accounts
+    set updated_at = clock_timestamp() - interval '10 minutes'
+  `);
+
+  await assert.rejects(
+    harness.createService().createBroadcast({
+      title: "Premium Collections Live",
+    }),
+    (error) => error?.code === "broadcast_recovery_ambiguous",
+  );
+  const persisted = await harness.db.query(
+    "select broadcast_id, stream_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(persisted.rows[0].broadcast_id, null);
+  assert.equal(persisted.rows[0].stream_id, "postgres-test-stream-1");
+  assert.ok(persisted.rows[0].broadcast_status.startsWith("reservation-v1:"));
+  assert.equal(harness.stats.broadcastCreateCalls, 1);
+  assert.equal(harness.stats.streamDeleteCalls, 0);
+});
+
+test("a definite YouTube rejection releases the reservation for a later retry", async (t) => {
+  let rejectCreate = true;
+  const harness = await createPostgresBackedYouTubeHarness(t, {
+    broadcastPost: async (broadcast) =>
+      rejectCreate
+        ? {
+            httpStatus: 400,
+            body: { error: { status: "INVALID_ARGUMENT" } },
+          }
+        : broadcast,
+  });
+  const service = harness.createService();
+  await service.exchangeAuthorizationCode("test-code");
+
+  await assert.rejects(service.createBroadcast({
+    title: "Premium Collections Live",
+  }));
+  const cleared = await harness.db.query(
+    "select broadcast_id, stream_id, broadcast_status from youtube_oauth_broadcast_accounts",
+  );
+  assert.equal(cleared.rows[0].broadcast_id, null);
+  assert.equal(cleared.rows[0].stream_id, null);
+  assert.equal(cleared.rows[0].broadcast_status, null);
+  assert.equal(harness.stats.streamDeleteCalls, 1);
+
+  rejectCreate = false;
+  const retried = await service.createBroadcast({
+    title: "Premium Collections Live",
+  });
+  assert.equal(retried.reused, false);
+  assert.equal(harness.stats.broadcastCreateCalls, 2);
+  assert.equal(harness.stats.streamCreateCalls, 2);
+});
+
+test("legacy creation state without a persisted stream identity fails closed", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "premium-youtube-recovery-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filePath = join(directory, "youtube-oauth.enc");
+  const scheduledStartTime = "2024-01-01T10:00:00.000Z";
+  let streamCreateCalls = 0;
+  let broadcastCreateCalls = 0;
+  const streams = new Map();
+  const broadcast = {
+    id: "dQw4w9WgXcQ",
+    snippet: {
+      channelId: "test-channel-id",
+      title: "Premium Collections Live",
+      scheduledStartTime,
+    },
+    status: {
+      lifeCycleStatus: "created",
+      privacyStatus: "unlisted",
+    },
+    contentDetails: {},
+  };
+  const fetchImpl = async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.href === "https://oauth2.googleapis.com/token") {
+      return {
+        ok: true,
+        json: async () => ({
+          access_token: "test-access-token",
+          refresh_token: "test-refresh-token",
+          expires_in: 3600,
+          scope: "https://www.googleapis.com/auth/youtube.force-ssl",
+        }),
+      };
+    }
+    if (url.pathname.endsWith("/channels")) {
+      return {
+        ok: true,
+        json: async () => ({
+          items: [{
+            id: "test-channel-id",
+            snippet: { title: "Test channel" },
+          }],
+        }),
+      };
+    }
+    if (url.pathname.endsWith("/liveBroadcasts") && init.method === "GET") {
+      return {
+        ok: true,
+        json: async () => ({ items: [broadcast] }),
+      };
+    }
+    if (url.pathname.endsWith("/liveBroadcasts/bind")) {
+      const streamId = url.searchParams.get("streamId");
+      broadcast.contentDetails.boundStreamId = streamId;
+      broadcast.status.lifeCycleStatus = "ready";
+      return { ok: true, json: async () => broadcast };
+    }
+    if (url.pathname.endsWith("/liveBroadcasts") && init.method === "POST") {
+      broadcastCreateCalls += 1;
+      return { ok: true, json: async () => broadcast };
+    }
+    if (url.pathname.endsWith("/liveStreams") && init.method === "POST") {
+      streamCreateCalls += 1;
+      const stream = {
+        id: "recovered-stream-id",
+        snippet: { channelId: "test-channel-id" },
+        cdn: {
+          ingestionInfo: {
+            rtmpsIngestionAddress: "rtmps://a.rtmps.youtube.com/live2",
+            streamName: "test-stream-key",
+          },
+        },
+      };
+      streams.set(stream.id, stream);
+      return { ok: true, json: async () => stream };
+    }
+    if (url.pathname.endsWith("/liveStreams") && init.method === "GET") {
+      const stream = streams.get(url.searchParams.get("id"));
+      return {
+        ok: true,
+        json: async () => ({ items: stream ? [stream] : [] }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  const service = new YouTubeLiveService({
+    env: {
+      GOOGLE_OAUTH_CLIENT_ID: "test-client-id",
+      GOOGLE_OAUTH_CLIENT_SECRET: "test-client-secret",
+      GOOGLE_OAUTH_REDIRECT_URI: "https://example.com/api/youtube/oauth/callback",
+      YOUTUBE_OAUTH_ENCRYPTION_KEY: "x".repeat(32),
+    },
+    filePath,
+    fetchImpl,
+  });
+  await service.exchangeAuthorizationCode("test-code");
+  const storedState = JSON.parse(await readFile(filePath, "utf8"));
+  storedState.broadcast = {
+    status: "creating",
+    scheduledStartTime,
+    createdAt: "2024-01-01T10:00:00.000Z",
+  };
+  await writeFile(filePath, JSON.stringify(storedState));
+
+  await assert.rejects(
+    service.createBroadcast({
+      title: "Premium Collections Live",
+    }),
+    (error) => error?.code === "broadcast_recovery_incomplete",
+  );
+  assert.equal(streamCreateCalls, 0);
+  assert.equal(broadcastCreateCalls, 0);
 });
 
 test("multiple YouTube channels require explicit selection and survive restart", async (t) => {
@@ -506,8 +2139,42 @@ test("Supabase stores encrypted tokens and verified YouTube channel metadata", a
           text: async () => JSON.stringify(storedRow ? [storedRow] : []),
         };
       }
-      storedRow = JSON.parse(init.body);
-      return { ok: true, status: 204, text: async () => "" };
+      if (init.method === "PATCH") {
+        const matches = storedRow && [...url.searchParams.entries()].every(
+          ([field, filter]) => {
+            if (filter === "is.null") return storedRow[field] == null;
+            if (filter === "not.is.null") return storedRow[field] != null;
+            if (filter.startsWith("eq.")) {
+              return String(storedRow[field]) === filter.slice(3);
+            }
+            return true;
+          },
+        );
+        if (matches) Object.assign(storedRow, JSON.parse(init.body));
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify(matches ? [storedRow] : []),
+        };
+      }
+      if (init.method === "POST") {
+        if (
+          storedRow &&
+          init.headers?.Prefer?.includes("resolution=ignore-duplicates")
+        ) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify([]),
+          };
+        }
+        storedRow = JSON.parse(init.body);
+        return {
+          ok: true,
+          status: 201,
+          text: async () => JSON.stringify([storedRow]),
+        };
+      }
     }
     if (url.href === "https://oauth2.googleapis.com/token") {
       return {
