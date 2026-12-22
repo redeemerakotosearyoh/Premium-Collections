@@ -11,6 +11,10 @@ import test from "node:test";
 import bcrypt from "bcryptjs";
 import { createApp, startServer } from "../src/server.js";
 import { SharedLiveOperationsStore } from "../src/sharedLiveOperationsStore.js";
+import {
+  YouTubeLiveApiError,
+  YouTubeOAuthError,
+} from "../src/youtubeLiveService.js";
 
 const temporaryDirectory = await mkdtemp(
   join(tmpdir(), "daavis-live-production-runtime-"),
@@ -53,6 +57,9 @@ const environment = {
 let databaseOperational = true;
 let readinessCheck = () => Promise.resolve(databaseOperational);
 let publisherConfigRequests = 0;
+let createBroadcastAlreadyActive = false;
+let createBroadcastFailure = null;
+const endedBroadcastIds = [];
 const testPublisherConfig = {
   ingestionAddress: "rtmps://ingest.example.test",
   streamName: "native-route-test-key",
@@ -65,9 +72,33 @@ const app = createApp({
   frontendDistDirectory,
   sharedLiveOperationsStore,
   youtubeLiveService: {
+    async getStatus() {
+      return { configured: false };
+    },
+    async createBroadcast({ attemptId }) {
+      if (createBroadcastFailure) {
+        throw createBroadcastFailure;
+      }
+      if (createBroadcastAlreadyActive) {
+        throw new YouTubeOAuthError(
+          "broadcast_already_active",
+          "This YouTube broadcast is already active or transitioning.",
+        );
+      }
+      return {
+        broadcastId: "test-broadcast",
+        attemptId,
+        videoId: "test-broadcast",
+        status: "created",
+      };
+    },
     async getPublisherConfig() {
       publisherConfigRequests += 1;
       return testPublisherConfig;
+    },
+    async endBroadcast(broadcastId) {
+      endedBroadcastIds.push(broadcastId);
+      return { broadcastId, videoId: broadcastId, status: "complete" };
     },
   },
   databaseControlCentre: {
@@ -231,7 +262,8 @@ test("separate frontend origins receive explicit CORS authorization", async () =
     headers: {
       Origin: "https://pages.example",
       "Access-Control-Request-Method": "POST",
-      "Access-Control-Request-Headers": "content-type",
+      "Access-Control-Request-Headers":
+        "content-type, x-premium-collections-attempt-id",
     },
   });
   assert.equal(preflight.status, 204);
@@ -242,6 +274,10 @@ test("separate frontend origins receive explicit CORS authorization", async () =
   assert.equal(
     preflight.headers.get("access-control-allow-credentials"),
     "true",
+  );
+  assert.match(
+    preflight.headers.get("access-control-allow-headers") ?? "",
+    /X-Premium-Collections-Attempt-ID/i,
   );
 
   const rejected = await fetch(`${origin}/api/dev-admin/login`, {
@@ -297,6 +333,8 @@ test("browser requests cannot read the native YouTube publisher configuration", 
         headers: {
           Authorization: `Bearer ${developerToken}`,
           "X-Premium-Collections-Publisher": "android-native",
+          "X-Premium-Collections-Attempt-ID":
+            "7f17a9a0-6541-4ad0-944f-a1751689e1b5",
         },
       },
       (response) => {
@@ -316,6 +354,200 @@ test("browser requests cannot read the native YouTube publisher configuration", 
   assert.equal(nativeStyleResponse.status, 200);
   assert.deepEqual(JSON.parse(nativeStyleResponse.body), testPublisherConfig);
   assert.equal(publisherConfigRequests, 1);
+});
+
+test("active broadcast conflicts do not expose a startable ID and owner ending remains authorized", async () => {
+  const login = await fetch(`${origin}/api/dev-auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: environment.DEV_AUTH_USERNAME,
+      password: ownerPassword,
+    }),
+  });
+  assert.equal(login.status, 200);
+  const { token } = await login.json();
+
+  createBroadcastAlreadyActive = true;
+  let startResponse;
+  try {
+    startResponse = await fetch(`${origin}/api/youtube/live/broadcast`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "X-Premium-Collections-Attempt-ID":
+          "7f17a9a0-6541-4ad0-944f-a1751689e1b5",
+      },
+      body: JSON.stringify({ title: "Premium Collections Live Shopping" }),
+    });
+  } finally {
+    createBroadcastAlreadyActive = false;
+  }
+  assert.equal(startResponse.status, 409);
+  const conflict = await startResponse.json();
+  assert.equal(conflict.errorCode, "broadcast_already_active");
+  assert.equal(conflict.httpStatus, 409);
+  assert.equal(conflict.broadcastId, null);
+  assert.equal(typeof conflict.attemptId, "string");
+  assert.equal(endedBroadcastIds.length, 0);
+
+  const unauthorizedEnd = await fetch(
+    `${origin}/api/youtube/live/broadcast/end`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ broadcastId: "test-broadcast" }),
+    },
+  );
+  assert.equal(unauthorizedEnd.status, 401);
+  assert.equal(endedBroadcastIds.length, 0);
+
+  const ownerEnd = await fetch(
+    `${origin}/api/youtube/live/broadcast/end`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "X-Premium-Collections-Attempt-ID":
+          "7f17a9a0-6541-4ad0-944f-a1751689e1b5",
+      },
+      body: JSON.stringify({ broadcastId: "test-broadcast" }),
+    },
+  );
+  assert.equal(ownerEnd.status, 200);
+  assert.deepEqual(await ownerEnd.json(), {
+    broadcastId: "test-broadcast",
+    videoId: "test-broadcast",
+    status: "complete",
+  });
+  assert.deepEqual(endedBroadcastIds, ["test-broadcast"]);
+});
+
+test("YouTube creation failures log sanitized provider diagnostics and cause details", async () => {
+  const login = await fetch(`${origin}/api/dev-auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: environment.DEV_AUTH_USERNAME,
+      password: ownerPassword,
+    }),
+  });
+  assert.equal(login.status, 200);
+  const { token } = await login.json();
+  const attemptId = "7f17a9a0-6541-4ad0-944f-a1751689e1b5";
+  const cause = new TypeError(
+    "fetch failed for owner@example.com; Bearer ya29.cause-secret",
+  );
+  createBroadcastFailure = new YouTubeLiveApiError(
+    "insufficientPermissions",
+    403,
+    {
+      error: {
+        message: "Rejected owner@example.com access_token=ya29.payload-secret",
+      },
+    },
+    {
+      operation: "POST /liveBroadcasts",
+      providerMessage:
+        "Rejected owner@example.com +233 24 123 4567 access_token=ya29.provider-secret stream_key=stream-secret",
+      cause,
+    },
+  );
+  const loggedErrors = [];
+  const originalConsoleError = console.error;
+  console.error = (...args) => loggedErrors.push(args.join(" "));
+
+  let response;
+  try {
+    response = await fetch(`${origin}/api/youtube/live/broadcast`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "X-Premium-Collections-Attempt-ID": attemptId,
+      },
+      body: JSON.stringify({ title: "Premium Collections Live Shopping" }),
+    });
+  } finally {
+    createBroadcastFailure = null;
+    console.error = originalConsoleError;
+  }
+
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get("X-Premium-Collections-Attempt-ID"), attemptId);
+  const payload = await response.json();
+  assert.equal(payload.attemptId, attemptId);
+  assert.equal(payload.errorCode, "insufficientPermissions");
+  assert.equal(payload.operation, "POST /liveBroadcasts");
+
+  const event = JSON.parse(
+    loggedErrors.find((entry) =>
+      entry.includes('"event":"youtube_broadcast_request_failed"'),
+    ),
+  );
+  assert.equal(event.attemptId, attemptId);
+  assert.equal(event.operation, "POST /liveBroadcasts");
+  assert.equal(event.httpStatus, 403);
+  assert.equal(event.reason, "insufficientPermissions");
+  assert.equal(event.causeName, "TypeError");
+  assert.match(event.providerMessage, /\[REDACTED_EMAIL\]/);
+  assert.match(event.causeMessage, /\[REDACTED_EMAIL\]/);
+  assert.doesNotMatch(
+    JSON.stringify(event),
+    /owner@example\.com|233 24 123 4567|ya29\.(?:cause|payload|provider)-secret|stream-secret/,
+  );
+  assert.doesNotMatch(
+    JSON.stringify(payload),
+    /owner@example\.com|ya29\.payload-secret|stream-secret/,
+  );
+
+  const recoveryAttemptId = "88c0f769-074f-42ca-833c-dc71ca90854a";
+  createBroadcastFailure = new YouTubeOAuthError(
+    "broadcast_recovery_ambiguous",
+    "Broadcast recovery is ambiguous.",
+    {
+      operation: "POST /liveBroadcasts",
+      providerReason: "youtube_network_error",
+      providerMessage:
+        "Transport failed for owner@example.com; Bearer ya29.provider-secret",
+      cause,
+    },
+  );
+  loggedErrors.length = 0;
+  console.error = (...args) => loggedErrors.push(args.join(" "));
+  try {
+    response = await fetch(`${origin}/api/youtube/live/broadcast`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "X-Premium-Collections-Attempt-ID": recoveryAttemptId,
+      },
+      body: JSON.stringify({ title: "Premium Collections Live Shopping" }),
+    });
+  } finally {
+    createBroadcastFailure = null;
+    console.error = originalConsoleError;
+  }
+
+  assert.equal(response.status, 502);
+  const recoveryPayload = await response.json();
+  assert.equal(recoveryPayload.errorCode, "broadcast_recovery_ambiguous");
+  const recoveryEvent = JSON.parse(
+    loggedErrors.find((entry) =>
+      entry.includes('"event":"youtube_broadcast_request_failed"'),
+    ),
+  );
+  assert.equal(recoveryEvent.attemptId, recoveryAttemptId);
+  assert.equal(recoveryEvent.errorCode, "broadcast_recovery_ambiguous");
+  assert.equal(recoveryEvent.reason, "youtube_network_error");
+  assert.equal(recoveryEvent.operation, "POST /liveBroadcasts");
+  assert.doesNotMatch(
+    JSON.stringify(recoveryEvent),
+    /owner@example\.com|ya29\.provider-secret/,
+  );
 });
 
 test("application shutdown closes active SSE streams", async () => {

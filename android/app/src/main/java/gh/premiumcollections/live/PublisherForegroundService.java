@@ -8,7 +8,11 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.IBinder;
+import android.os.ResultReceiver;
+import android.util.Log;
+import android.graphics.SurfaceTexture;
 import android.view.TextureView;
 
 import androidx.annotation.Nullable;
@@ -21,6 +25,7 @@ import com.pedro.encoder.input.gl.render.filters.ContrastFilterRender;
 import com.pedro.encoder.input.gl.render.filters.SaturationFilterRender;
 import com.pedro.encoder.input.sources.video.Camera2Source;
 import com.pedro.encoder.input.sources.video.VideoSource;
+import com.pedro.encoder.utils.gl.AspectRatioMode;
 import com.pedro.library.generic.GenericStream;
 
 import org.json.JSONObject;
@@ -32,6 +37,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class PublisherForegroundService extends Service implements ConnectChecker {
 
@@ -42,7 +48,9 @@ public class PublisherForegroundService extends Service implements ConnectChecke
     public static final String ACTION_PREVIEW_STOP =
             "gh.premiumcollections.live.action.PREVIEW_STOP";
     public static final String EXTRA_BROADCAST_ID = "broadcastId";
+    public static final String EXTRA_STOP_RESULT_RECEIVER = "stopResultReceiver";
     public static final String EXTRA_AUTH_TOKEN = "authToken";
+    public static final String EXTRA_ATTEMPT_ID = "attemptId";
     public static final String EXTRA_APP_ORIGIN = "appOrigin";
     public static final String EXTRA_SATURATION = "saturation";
     public static final String EXTRA_CLARITY = "clarity";
@@ -52,9 +60,17 @@ public class PublisherForegroundService extends Service implements ConnectChecke
     private static final String CHANNEL_ID = "premium-collections-publishing";
     private static final int NOTIFICATION_ID = 4101;
     private static final Object LOCK = new Object();
-    private static StatusListener statusListener;
-    private static GenericStream stream;
-    private static TextureView previewView;
+    private static final MainThreadDispatcher MAIN_THREAD =
+            MainThreadDispatcher.forAndroidMainThread();
+    private static volatile StatusListener statusListener;
+    private static volatile GenericStream stream;
+    private static volatile GenericStream pendingReleaseStream;
+    private static volatile TextureView previewView;
+    private static final AtomicLong previewViewGeneration = new AtomicLong();
+    private static final PublisherAttemptFence PUBLISHING_FENCE =
+            new PublisherAttemptFence();
+    private static final PreviewSurfaceLifecycle<GenericStream, TextureView, SurfaceTexture>
+            PREVIEW_LIFECYCLE = createPreviewSurfaceLifecycle();
     private static Camera2Source cameraSource;
     private static SaturationFilterRender saturationFilter;
     private static ContrastFilterRender contrastFilter;
@@ -70,6 +86,8 @@ public class PublisherForegroundService extends Service implements ConnectChecke
     private static volatile BeautyStatusListener beautyStatusListener;
     private static String currentStatus = "idle";
     private static String currentStatusMessage = "Publisher is idle.";
+    private static volatile String activePublishingBroadcastId;
+    private static volatile long currentPublishingGeneration;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
 
@@ -119,18 +137,189 @@ public class PublisherForegroundService extends Service implements ConnectChecke
     }
 
     public static void setPreviewView(TextureView view) {
-        synchronized (LOCK) {
-            previewView = view;
-            if (stream == null) {
-                return;
-            }
-            if (view == null) {
-                if (stream.isOnPreview()) {
-                    stream.stopPreview();
+        previewView = view;
+        long generation = previewViewGeneration.incrementAndGet();
+        GenericStream currentStream = stream;
+        dispatchPreviewBinding(currentStream, view, generation);
+    }
+
+    private static void dispatchPreviewBinding(
+            GenericStream expectedStream,
+            TextureView expectedView,
+            long generation
+    ) {
+        Runnable update = () -> applyPreviewBinding(
+                expectedStream,
+                expectedView,
+                generation
+        );
+        if (MAIN_THREAD.isMainThread()) {
+            update.run();
+        } else if (!MAIN_THREAD.post(update)) {
+            Log.e(
+                    "PublisherForegroundService",
+                    "Unable to schedule the camera preview on the main thread."
+            );
+        }
+    }
+
+    private static void applyPreviewBinding(
+            GenericStream expectedStream,
+            TextureView expectedView,
+            long generation
+    ) {
+        MAIN_THREAD.assertMainThread();
+        if (generation != previewViewGeneration.get()
+                || stream != expectedStream
+                || previewView != expectedView) {
+            return;
+        }
+        PREVIEW_LIFECYCLE.setBinding(expectedStream, expectedView);
+    }
+
+    private static void attachPreviewToStream(GenericStream expectedStream) {
+        if (stream != expectedStream) {
+            return;
+        }
+        TextureView currentView = previewView;
+        long generation = previewViewGeneration.get();
+        dispatchPreviewBinding(expectedStream, currentView, generation);
+    }
+
+    private static PreviewSurfaceLifecycle<GenericStream, TextureView, SurfaceTexture>
+    createPreviewSurfaceLifecycle() {
+        return new PreviewSurfaceLifecycle<>(
+                MAIN_THREAD,
+                new PreviewSurfaceLifecycle.Port<GenericStream, TextureView, SurfaceTexture>() {
+                    @Override
+                    public void setListener(
+                            TextureView view,
+                            PreviewSurfaceLifecycle.Listener<TextureView, SurfaceTexture> listener
+                    ) {
+                        if (listener == null) {
+                            view.setSurfaceTextureListener(null);
+                            return;
+                        }
+                        view.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+                            @Override
+                            public void onSurfaceTextureAvailable(
+                                    SurfaceTexture surface,
+                                    int width,
+                                    int height
+                            ) {
+                                listener.onAvailable(view, surface, width, height);
+                            }
+
+                            @Override
+                            public void onSurfaceTextureSizeChanged(
+                                    SurfaceTexture surface,
+                                    int width,
+                                    int height
+                            ) {
+                                listener.onSizeChanged(view, surface, width, height);
+                            }
+
+                            @Override
+                            public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
+                                return listener.onDestroyed(view, surface);
+                            }
+
+                            @Override
+                            public void onSurfaceTextureUpdated(SurfaceTexture surface) {
+                            }
+                        });
+                    }
+
+                    @Override
+                    public boolean isSurfaceAvailable(TextureView view) {
+                        return view.isAvailable() && view.getSurfaceTexture() != null;
+                    }
+
+                    @Override
+                    public SurfaceTexture getSurface(TextureView view) {
+                        return view.getSurfaceTexture();
+                    }
+
+                    @Override
+                    public int getWidth(TextureView view) {
+                        return view.getWidth();
+                    }
+
+                    @Override
+                    public int getHeight(TextureView view) {
+                        return view.getHeight();
+                    }
+
+                    @Override
+                    public boolean isCurrentSurface(
+                            TextureView view,
+                            SurfaceTexture surface
+                    ) {
+                        return surface != null
+                                && view.isAvailable()
+                                && view.getSurfaceTexture() == surface;
+                    }
+
+                    @Override
+                    public boolean isCurrentStream(GenericStream expectedStream) {
+                        return stream == expectedStream;
+                    }
+
+                    @Override
+                    public boolean isPreviewStarted(GenericStream expectedStream) {
+                        return expectedStream.isOnPreview();
+                    }
+
+                    @Override
+                    public void startPreview(
+                            GenericStream expectedStream,
+                            SurfaceTexture surface,
+                            int width,
+                            int height
+                    ) {
+                        expectedStream.startPreview(surface, width, height);
+                    }
+
+                    @Override
+                    public void stopPreview(GenericStream expectedStream) {
+                        expectedStream.stopPreview(true);
+                    }
+
+                    @Override
+                    public void updatePreviewSize(
+                            GenericStream expectedStream,
+                            int width,
+                            int height
+                    ) {
+                        expectedStream.getGlInterface().setPreviewResolution(width, height);
+                    }
+
+                    @Override
+                    public void onInvalidSurface(IllegalArgumentException error) {
+                        Log.w(
+                                "PublisherForegroundService",
+                                "RootEncoder rejected a preview surface that became unavailable.",
+                                error
+                        );
+                    }
                 }
-            } else {
-                stream.startPreview(view);
-            }
+        );
+    }
+
+    private static void detachPreviewFromStream(GenericStream releasedStream) {
+        MAIN_THREAD.assertMainThread();
+        PREVIEW_LIFECYCLE.clearStream(releasedStream);
+    }
+
+    public static void setPreviewActivityResumed(boolean resumed) {
+        Runnable update = () -> PREVIEW_LIFECYCLE.setActivityResumed(resumed);
+        if (MAIN_THREAD.isMainThread()) {
+            update.run();
+        } else if (!MAIN_THREAD.post(update)) {
+            Log.e(
+                    "PublisherForegroundService",
+                    "Unable to schedule preview activity lifecycle update."
+            );
         }
     }
 
@@ -222,9 +411,41 @@ public class PublisherForegroundService extends Service implements ConnectChecke
             return START_NOT_STICKY;
         }
         if (ACTION_STOP.equals(intent.getAction())) {
-            stopPublishing();
-            stopForeground(true);
-            stopSelf();
+            ResultReceiver resultReceiver = getStopResultReceiver(intent);
+            String expectedBroadcastId =
+                    intent.getStringExtra(EXTRA_BROADCAST_ID);
+            synchronized (LOCK) {
+                if (!PUBLISHING_FENCE.matchesBroadcast(
+                        expectedBroadcastId,
+                        activePublishingBroadcastId
+                )) {
+                    if (resultReceiver != null) {
+                        Bundle result = new Bundle();
+                        result.putString("error", "stale_broadcast");
+                        resultReceiver.send(2, result);
+                    }
+                    return START_NOT_STICKY;
+                }
+            }
+            try {
+                stopPublishing();
+                if (resultReceiver != null) {
+                    resultReceiver.send(0, Bundle.EMPTY);
+                }
+                stopForeground(true);
+                stopSelf();
+            } catch (RuntimeException error) {
+                Log.e("PublisherForegroundService", "Native publisher shutdown failed.", error);
+                publishStatus(
+                        "failed",
+                        "Native publisher shutdown is incomplete; retry before leaving."
+                );
+                if (resultReceiver != null) {
+                    Bundle result = new Bundle();
+                    result.putString("error", error.getClass().getSimpleName());
+                    resultReceiver.send(1, result);
+                }
+            }
             return START_NOT_STICKY;
         }
         if (ACTION_PREVIEW_STOP.equals(intent.getAction())) {
@@ -249,12 +470,35 @@ public class PublisherForegroundService extends Service implements ConnectChecke
             return START_NOT_STICKY;
         }
 
-        startForeground(NOTIFICATION_ID, buildNotification("Connecting"));
-        publishStatus("connecting", "Retrieving the secure YouTube publisher configuration.");
-
         String broadcastId = intent.getStringExtra(EXTRA_BROADCAST_ID);
         String authToken = intent.getStringExtra(EXTRA_AUTH_TOKEN);
         String appOrigin = intent.getStringExtra(EXTRA_APP_ORIGIN);
+        String attemptId = intent.getStringExtra(EXTRA_ATTEMPT_ID);
+        if (broadcastId == null || broadcastId.isEmpty()) {
+            publishStatus("failed", "A YouTube broadcast ID is required.");
+            return START_NOT_STICKY;
+        }
+        long publishingGeneration;
+        synchronized (LOCK) {
+            if (activePublishingBroadcastId != null) {
+                if (activePublishingBroadcastId.equals(broadcastId)) {
+                    publishStatus(currentStatus, currentStatusMessage);
+                    return START_NOT_STICKY;
+                }
+                publishStatus(
+                        "failed",
+                        "Another YouTube broadcast is already owned by this publisher."
+                );
+                return START_NOT_STICKY;
+            }
+            publishingGeneration = PUBLISHING_FENCE.begin();
+            currentPublishingGeneration = publishingGeneration;
+            activePublishingBroadcastId = broadcastId;
+        }
+
+        startForeground(NOTIFICATION_ID, buildNotification("Connecting"));
+        publishStatus("connecting", "Retrieving the secure YouTube publisher configuration.");
+
         int saturation = intent.getIntExtra(EXTRA_SATURATION, 100);
         int clarity = intent.getIntExtra(EXTRA_CLARITY, 100);
         int skinSmoothing = intent.getIntExtra(EXTRA_SKIN_SMOOTHING, 0);
@@ -265,6 +509,8 @@ public class PublisherForegroundService extends Service implements ConnectChecke
                         broadcastId,
                         authToken,
                         appOrigin,
+                        attemptId,
+                        publishingGeneration,
                         saturation,
                         clarity,
                         skinSmoothing,
@@ -278,6 +524,8 @@ public class PublisherForegroundService extends Service implements ConnectChecke
             String broadcastId,
             String authToken,
             String appOrigin,
+            String attemptId,
+            long publishingGeneration,
             int saturation,
             int clarity,
             int skinSmoothing,
@@ -301,13 +549,22 @@ public class PublisherForegroundService extends Service implements ConnectChecke
                     "X-Premium-Collections-Publisher",
                     "android-native"
             );
+            if (attemptId != null && !attemptId.isEmpty()) {
+                connection.setRequestProperty(
+                        "X-Premium-Collections-Attempt-ID",
+                        attemptId
+                );
+            }
             connection.setRequestProperty("Cache-Control", "no-store");
 
             int code = connection.getResponseCode();
             if (code < 200 || code >= 300) {
-                publishStatus("failed", "The secure publisher configuration was unavailable.");
-                stopForeground(true);
-                stopSelf();
+                if (isCurrentPublishingGeneration(broadcastId, publishingGeneration)) {
+                    publishStatus("failed", "The secure publisher configuration was unavailable.");
+                    clearActivePublishingBroadcastId(broadcastId, publishingGeneration);
+                    stopForeground(true);
+                    stopSelf();
+                }
                 return;
             }
             BufferedReader reader = new BufferedReader(
@@ -326,24 +583,32 @@ public class PublisherForegroundService extends Service implements ConnectChecke
             if (!ingestionAddress.startsWith("rtmps://") || streamName.isEmpty()) {
                 throw new IllegalArgumentException("Secure YouTube publishing configuration is invalid.");
             }
+            if (!isCurrentPublishingGeneration(broadcastId, publishingGeneration)) {
+                return;
+            }
             String urlWithKey =
                     ingestionAddress.replaceAll("/+$", "")
                             + "/"
                             + streamName;
             startNativeStream(
                     urlWithKey,
+                    broadcastId,
+                    publishingGeneration,
                     saturation,
                     clarity,
                     skinSmoothing,
                     blemishReduction
             );
         } catch (Exception error) {
-            publishStatus(
-                    "failed",
-                    "Publisher configuration failed: " + error.getClass().getSimpleName()
-            );
-            stopForeground(true);
-            stopSelf();
+            if (isCurrentPublishingGeneration(broadcastId, publishingGeneration)) {
+                publishStatus(
+                        "failed",
+                        "Publisher configuration failed: " + error.getClass().getSimpleName()
+                );
+                clearActivePublishingBroadcastId(broadcastId, publishingGeneration);
+                stopForeground(true);
+                stopSelf();
+            }
         } finally {
             if (connection != null) {
                 connection.disconnect();
@@ -353,31 +618,46 @@ public class PublisherForegroundService extends Service implements ConnectChecke
 
     private void startNativeStream(
             String urlWithKey,
+            String broadcastId,
+            long publishingGeneration,
             int saturation,
             int clarity,
             int skinSmoothing,
             int blemishReduction
     ) {
+        GenericStream previousStream;
         synchronized (LOCK) {
-            if (stream != null) {
-                closeSkinBeautyProcessor();
-                if (stream.isOnPreview()) {
-                    stream.stopPreview();
+            previousStream = stream != null ? stream : pendingReleaseStream;
+        }
+        if (previousStream != null) {
+            releaseStream(previousStream);
+        }
+
+        GenericStream activeStream = null;
+        try {
+            synchronized (LOCK) {
+                if (!isCurrentPublishingGenerationLocked(
+                        broadcastId,
+                        publishingGeneration
+                )) {
+                    return;
                 }
-                stream.stopStream();
-                stream.release();
-                stream = null;
-                cameraSource = null;
-            }
-            cameraSource = new Camera2Source(this);
-            stream = new GenericStream(this, this);
-            try {
-                stream.changeVideoSource(cameraSource);
-                stream.changeAudioSource(new MicrophoneSource());
-                stream.prepareVideo(720, 1280, 2500 * 1000);
-                stream.prepareAudio(32000, false, 128 * 1000);
-                stream.getStreamClient().setReTries(10);
-                stream.getStreamClient().setCheckServerAlive(true);
+                if (stream != null) {
+                    return;
+                }
+                cameraSource = new Camera2Source(this);
+                activeStream = new GenericStream(
+                        this,
+                        new PublisherConnectChecker(this, publishingGeneration)
+                );
+                stream = activeStream;
+                activeStream.changeVideoSource(cameraSource);
+                activeStream.changeAudioSource(new MicrophoneSource());
+                activeStream.prepareVideo(720, 1280, 2500 * 1000);
+                configurePortraitRendering(activeStream);
+                activeStream.prepareAudio(32000, false, 128 * 1000);
+                activeStream.getStreamClient().setReTries(10);
+                activeStream.getStreamClient().setCheckServerAlive(true);
                 int safeSmoothing = Math.max(0, Math.min(100, skinSmoothing));
                 int safeBlemishReduction = Math.max(0, Math.min(100, blemishReduction));
                 if (safeSmoothing > 0 || safeBlemishReduction > 0) {
@@ -397,14 +677,32 @@ public class PublisherForegroundService extends Service implements ConnectChecke
                     publishBeautyStatus("off", "Skin retouching is off.");
                 }
                 applyAppearance(saturation, clarity);
-                if (previewView != null) {
-                    stream.startPreview(previewView);
+            }
+
+            attachPreviewToStream(activeStream);
+            synchronized (LOCK) {
+                if (stream != activeStream ||
+                        !isCurrentPublishingGenerationLocked(
+                                broadcastId,
+                                publishingGeneration
+                        )) {
+                    return;
                 }
                 publishStatus("connecting", "Starting native RTMP publishing.");
-                stream.startStream(urlWithKey);
-            } catch (Exception error) {
+                activeStream.startStream(urlWithKey);
+            }
+        } catch (Exception error) {
+            if (isCurrentPublishingGeneration(broadcastId, publishingGeneration)) {
                 publishStatus("failed", "Native encoder configuration failed.");
-                releaseStream();
+            }
+            if (activeStream != null) {
+                releaseStream(activeStream);
+            }
+            if (isCurrentPublishingGeneration(broadcastId, publishingGeneration)) {
+                clearActivePublishingBroadcastId(
+                        broadcastId,
+                        publishingGeneration
+                );
                 stopForeground(true);
                 stopSelf();
             }
@@ -417,6 +715,7 @@ public class PublisherForegroundService extends Service implements ConnectChecke
             int skinSmoothing,
             int blemishReduction
     ) {
+        GenericStream previousStream;
         synchronized (LOCK) {
             if (stream != null && cameraSource != null
                     && "preview".equals(currentStatus)) {
@@ -430,17 +729,27 @@ public class PublisherForegroundService extends Service implements ConnectChecke
                     || "reconnecting".equals(currentStatus))) {
                 return;
             }
-            if (stream != null) {
-                releaseStream();
-            }
-            try {
+            previousStream = stream != null ? stream : pendingReleaseStream;
+        }
+        if (previousStream != null) {
+            releaseStream(previousStream);
+        }
+
+        GenericStream activeStream = null;
+        try {
+            synchronized (LOCK) {
+                if (stream != null) {
+                    return;
+                }
                 currentSkinSmoothing = Math.max(0, Math.min(100, skinSmoothing));
                 currentBlemishReduction =
                         Math.max(0, Math.min(100, blemishReduction));
                 cameraSource = new Camera2Source(this);
-                stream = new GenericStream(this, this);
-                stream.changeVideoSource(cameraSource);
-                stream.prepareVideo(720, 1280, 2500 * 1000);
+                activeStream = new GenericStream(this, this);
+                stream = activeStream;
+                activeStream.changeVideoSource(cameraSource);
+                activeStream.prepareVideo(720, 1280, 2500 * 1000);
+                configurePortraitRendering(activeStream);
                 if (currentSkinSmoothing > 0 || currentBlemishReduction > 0) {
                     skinBeautyFilter = new SkinBeautyFilterRender();
                     skinBeautyFilter.setStrengths(
@@ -461,35 +770,51 @@ public class PublisherForegroundService extends Service implements ConnectChecke
                     publishBeautyStatus("off", "Skin retouching is off.");
                 }
                 applyAppearance(saturation, clarity);
-                if (previewView != null) {
-                    stream.startPreview(previewView);
-                }
-                publishStatus(
-                        "preview",
-                        "Camera preview is ready. YouTube is not receiving a broadcast."
-                );
-            } catch (Exception error) {
-                publishStatus("failed", "The local camera preview could not start.");
-                releaseStream();
-                stopSelf();
             }
+
+            attachPreviewToStream(activeStream);
+            synchronized (LOCK) {
+                if (stream != activeStream) {
+                    return;
+                }
+            }
+            publishStatus(
+                    "preview",
+                    "Camera preview is ready. YouTube is not receiving a broadcast."
+            );
+        } catch (Exception error) {
+            publishStatus("failed", "The local camera preview could not start.");
+            releaseStream(activeStream);
+            stopSelf();
         }
     }
 
+    private static void configurePortraitRendering(GenericStream activeStream) {
+        activeStream.getGlInterface().setIsPortrait(true);
+        activeStream.getGlInterface().setAspectRatioMode(AspectRatioMode.Fill);
+    }
+
     private void stopCameraPreview() {
+        boolean stopPreview;
+        boolean stopService;
         synchronized (LOCK) {
-            if (!"preview".equals(currentStatus)) {
-                if (stream == null
-                        && !"connecting".equals(currentStatus)
-                        && !"publishing".equals(currentStatus)
-                        && !"reconnecting".equals(currentStatus)) {
-                    stopSelf();
-                }
+            stopPreview = "preview".equals(currentStatus);
+            stopService = !stopPreview
+                    && stream == null
+                    && !"connecting".equals(currentStatus)
+                    && !"publishing".equals(currentStatus)
+                    && !"reconnecting".equals(currentStatus);
+            if (!stopPreview && !stopService) {
                 return;
             }
+
+        }
+        if (stopPreview) {
             releaseStream();
             publishBeautyStatus("off", "Skin retouching is off.");
             publishStatus("idle", "Camera preview stopped.");
+            stopSelf();
+        } else if (stopService) {
             stopSelf();
         }
     }
@@ -540,24 +865,169 @@ public class PublisherForegroundService extends Service implements ConnectChecke
     }
 
     private void stopPublishing() {
+        PUBLISHING_FENCE.cancel();
         releaseStream();
+        synchronized (LOCK) {
+            activePublishingBroadcastId = null;
+        }
         publishBeautyStatus("off", "Skin retouching is off.");
         publishStatus("idle", "Publisher stopped.");
     }
 
-    private void releaseStream() {
+    private static void clearActivePublishingBroadcastId(
+            String broadcastId,
+            long publishingGeneration
+    ) {
         synchronized (LOCK) {
-            closeSkinBeautyProcessor();
-            if (stream != null) {
-                if (stream.isOnPreview()) {
-                    stream.stopPreview();
-                }
-                stream.stopStream();
-                stream.release();
-                stream = null;
-                cameraSource = null;
+            if (broadcastId != null
+                    && broadcastId.equals(activePublishingBroadcastId)
+                    && PUBLISHING_FENCE.isCurrent(publishingGeneration)) {
+                activePublishingBroadcastId = null;
             }
+        }
+    }
+
+    private boolean isCurrentPublishingGeneration(
+            String broadcastId,
+            long publishingGeneration
+    ) {
+        synchronized (LOCK) {
+            return isCurrentPublishingGenerationLocked(
+                    broadcastId,
+                    publishingGeneration
+            );
+        }
+    }
+
+    private boolean isCurrentPublishingGenerationLocked(
+            String broadcastId,
+            long publishingGeneration
+    ) {
+        return PUBLISHING_FENCE.isCurrent(publishingGeneration)
+                && broadcastId != null
+                && broadcastId.equals(activePublishingBroadcastId);
+    }
+
+    private void dispatchIfCurrent(long generation, Runnable callback) {
+        synchronized (LOCK) {
+            if (PUBLISHING_FENCE.isCurrent(generation)
+                    && currentPublishingGeneration == generation
+                    && stream != null) {
+                callback.run();
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static ResultReceiver getStopResultReceiver(Intent intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return intent.getParcelableExtra(
+                    EXTRA_STOP_RESULT_RECEIVER,
+                    ResultReceiver.class
+            );
+        }
+        return intent.getParcelableExtra(EXTRA_STOP_RESULT_RECEIVER);
+    }
+
+    private final class PublisherConnectChecker implements ConnectChecker {
+        private final PublisherForegroundService service;
+        private final long generation;
+
+        PublisherConnectChecker(
+                PublisherForegroundService service,
+                long generation
+        ) {
+            this.service = service;
+            this.generation = generation;
+        }
+
+        @Override
+        public void onConnectionStarted(String url) {
+            service.dispatchIfCurrent(
+                    generation,
+                    () -> service.onConnectionStarted(url)
+            );
+        }
+
+        @Override
+        public void onConnectionSuccess() {
+            service.dispatchIfCurrent(generation, service::onConnectionSuccess);
+        }
+
+        @Override
+        public void onConnectionFailed(String reason) {
+            service.dispatchIfCurrent(
+                    generation,
+                    () -> service.onConnectionFailedForGeneration(reason, generation)
+            );
+        }
+
+        @Override
+        public void onDisconnect() {
+            service.dispatchIfCurrent(generation, service::onDisconnect);
+        }
+
+        @Override
+        public void onAuthError() {
+            service.dispatchIfCurrent(
+                    generation,
+                    () -> service.onAuthErrorForGeneration(generation)
+            );
+        }
+
+        @Override
+        public void onAuthSuccess() {
+            service.dispatchIfCurrent(generation, service::onAuthSuccess);
+        }
+    }
+
+    private void releaseStream() {
+        releaseStream(null);
+    }
+
+    private void releaseStream(GenericStream expectedStream) {
+        GenericStream releasedStream;
+        synchronized (LOCK) {
+            if (expectedStream != null && stream != expectedStream) {
+                return;
+            }
+            releasedStream = stream != null ? stream : pendingReleaseStream;
+            stream = null;
+            pendingReleaseStream = null;
+            cameraSource = null;
+            previewViewGeneration.incrementAndGet();
+            closeSkinBeautyProcessor();
             skinBeautyFilter = null;
+            saturationFilter = null;
+            contrastFilter = null;
+        }
+        if (releasedStream == null) {
+            return;
+        }
+
+        MAIN_THREAD.runOnMainThreadAndWait(
+                () -> detachPreviewFromStream(releasedStream)
+        );
+        RuntimeException releaseFailure = null;
+        try {
+            releasedStream.stopStream();
+        } catch (RuntimeException error) {
+            releaseFailure = error;
+        }
+        try {
+            releasedStream.release();
+        } catch (RuntimeException error) {
+            if (releaseFailure == null) {
+                releaseFailure = error;
+            } else {
+                releaseFailure.addSuppressed(error);
+            }
+        }
+        if (releaseFailure != null) {
+            synchronized (LOCK) {
+                pendingReleaseStream = releasedStream;
+            }
+            throw releaseFailure;
         }
     }
 
@@ -606,8 +1076,12 @@ public class PublisherForegroundService extends Service implements ConnectChecke
 
     @Override
     public void onDestroy() {
+        PUBLISHING_FENCE.cancel();
         if ("failed".equals(currentStatus)) {
             releaseStream();
+            synchronized (LOCK) {
+                activePublishingBroadcastId = null;
+            }
         } else {
             stopPublishing();
         }
@@ -637,14 +1111,20 @@ public class PublisherForegroundService extends Service implements ConnectChecke
 
     @Override
     public void onConnectionFailed(String reason) {
+        onConnectionFailedForGeneration(reason, currentPublishingGeneration);
+    }
+
+    private void onConnectionFailedForGeneration(String reason, long generation) {
         synchronized (LOCK) {
-            if (stream != null
+            if (PUBLISHING_FENCE.isCurrent(generation)
+                    && currentPublishingGeneration == generation
+                    && stream != null
                     && stream.getStreamClient().reTry(5000, reason, null)) {
                 publishStatus("reconnecting", "Connection interrupted. Retrying.");
                 return;
             }
         }
-        failAndStop("Publishing connection failed.");
+        failAndStopForGeneration("Publishing connection failed.", generation);
     }
 
     @Override
@@ -656,17 +1136,38 @@ public class PublisherForegroundService extends Service implements ConnectChecke
 
     @Override
     public void onAuthError() {
-        failAndStop("YouTube rejected the publishing credentials.");
+        onAuthErrorForGeneration(currentPublishingGeneration);
+    }
+
+    private void onAuthErrorForGeneration(long generation) {
+        failAndStopForGeneration(
+                "YouTube rejected the publishing credentials.",
+                generation
+        );
     }
 
     @Override
     public void onAuthSuccess() {
-        publishStatus("publishing", "YouTube accepted the native publisher.");
+        publishStatus("connecting", "YouTube accepted the publisher credentials.");
     }
 
     private void failAndStop(String message) {
+        failAndStopForGeneration(message, currentPublishingGeneration);
+    }
+
+    private void failAndStopForGeneration(String message, long generation) {
+        synchronized (LOCK) {
+            if (!PUBLISHING_FENCE.isCurrent(generation)
+                    || currentPublishingGeneration != generation) {
+                return;
+            }
+            PUBLISHING_FENCE.cancel();
+        }
         publishStatus("failed", message);
         releaseStream();
+        synchronized (LOCK) {
+            activePublishingBroadcastId = null;
+        }
         stopForeground(true);
         stopSelf();
     }

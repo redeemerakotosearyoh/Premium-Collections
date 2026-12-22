@@ -5,14 +5,18 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
-import android.graphics.Matrix;
 import android.graphics.drawable.Drawable;
-import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.ResultReceiver;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.TextureView;
+import android.webkit.WebView;
 
 import androidx.core.content.ContextCompat;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -43,7 +47,10 @@ public class PremiumPublisherPlugin extends Plugin
         implements PublisherForegroundService.StatusListener,
         PublisherForegroundService.BeautyStatusListener {
 
-    private static final float PORTRAIT_PREVIEW_ASPECT_RATIO = 9f / 16f;
+    private final MainThreadDispatcher mainThreadDispatcher =
+            MainThreadDispatcher.forAndroidMainThread();
+    private final PreviewUpdateQueue previewUpdateQueue =
+            new PreviewUpdateQueue(mainThreadDispatcher);
 
     @Override
     public void load() {
@@ -53,13 +60,31 @@ public class PremiumPublisherPlugin extends Plugin
 
     private TextureView previewView;
     private ViewGroup previewParent;
+    private View previewWebView;
     private Drawable originalWebViewBackground;
     private Drawable originalParentBackground;
     private boolean previewBackgroundsCaptured;
 
     @Override
+    protected void handleOnPause() {
+        super.handleOnPause();
+        PublisherForegroundService.setPreviewActivityResumed(false);
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        PublisherForegroundService.setPreviewActivityResumed(true);
+    }
+
+    @Override
     protected void handleOnDestroy() {
-        removePreview();
+        if (!previewUpdateQueue.destroy(this::removePreviewOnUiThread)) {
+            android.util.Log.e(
+                    "PremiumPublisherPlugin",
+                    "Unable to schedule native preview cleanup on the main thread."
+            );
+        }
         PublisherForegroundService.setStatusListener(null);
         PublisherForegroundService.setBeautyStatusListener(null);
     }
@@ -67,38 +92,98 @@ public class PremiumPublisherPlugin extends Plugin
     @PluginMethod
     public void updatePreviewBounds(PluginCall call) {
         boolean visible = call.getBoolean("visible", false);
-        if (!visible) {
-            removePreview();
-            call.resolve();
-            return;
-        }
-
-        double x = call.getDouble("x", Double.NaN);
-        double y = call.getDouble("y", Double.NaN);
-        double width = call.getDouble("width", Double.NaN);
-        double height = call.getDouble("height", Double.NaN);
-        if (!Double.isFinite(x) || !Double.isFinite(y)
+        double x = visible ? call.getDouble("x", Double.NaN) : 0;
+        double y = visible ? call.getDouble("y", Double.NaN) : 0;
+        double width = visible ? call.getDouble("width", Double.NaN) : 0;
+        double height = visible ? call.getDouble("height", Double.NaN) : 0;
+        if (visible && (!Double.isFinite(x) || !Double.isFinite(y)
                 || !Double.isFinite(width) || !Double.isFinite(height)
-                || width <= 0 || height <= 0) {
+                || width <= 0 || height <= 0)) {
             call.reject("Native preview bounds are invalid.");
             return;
         }
 
-        View webView = getBridge().getWebView();
+        long generation = previewUpdateQueue.nextGeneration();
+        if (generation < 0) {
+            call.reject("The native preview is no longer available.");
+            return;
+        }
+        boolean posted = previewUpdateQueue.postLatest(
+                generation,
+                () -> {
+                    if (visible) {
+                        updatePreviewBoundsOnMainThread(
+                                call,
+                                generation,
+                                x,
+                                y,
+                                width,
+                                height
+                        );
+                    } else {
+                        removePreviewOnUiThread();
+                        call.resolve();
+                    }
+                },
+                call::resolve
+        );
+        if (!posted) {
+            call.reject("Unable to schedule the native preview update.");
+        }
+    }
+
+    private void updatePreviewBoundsOnMainThread(
+            PluginCall call,
+            long generation,
+            double x,
+            double y,
+            double width,
+            double height
+    ) {
+        mainThreadDispatcher.assertMainThread();
+        Activity activity = getActivity();
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            call.reject("The Android preview activity is no longer available.");
+            return;
+        }
+        if (!previewUpdateQueue.isCurrent(generation)) {
+            call.resolve();
+            return;
+        }
+
+        if (getBridge() == null || getBridge().getWebView() == null) {
+            call.reject("The Android web preview container is unavailable.");
+            return;
+        }
+        WebView webView = getBridge().getWebView();
+        if (!webView.isAttachedToWindow()) {
+            call.resolve();
+            return;
+        }
         if (!(webView.getParent() instanceof ViewGroup)) {
             call.reject("The Android web preview container is unavailable.");
             return;
         }
         ViewGroup parent = (ViewGroup) webView.getParent();
+        if (!parent.isAttachedToWindow()) {
+            call.resolve();
+            return;
+        }
+
         if (previewView == null || previewParent != parent) {
-            removePreview();
+            removePreviewOnUiThread();
+            if (!previewUpdateQueue.isCurrent(generation)) {
+                call.resolve();
+                return;
+            }
             previewParent = parent;
+            previewWebView = webView;
             originalWebViewBackground = webView.getBackground();
             originalParentBackground = parent.getBackground();
             previewBackgroundsCaptured = true;
             webView.setBackgroundColor(Color.TRANSPARENT);
             parent.setBackgroundColor(Color.rgb(23, 23, 23));
-            previewView = new TextureView(getContext());
+            previewView = new TextureView(activity);
             previewView.setFocusable(false);
             previewView.setClickable(false);
             int webViewIndex = parent.indexOfChild(webView);
@@ -107,14 +192,22 @@ public class PremiumPublisherPlugin extends Plugin
                     Math.max(0, webViewIndex),
                     new ViewGroup.LayoutParams(1, 1)
             );
-            PublisherForegroundService.setPreviewView(previewView);
+        }
+
+        if (!previewUpdateQueue.isCurrent(generation)) {
+            call.resolve();
+            return;
+        }
+        if (previewView == null || !previewView.isAttachedToWindow()) {
+            call.resolve();
+            return;
         }
 
         int[] webViewLocation = new int[2];
         int[] parentLocation = new int[2];
         webView.getLocationOnScreen(webViewLocation);
         parent.getLocationOnScreen(parentLocation);
-        float density = getContext().getResources().getDisplayMetrics().density;
+        float density = activity.getResources().getDisplayMetrics().density;
         int left = webViewLocation[0] - parentLocation[0]
                 + Math.round((float) x * density);
         int top = webViewLocation[1] - parentLocation[1]
@@ -125,45 +218,37 @@ public class PremiumPublisherPlugin extends Plugin
         layoutParams.width = pixelWidth;
         layoutParams.height = pixelHeight;
         previewView.setLayoutParams(layoutParams);
-        applyPortraitPreviewTransform(previewView, pixelWidth, pixelHeight);
         previewView.setX(left);
         previewView.setY(top);
         previewView.setVisibility(View.VISIBLE);
+        PublisherForegroundService.setPreviewView(previewView);
         call.resolve();
     }
 
-    private static void applyPortraitPreviewTransform(
-            TextureView view,
-            int width,
-            int height
-    ) {
-        float viewAspectRatio = (float) width / height;
-        float scaleX = 1f;
-        float scaleY = 1f;
-        if (viewAspectRatio < PORTRAIT_PREVIEW_ASPECT_RATIO) {
-            scaleX = PORTRAIT_PREVIEW_ASPECT_RATIO / viewAspectRatio;
-        } else {
-            scaleY = viewAspectRatio / PORTRAIT_PREVIEW_ASPECT_RATIO;
-        }
-        Matrix transform = new Matrix();
-        transform.setScale(scaleX, scaleY, width / 2f, height / 2f);
-        view.setTransform(transform);
-    }
+    private void removePreviewOnUiThread() {
+        mainThreadDispatcher.assertMainThread();
+        TextureView oldPreviewView = previewView;
+        ViewGroup oldPreviewParent = previewParent;
+        View oldWebView = previewWebView;
 
-    private void removePreview() {
-        if (previewView != null) {
-            PublisherForegroundService.setPreviewView(null);
-            if (previewParent != null) {
-                previewParent.removeView(previewView);
+        PublisherForegroundService.setPreviewView(null);
+        if (oldPreviewView != null && oldPreviewParent != null
+                && oldPreviewParent.isAttachedToWindow()
+                && oldPreviewView.getParent() == oldPreviewParent) {
+            oldPreviewParent.removeView(oldPreviewView);
+        }
+        if (previewBackgroundsCaptured) {
+            if (oldWebView != null && oldWebView.isAttachedToWindow()) {
+                oldWebView.setBackground(originalWebViewBackground);
             }
-            previewView = null;
+            if (oldPreviewParent != null && oldPreviewParent.isAttachedToWindow()) {
+                oldPreviewParent.setBackground(originalParentBackground);
+            }
         }
-        if (previewParent != null && previewBackgroundsCaptured) {
-            View webView = getBridge().getWebView();
-            webView.setBackground(originalWebViewBackground);
-            previewParent.setBackground(originalParentBackground);
-        }
+
+        previewView = null;
         previewParent = null;
+        previewWebView = null;
         originalWebViewBackground = null;
         originalParentBackground = null;
         previewBackgroundsCaptured = false;
@@ -275,16 +360,7 @@ public class PremiumPublisherPlugin extends Plugin
     public void startPublishing(PluginCall call) {
         String broadcastId = call.getString("broadcastId");
         String authToken = call.getString("authToken");
-        String appOrigin;
-        try {
-            appOrigin = PublisherAppOrigin.resolveConfiguredOrigin(
-                    getBridge().getServerUrl(),
-                    getBridge().getWebView().getUrl()
-            );
-        } catch (IllegalArgumentException error) {
-            call.reject(error.getMessage());
-            return;
-        }
+        String attemptId = call.getString("attemptId");
         if (broadcastId == null || broadcastId.isEmpty()
                 || authToken == null || authToken.isEmpty()) {
             call.reject("A broadcast ID and dashboard session are required.");
@@ -295,28 +371,88 @@ public class PremiumPublisherPlugin extends Plugin
             return;
         }
 
-        Intent intent = new Intent(getContext(), PublisherForegroundService.class);
+        int saturation = call.getInt("saturation", 100);
+        int clarity = call.getInt("clarity", 100);
+        int skinSmoothing = call.getInt("skinSmoothing", 0);
+        int blemishReduction = call.getInt("blemishReduction", 0);
+        if (!mainThreadDispatcher.post(() -> startPublishingOnMainThread(
+                call,
+                broadcastId,
+                authToken,
+                attemptId,
+                saturation,
+                clarity,
+                skinSmoothing,
+                blemishReduction
+        ))) {
+            call.reject("Unable to access the Android application view.");
+        }
+    }
+
+    private void startPublishingOnMainThread(
+            PluginCall call,
+            String broadcastId,
+            String authToken,
+            String attemptId,
+            int saturation,
+            int clarity,
+            int skinSmoothing,
+            int blemishReduction
+    ) {
+        mainThreadDispatcher.assertMainThread();
+        Activity activity = getActivity();
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            call.reject("The Android publishing activity is no longer available.");
+            return;
+        }
+        if (!hasPermissions()) {
+            call.reject("Camera and microphone permissions are required.");
+            return;
+        }
+        if (getBridge() == null || getBridge().getWebView() == null) {
+            call.reject("The Android application view is unavailable.");
+            return;
+        }
+
+        WebView webView = getBridge().getWebView();
+        if (!webView.isAttachedToWindow()) {
+            call.reject("The Android application view is no longer attached.");
+            return;
+        }
+        String appOrigin;
+        try {
+            appOrigin = PublisherAppOrigin.resolveConfiguredOrigin(
+                    getBridge().getServerUrl(),
+                    webView.getUrl()
+            );
+        } catch (IllegalArgumentException error) {
+            call.reject(error.getMessage());
+            return;
+        }
+
+        Intent intent = new Intent(activity, PublisherForegroundService.class);
         intent.setAction(PublisherForegroundService.ACTION_START);
         intent.putExtra(PublisherForegroundService.EXTRA_BROADCAST_ID, broadcastId);
         intent.putExtra(PublisherForegroundService.EXTRA_AUTH_TOKEN, authToken);
+        intent.putExtra(PublisherForegroundService.EXTRA_ATTEMPT_ID, attemptId);
         intent.putExtra(PublisherForegroundService.EXTRA_APP_ORIGIN, appOrigin);
         intent.putExtra(
                 PublisherForegroundService.EXTRA_SATURATION,
-                call.getInt("saturation", 100)
+                saturation
         );
         intent.putExtra(
                 PublisherForegroundService.EXTRA_CLARITY,
-                call.getInt("clarity", 100)
+                clarity
         );
         intent.putExtra(
                 PublisherForegroundService.EXTRA_SKIN_SMOOTHING,
-                call.getInt("skinSmoothing", 0)
+                skinSmoothing
         );
         intent.putExtra(
                 PublisherForegroundService.EXTRA_BLEMISH_REDUCTION,
-                call.getInt("blemishReduction", 0)
+                blemishReduction
         );
-        ContextCompat.startForegroundService(getContext(), intent);
+        ContextCompat.startForegroundService(activity, intent);
         JSObject data = new JSObject();
         data.put("status", "connecting");
         call.resolve(data);
@@ -324,10 +460,53 @@ public class PremiumPublisherPlugin extends Plugin
 
     @PluginMethod
     public void stopPublishing(PluginCall call) {
+        String expectedBroadcastId = call.getString("broadcastId");
         Intent intent = new Intent(getContext(), PublisherForegroundService.class);
         intent.setAction(PublisherForegroundService.ACTION_STOP);
-        getContext().startService(intent);
-        call.resolve();
+        if (expectedBroadcastId != null && !expectedBroadcastId.isEmpty()) {
+            intent.putExtra(
+                    PublisherForegroundService.EXTRA_BROADCAST_ID,
+                    expectedBroadcastId
+            );
+        }
+        Handler handler = new Handler(Looper.getMainLooper());
+        AtomicBoolean completed = new AtomicBoolean(false);
+        Runnable timeout = () -> {
+            if (completed.compareAndSet(false, true)) {
+                call.reject("Native publishing shutdown could not be confirmed.");
+            }
+        };
+        ResultReceiver receiver = new ResultReceiver(handler) {
+            @Override
+            protected void onReceiveResult(int resultCode, Bundle resultData) {
+                handler.removeCallbacks(timeout);
+                if (!completed.compareAndSet(false, true)) {
+                    return;
+                }
+                if (resultCode == 0) {
+                    call.resolve();
+                } else if (resultCode == 2) {
+                    call.reject(
+                            "The active publisher belongs to a newer broadcast; it was not stopped."
+                    );
+                } else {
+                    call.reject("Native camera and microphone shutdown failed.");
+                }
+            }
+        };
+        intent.putExtra(
+                PublisherForegroundService.EXTRA_STOP_RESULT_RECEIVER,
+                receiver
+        );
+        try {
+            getContext().startService(intent);
+            handler.postDelayed(timeout, 15_000);
+        } catch (RuntimeException error) {
+            handler.removeCallbacks(timeout);
+            if (completed.compareAndSet(false, true)) {
+                call.reject("Native publishing could not be stopped.", error);
+            }
+        }
     }
 
     @PluginMethod

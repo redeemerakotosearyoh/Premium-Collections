@@ -21,6 +21,8 @@ export type YouTubePublisherReadiness = {
 
 const videoIdPattern = /^[A-Za-z0-9_-]{11}$/;
 const broadcastIdPattern = /^[A-Za-z0-9_-]{11}$/;
+const attemptIdPattern =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export async function getYouTubePublisherReadiness(
   authToken: string | null,
@@ -69,7 +71,7 @@ export async function startNativeLiveBroadcast(
   appearance: StreamAppearance,
   skinBeauty: NativeSkinBeautySettings,
   onStatus: (status: NativePublishingStatus) => void,
-): Promise<{ broadcastId: string; videoId: string }> {
+): Promise<{ attemptId: string; broadcastId: string; videoId: string }> {
   if (!isNativePublisherAvailable()) {
     throw new Error("Live broadcasting requires the Premium Collections Android app.");
   }
@@ -83,6 +85,7 @@ export async function startNativeLiveBroadcast(
   }
   await nativePublisher.requestPublishingPermissions();
 
+  let attemptId = createAttemptId();
   let broadcastId: string | null = null;
   let subscription: {
     ready: Promise<void>;
@@ -96,6 +99,7 @@ export async function startNativeLiveBroadcast(
         headers: {
           Authorization: `Bearer ${authToken}`,
           "Content-Type": "application/json",
+          "X-Premium-Collections-Attempt-ID": attemptId,
         },
         body: JSON.stringify({
           title: "Premium Collections Live Shopping",
@@ -106,16 +110,20 @@ export async function startNativeLiveBroadcast(
       typeof created.broadcastId !== "string" ||
       !broadcastIdPattern.test(created.broadcastId) ||
       typeof created.videoId !== "string" ||
-      !videoIdPattern.test(created.videoId)
+      !videoIdPattern.test(created.videoId) ||
+      typeof created.attemptId !== "string" ||
+      !attemptIdPattern.test(created.attemptId)
     ) {
       throw new Error("YouTube returned an invalid broadcast identifier.");
     }
+    attemptId = created.attemptId;
     broadcastId = created.broadcastId;
 
     subscription = await watchNativePublishing(onStatus);
     await nativePublisher.startPublishing({
       broadcastId,
       authToken,
+      attemptId,
       saturation: appearance.saturation,
       clarity: appearance.clarity,
       skinSmoothing: skinBeauty.smoothing,
@@ -130,38 +138,24 @@ export async function startNativeLiveBroadcast(
         headers: {
           Authorization: `Bearer ${authToken}`,
           "Content-Type": "application/json",
+          "X-Premium-Collections-Attempt-ID": attemptId,
         },
         body: JSON.stringify({ broadcastId, status: "live" }),
       },
     );
-    return { broadcastId, videoId: created.videoId };
+    return { attemptId, broadcastId, videoId: created.videoId };
   } catch (error) {
     if (broadcastId) {
-      const cleanupErrors: string[] = [];
       try {
-        await nativePublisher.stopPublishing();
-      } catch {
-        cleanupErrors.push("Native publishing could not be stopped.");
-      }
-      try {
-        await requestJson(
-          `${appOrigin}/api/youtube/live/broadcast/end`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${authToken}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ broadcastId }),
-          },
+        await stopAndEndNativeLiveBroadcast(
+          authToken,
+          broadcastId,
+          attemptId,
         );
-      } catch {
-        cleanupErrors.push("The unused YouTube broadcast could not be closed.");
-      }
-      if (cleanupErrors.length > 0) {
+      } catch (cleanupError) {
         throw new Error(
-          `${getErrorMessage(error)} ${cleanupErrors.join(" ")}`,
-          { cause: error },
+          `${getErrorMessage(error)} Broadcast cleanup could not be confirmed: ${getErrorMessage(cleanupError)}`,
+          { cause: cleanupError },
         );
       }
     }
@@ -171,9 +165,51 @@ export async function startNativeLiveBroadcast(
   }
 }
 
-export async function stopNativePublishing(): Promise<void> {
+export async function stopNativePublishing(
+  broadcastId: string | null = null,
+): Promise<void> {
   if (!isNativePublisherAvailable()) return;
-  await nativePublisher.stopPublishing();
+  await nativePublisher.stopPublishing(
+    broadcastId ? { broadcastId } : undefined,
+  );
+}
+
+export async function stopAndEndNativeLiveBroadcast(
+  authToken: string | null,
+  broadcastId: string,
+  attemptId: string,
+): Promise<void> {
+  if (!isNativePublisherAvailable()) {
+    throw new Error("Native publishing is unavailable on this device.");
+  }
+  if (!authToken) {
+    throw new Error("Your dashboard session is missing. Sign in again.");
+  }
+  if (!broadcastIdPattern.test(broadcastId) || !attemptIdPattern.test(attemptId)) {
+    throw new Error("The broadcast cleanup identity is invalid.");
+  }
+
+  await nativePublisher.stopPublishing({ broadcastId });
+  const ended = await requestJson(
+    `${getNativeAppOrigin()}/api/youtube/live/broadcast/end`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        "Content-Type": "application/json",
+        "X-Premium-Collections-Attempt-ID": attemptId,
+      },
+      body: JSON.stringify({ broadcastId }),
+    },
+  );
+  if (
+    ended.broadcastId !== broadcastId ||
+    (ended.status !== "complete" && ended.status !== "revoked")
+  ) {
+    throw new Error(
+      "YouTube did not confirm termination of the failed broadcast attempt.",
+    );
+  }
 }
 
 async function watchNativePublishing(
@@ -347,4 +383,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "The broadcast could not start.";
+}
+
+function createAttemptId(): string {
+  const cryptography = globalThis.crypto;
+  if (typeof cryptography?.randomUUID === "function") {
+    return cryptography.randomUUID();
+  }
+  if (typeof cryptography?.getRandomValues !== "function") {
+    throw new Error("Secure attempt identification is unavailable on this device.");
+  }
+  const bytes = cryptography.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hexadecimal = [...bytes].map((byte) => byte.toString(16).padStart(2, "0"));
+  return [
+    hexadecimal.slice(0, 4).join(""),
+    hexadecimal.slice(4, 6).join(""),
+    hexadecimal.slice(6, 8).join(""),
+    hexadecimal.slice(8, 10).join(""),
+    hexadecimal.slice(10, 16).join(""),
+  ].join("-");
 }

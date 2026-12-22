@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { defineConfig, loadEnv, type Plugin, type ProxyOptions } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { normalizeTestOrigin } from "./scripts/androidTestOrigin.mjs";
 
 export default defineConfig(({ mode }) => {
   const environment = loadEnv(mode, process.cwd(), "");
@@ -13,6 +14,10 @@ export default defineConfig(({ mode }) => {
   }
   const proxyTarget =
     environment.DEV_BACKEND_URL?.trim() || "http://127.0.0.1:3001";
+  const testAppOrigin = process.env.ANDROID_TEST_APP_ORIGIN?.trim();
+  const allowedTestHost = testAppOrigin
+    ? new URL(normalizeTestOrigin(testAppOrigin)).hostname
+    : null;
   const httpsPfxPath = environment.DEV_HTTPS_PFX?.trim();
   const httpsPfxPassphrase =
     environment.DEV_HTTPS_PFX_PASSPHRASE?.trim();
@@ -68,6 +73,7 @@ export default defineConfig(({ mode }) => {
       host: "0.0.0.0",
       port: 4173,
       strictPort: true,
+      allowedHosts: allowedTestHost ? [allowedTestHost] : [],
       https,
       proxy: {
         "/api": apiProxy,

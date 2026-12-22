@@ -16,7 +16,10 @@ $sessionPoolerUser = "postgres.drqjlayhoxpmvkworyyu"
 $databaseName = "postgres"
 $sslMode = "require"
 $approvedBatch = @(
-  "20261215210000_youtube_channel_identity.sql"
+  "20261222062450_youtube_streaming_compatibility.sql"
+)
+$mustBePendingVersions = @(
+  "20261222062450"
 )
 $supplementalMigrations = @()
 $deferredMigrations = @(
@@ -54,7 +57,8 @@ $deferredMigrations = @(
   "20261209110000_active_session_youtube_verification.sql",
   "20261215120000_end_live_room_session_if_current.sql",
   "20261215130000_five_minute_push_reminders.sql",
-  "20261215140000_youtube_oauth_broadcast_metadata.sql"
+  "20261215140000_youtube_oauth_broadcast_metadata.sql",
+  "20261221211500_youtube_broadcast_attempt_id.sql"
 )
 $batch = @($approvedBatch + $supplementalMigrations)
 
@@ -612,6 +616,10 @@ $manifestDeferredFiles = @($manifest.deferredMigrations | ForEach-Object { $_.fi
 if (($manifestDeferredFiles -join "|") -ne ($deferredMigrations -join "|")) {
   throw "Approval manifest does not contain exactly the explicitly deferred migrations."
 }
+$batchExcludedFiles = @($batchConfiguration.excludedFromBatch)
+if (@($batchExcludedFiles | Where-Object { $manifestDeferredFiles -notcontains $_ }).Count -gt 0) {
+  throw "Production batch exclusions must also be explicitly deferred in the approval manifest."
+}
 if (@($manifestCandidateFiles | Where-Object { $manifestDeferredFiles -notcontains $_ }).Count -gt 0) {
   throw "Every unapproved candidate migration must also be explicitly deferred."
 }
@@ -716,6 +724,7 @@ $report = [ordered]@{
   remotePendingVersions = @()
   remoteOnlyVersions = @()
   approvedBatch = $approvedBatch
+  mustBePendingVersions = $mustBePendingVersions
   supplementalRequiredMigrations = $supplementalMigrations
   deferredMigrations = $deferredMigrations
   selectedMigrationFiles = @()
@@ -755,6 +764,9 @@ $localVersions = @(
 $approvedVersions = @(
   $approvedBatch | ForEach-Object { $_.Substring(0, 14) } | Sort-Object
 )
+if (@($mustBePendingVersions | Where-Object { $approvedVersions -notcontains $_ }).Count -gt 0) {
+  throw "Every version required to remain pending must be in the approved migration batch."
+}
 $supplementalVersions = @(
   $supplementalMigrations | ForEach-Object { $_.Substring(0, 14) } | Sort-Object
 )
@@ -879,6 +891,7 @@ try {
     $expectedPendingVersions = @($remotePending)
     $unexpectedPending = @()
     $expectedNotPending = @()
+    $requiredPendingNotPending = @()
     $deferredPending = @()
     $deferredNotPending = @()
     $satisfiedSupplementalVersions = @()
@@ -925,6 +938,9 @@ try {
     $expectedNotPending = @(
       $expectedPendingVersions | Where-Object { $remotePending -notcontains $_ }
     )
+    $requiredPendingNotPending = @(
+      $mustBePendingVersions | Where-Object { $remotePending -notcontains $_ }
+    )
   }
   $report.remoteAppliedVersions = $remoteVersions
   $report.remotePendingVersions = $remotePending
@@ -932,6 +948,7 @@ try {
   $report.migrationHistoryDiscrepancies = [ordered]@{
     unexpectedLocalPending = $unexpectedPending
     expectedButNotPending = $expectedNotPending
+    requiredApprovedVersionsNotPending = $requiredPendingNotPending
     explicitlyDeferredPending = $deferredPending
     deferredButNotPending = $deferredNotPending
     remoteVersionsMissingLocally = $remoteOnly
@@ -1095,7 +1112,10 @@ try {
   Save-PreflightReport
 
   $script:currentExecutionStage = "remote_migration_scope_verification"
-  if ($unexpectedPending.Count -gt 0 -or $expectedNotPending.Count -gt 0 -or $remoteOnly.Count -gt 0) {
+  if ($unexpectedPending.Count -gt 0 -or
+      $expectedNotPending.Count -gt 0 -or
+      $requiredPendingNotPending.Count -gt 0 -or
+      $remoteOnly.Count -gt 0) {
     throw "Remote migration history does not match the exact approved and explicitly deferred migration scope. See $reportPath. Isolated dry run stopped."
   }
 

@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  readFileSync,
   readdirSync,
   statSync,
 } from "node:fs";
@@ -24,6 +25,8 @@ if (mode !== "debug" && mode !== "release") {
 
 const environment = { ...process.env };
 environment.CAPACITOR_SERVER_URL = productionOrigin;
+environment.VITE_API_BASE_URL = productionOrigin;
+delete environment.ANDROID_TEST_APP_ORIGIN;
 environment.JAVA_HOME = resolveJavaHome(environment.JAVA_HOME);
 environment.PATH = `${join(environment.JAVA_HOME, "bin")}${delimiter}${environment.PATH ?? ""}`;
 environment.ANDROID_HOME = resolveAndroidSdk(
@@ -56,16 +59,19 @@ if (mode === "release") {
   }
 }
 
+await assertProductionBackendReady();
 run("Build the React application", process.execPath, [
   process.env.npm_execpath,
   "run",
   "build",
 ]);
+verifyBuiltProductionApiOrigin();
 run("Sync the Android app to the production Render origin", process.execPath, [
   join(projectRoot, "node_modules", "@capacitor", "cli", "bin", "capacitor"),
   "sync",
   "android",
 ]);
+verifySyncedProductionConfiguration();
 
 const gradleTasks =
   mode === "release"
@@ -103,6 +109,91 @@ if (mode === "debug") {
 } else {
   console.log("Signed release APK: android/app/build/outputs/apk/release/app-release.apk");
   console.log("Signed release bundle: android/app/build/outputs/bundle/release/app-release.aab");
+}
+
+async function assertProductionBackendReady() {
+  for (const [path, expectedStatus] of [
+    ["/api/health/live", "alive"],
+    ["/api/health/ready", "ready"],
+  ]) {
+    const url = `${productionOrigin}${path}`;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 90_000);
+    try {
+      const response = await fetch(url, {
+        method: "GET",
+        cache: "no-store",
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      if (
+        response.status !== 200 ||
+        response.redirected ||
+        (response.url && new URL(response.url).origin !== productionOrigin)
+      ) {
+        fail(`Production health check failed at ${url} (HTTP ${response.status}).`);
+      }
+      const payload = await response.json();
+      if (payload?.status !== expectedStatus) {
+        fail(`Production health check at ${url} returned an unexpected response.`);
+      }
+      console.log(`Verified ${url}: ${expectedStatus}.`);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+}
+
+function verifyBuiltProductionApiOrigin() {
+  const assetsPath = join(projectRoot, "dist", "assets");
+  if (!existsSync(assetsPath)) {
+    fail("The frontend build did not create its assets directory.");
+  }
+  const javascriptFiles = readdirSync(assetsPath).filter((name) =>
+    name.endsWith(".js"),
+  );
+  if (javascriptFiles.length === 0) {
+    fail("The frontend build did not create JavaScript application assets.");
+  }
+
+  const javascript = javascriptFiles
+    .map((name) => readFileSync(join(assetsPath, name), "utf8"))
+    .join("\n");
+  if (!javascript.includes(productionOrigin)) {
+    fail("The frontend bundle does not contain the explicit production API origin.");
+  }
+  if (javascript.includes(".trycloudflare.com")) {
+    fail("The frontend bundle still contains a temporary Cloudflare test origin.");
+  }
+  console.log(`Verified frontend API origin: ${productionOrigin}.`);
+}
+
+function verifySyncedProductionConfiguration() {
+  const configPath = join(
+    androidRoot,
+    "app",
+    "src",
+    "main",
+    "assets",
+    "capacitor.config.json",
+  );
+  if (!existsSync(configPath)) {
+    fail("Capacitor sync did not create its Android configuration.");
+  }
+
+  let config;
+  try {
+    config = JSON.parse(readFileSync(configPath, "utf8"));
+  } catch {
+    fail("Capacitor sync produced an invalid Android configuration.");
+  }
+  if (
+    config?.appId !== "gh.premiumcollections.live" ||
+    config?.server?.url !== productionOrigin ||
+    config?.server?.androidScheme !== "https"
+  ) {
+    fail("Capacitor sync did not configure the expected production app origin.");
+  }
 }
 
 function run(label, command, args, cwd = projectRoot) {

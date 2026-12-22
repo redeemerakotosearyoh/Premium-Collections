@@ -16,12 +16,52 @@ npm run android:build:production
 ```
 
 This runs the frontend build, syncs Capacitor with the production HTTPS origin,
-and invokes the Android Gradle wrapper. It requires Node.js, npm, JDK 21, and an
+sets both the frontend API base URL and Capacitor app origin explicitly to
+`https://premium-collections.onrender.com`, and invokes the Android Gradle
+wrapper. Before building, it checks the production liveness and readiness
+endpoints using read-only GET requests. It requires Node.js, npm, JDK 21, and an
 Android SDK with the configured compile SDK installed. The build script detects
 the standard Android SDK location; for a custom location, set `ANDROID_HOME`.
 The APK is written to:
 
 `android/app/build/outputs/apk/debug/app-debug.apk`
+
+Before deploying backend changes that use durable broadcast-attempt fencing,
+apply the approved, checksum-verified compatibility migration
+`supabase/migrations/20261222062450_youtube_streaming_compatibility.sql` through
+the gated production runner. It adds the nullable UUID `attempt_id` column the
+backend requires. The standalone
+`supabase/migrations/20261221211500_youtube_broadcast_attempt_id.sql` remains
+deferred and must not be applied or marked as applied. Do not deploy the
+backend ahead of the compatibility migration.
+
+## Build an integration-test debug APK
+
+Use this separate pipeline to point the Android app and its API requests at a
+dedicated HTTPS origin that serves the integration frontend and routes `/api`
+to the integration backend. The backend must be reachable before the build;
+the pipeline checks `/api/health/live`. A trusted HTTPS tunnel to an isolated
+local integration instance is suitable. Do not use the production Render
+origin or production data.
+
+Set the origin explicitly in PowerShell and run:
+
+```powershell
+$env:ANDROID_TEST_APP_ORIGIN = "https://your-dedicated-test-origin.example"
+npm run android:build:test
+```
+
+This command runs the frontend build, Capacitor Android sync, Android unit
+tests, and `assembleDebug`. It sets both `CAPACITOR_SERVER_URL` and
+`VITE_API_BASE_URL` to that exact origin, then inspects the APK to confirm the
+package ID, Capacitor server configuration, web entry point, JavaScript,
+stylesheets, referenced assets, and embedded API origin. It fails rather than
+defaulting to Render or a localhost backend. The test APK is written to the
+same debug output path; running the production and test commands replaces that
+file with a build for the respective explicit target.
+
+The integration-test command rejects the production Render host; use the
+production-connected debug build above when testing with production accounts.
 
 The Gradle wrapper is inside `android`, not the repository root. To run Gradle
 directly, use:

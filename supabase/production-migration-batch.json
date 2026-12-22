@@ -1,13 +1,25 @@
 {
-  "batchId": "premium-collections-youtube-oauth-20261215",
+  "batchId": "premium-collections-youtube-streaming-compatibility-20261222",
   "projectRef": "drqjlayhoxpmvkworyyu",
   "environment": "production",
   "status": "authorized-pending-preflight-safety-gates",
   "migrations": [
-    "20261215210000_youtube_channel_identity.sql"
+    "20261222062450_youtube_streaming_compatibility.sql"
   ],
   "candidateMigrations": [],
-  "excludedFromBatch": [],
+  "excludedFromBatch": [
+    "20261202090000_youtube_upcoming_broadcasts.sql",
+    "20261202140000_live_room_viewer_moderation_identity.sql",
+    "20261202150000_live_share_events.sql",
+    "20261203010000_live_reaction_rose_rpc.sql",
+    "20261204010000_shared_live_pause_control.sql",
+    "20261207100000_remove_live_session_pause_state.sql",
+    "20261207120000_push_notification_lifecycle_baseline.sql",
+    "20261208140000_page_live_messages_rpc.sql",
+    "20261208150000_database_control_centre.sql",
+    "20261209110000_active_session_youtube_verification.sql",
+    "20261221211500_youtube_broadcast_attempt_id.sql"
+  ],
   "supplementalRequiredMigrations": [],
-  "authorization": "The project owner explicitly approved only 20261215210000_youtube_channel_identity.sql at SHA-256 C63254C0B16146BF0E8E743738D137D2BF559DF741DBE8B8AE0F9BF16A40B84A, conditional on verified project identity, backup and restore checks, migration history, dependencies, production schema verification, and an exact isolated dry-run. Migration 20261215140000 is already recorded as applied and is excluded from this run. No other migration is authorized."
+  "authorization": "The project owner authorizes only 20261222062450_youtube_streaming_compatibility.sql at SHA-256 06370FA5B2C1A905F7A974CE9F69A02EBFFB85C837282BB931102D06ECCF95FA to proceed through the existing safety gates. Production application still requires independent production-project confirmation, fresh matching migration history, verified backup and restore, an exact isolated dry-run, and separate explicit approval immediately before application. The 10 older pending migrations and 20261221211500_youtube_broadcast_attempt_id.sql are explicitly excluded. The latter is deferred because this candidate adds nullable UUID attempt_id and production already has service_role CRUD. 20261215210000 and 20261210140000 are already recorded as applied; neither may be reapplied. No other migration is authorized."
 }

@@ -67,9 +67,11 @@ import {
 import {
   getYouTubePublisherReadiness,
   startNativeLiveBroadcast,
+  stopAndEndNativeLiveBroadcast,
   stopNativePublishing,
   type YouTubePublisherReadiness,
 } from "../../live/nativeLiveBroadcast";
+import { waitForYouTubeBroadcastLive } from "../../live/youtubeBroadcastActivation.js";
 
 type LiveStudioWorkspaceProps = {
   onLogout: () => void;
@@ -137,6 +139,7 @@ export function LiveStudioWorkspace({
     error: backendError,
     markEnded,
     updateConnection,
+    verifyConnection,
   } = useSharedYouTubeConnection();
   const liveSession = useSharedLiveSession();
   const videoId = connection?.videoId ?? null;
@@ -251,42 +254,50 @@ export function LiveStudioWorkspace({
             setPublisherStatus,
           );
           try {
-            const updated = await updateConnection(
-              `https://youtu.be/${broadcast.videoId}`,
-              token,
+            let firstVerification = true;
+            const updated = await waitForYouTubeBroadcastLive(
+              () => {
+                if (firstVerification) {
+                  firstVerification = false;
+                  return updateConnection(
+                    `https://youtu.be/${broadcast.videoId}`,
+                    token,
+                  );
+                }
+                return verifyConnection(token);
+              },
+              broadcast.videoId,
             );
             if (updated.verification.status !== "live") {
               throw new Error(
-                "YouTube has not confirmed the new broadcast is live yet.",
+                updated.verification.status === "ended"
+                  ? "YouTube reports that the new broadcast has already ended."
+                  : updated.verification.status === "unavailable"
+                    ? "YouTube could not verify that the new broadcast is available to viewers."
+                    : "YouTube did not confirm the new broadcast as live within 60 seconds.",
               );
             }
-            await liveSession.startSession(token);
+            try {
+              await liveSession.startSession(token);
+            } catch (startError) {
+              try {
+                await liveSession.startSession(token);
+              } catch {
+                throw startError;
+              }
+            }
           } catch (error) {
             let cleanupFailure: string | null = null;
             try {
-              await stopNativePublishing();
-              const origin = window.location.origin;
-              const response = await fetch(
-                `${origin}/api/youtube/live/broadcast/end`,
-                {
-                  method: "POST",
-                  headers: {
-                    Authorization: `Bearer ${token}`,
-                    "Content-Type": "application/json",
-                  },
-                  body: JSON.stringify({
-                    broadcastId: broadcast.broadcastId,
-                  }),
-                },
+              await stopAndEndNativeLiveBroadcast(
+                token,
+                broadcast.broadcastId,
+                broadcast.attemptId,
               );
-              if (!response.ok) {
-                cleanupFailure =
-                  "The unused YouTube broadcast could not be closed.";
-              }
             } catch (cleanupError) {
               cleanupFailure = normalizeUserFacingError(
                 cleanupError,
-                "Publishing cleanup failed.",
+                "The failed YouTube broadcast could not be safely ended.",
               );
             }
             if (cleanupFailure) {
@@ -305,7 +316,7 @@ export function LiveStudioWorkspace({
         }
       } else {
         if (isNativePublisherAvailable()) {
-          await stopNativePublishing();
+          await stopNativePublishing(liveSession.session.videoId);
         }
         const ended = await liveSession.endSession(
           getDemoSessionToken(),

@@ -464,7 +464,7 @@ export function createApp({
       response.set("Access-Control-Allow-Credentials", "true");
       response.set(
         "Access-Control-Allow-Headers",
-        "Authorization, Content-Type",
+        "Authorization, Content-Type, X-Premium-Collections-Attempt-ID",
       );
       response.set(
         "Access-Control-Allow-Methods",
@@ -1294,6 +1294,8 @@ export function createApp({
   );
 
   app.post("/api/live-room/session/end", async (request, response) => {
+    const attemptId =
+      validateUuid(request.get("X-Premium-Collections-Attempt-ID")) ?? null;
     const claims = getDashboardClaims(request, signingSecret);
     if (!claims) {
       response.status(401).json({ error: "Dashboard authentication is required." });
@@ -1315,6 +1317,62 @@ export function createApp({
       expectedBusinessUsername,
       developerUsername,
     );
+    const currentSession = await getLiveRoomStore().getLiveSession();
+    if (currentSession.sessionId !== expectedSessionId) {
+      response.status(409).json({
+        error:
+          "The Premium Collections session changed before it could be ended. Refresh and try again.",
+        session: await getCustomerFacingLiveSession(currentSession),
+        changed: false,
+      });
+      return;
+    }
+
+    let youtubeBroadcastEnd = null;
+    if (currentSession.status === "live" && currentSession.videoId) {
+      try {
+        const service = getYouTubeLiveService();
+        if ((await service.getStatus()).configured) {
+          const currentBroadcast = await service.getCurrentBroadcast();
+          if (currentBroadcast?.broadcastId === currentSession.videoId) {
+            youtubeBroadcastEnd =
+              await service.endBroadcast(
+                currentSession.videoId,
+                currentBroadcast.attemptId ?? attemptId,
+              );
+          } else {
+            response.status(409).json({
+              error:
+                "The active YouTube broadcast could not be matched to this session. No broadcast or session state was changed.",
+              session: await getCustomerFacingLiveSession(currentSession),
+              changed: false,
+              youtubeBroadcastEnd: { status: "preserved" },
+            });
+            return;
+          }
+        } else {
+          youtubeBroadcastEnd = { status: "not-managed" };
+        }
+      } catch (error) {
+        console.error(
+          "The YouTube broadcast could not be confirmed ended; its cleanup remains pending.",
+          error instanceof Error ? error.name : "UnknownError",
+        );
+        response.status(502).json({
+          error:
+            "YouTube could not confirm that the broadcast ended. The session remains active; retry the confirmed end action.",
+          session: await getCustomerFacingLiveSession(currentSession),
+          changed: false,
+          youtubeBroadcastEnd: {
+            status: "failed",
+            error:
+              "YouTube could not confirm broadcast termination. The cleanup is saved for a safe retry.",
+          },
+        });
+        return;
+      }
+    }
+
     const result = await runLiveStateMutation(() =>
       getLiveRoomStore().setLiveSession(
         false,
@@ -1381,36 +1439,11 @@ export function createApp({
         );
       }
     }
-    let youtubeBroadcastEnd = null;
-    if (result.changed) {
-      try {
-        const youtubeStatus = await getYouTubeLiveService().getStatus();
-        if (youtubeStatus.broadcast?.broadcastId) {
-          youtubeBroadcastEnd =
-            await getYouTubeLiveService().endBroadcast(
-              youtubeStatus.broadcast.broadcastId,
-            );
-        }
-      } catch (error) {
-        console.error(
-          "The Premium Collections session ended, but YouTube broadcast ending failed.",
-          error instanceof Error ? error.name : "UnknownError",
-        );
-        youtubeBroadcastEnd = {
-          status: "failed",
-          error: "YouTube broadcast could not be ended. End it in YouTube Studio.",
-        };
-      }
-    }
-    if (youtubeBroadcastEnd?.error) {
-      response.status(207).json({
-        session: customerSession,
-        changed: result.changed,
-        youtubeBroadcastEnd,
-      });
-      return;
-    }
-    response.json({ session: customerSession, changed: result.changed });
+    response.json({
+      session: customerSession,
+      changed: result.changed,
+      ...(youtubeBroadcastEnd ? { youtubeBroadcastEnd } : {}),
+    });
   });
 
   app.get("/api/youtube/live/publisher-readiness", async (request, response) => {
@@ -1694,6 +1727,10 @@ export function createApp({
   });
 
   app.post("/api/youtube/live/broadcast", async (request, response) => {
+    const attemptId =
+      validateUuid(request.get("X-Premium-Collections-Attempt-ID")) ??
+      randomUUID();
+    response.set("X-Premium-Collections-Attempt-ID", attemptId);
     const claims = getDashboardClaims(request, signingSecret);
     if (!claims) {
       response.status(401).json({ error: "Dashboard authentication is required." });
@@ -1714,16 +1751,73 @@ export function createApp({
         getYouTubeLiveService().createBroadcast({
           title,
           scheduledStartTime: new Date().toISOString(),
+          attemptId,
         }),
       );
+      console.info(JSON.stringify({
+        event: "youtube_broadcast_request_succeeded",
+        attemptId,
+        broadcastId: broadcast.broadcastId,
+        status: broadcast.status,
+        reused: broadcast.reused === true,
+        sessionId: null,
+      }));
       response.json(broadcast);
     } catch (error) {
-      console.error(
-        "YouTube broadcast could not be created.",
-        error instanceof Error ? error.name : "UnknownError",
-      );
+      const activeBroadcastConflict =
+        error instanceof YouTubeOAuthError &&
+        error.code === "broadcast_already_active";
+      const hasYouTubeDiagnostics =
+        error instanceof YouTubeLiveApiError ||
+        error instanceof YouTubeOAuthError;
+      console.error(JSON.stringify({
+        event: "youtube_broadcast_request_failed",
+        attemptId,
+        sessionId: null,
+        errorCode:
+          error instanceof YouTubeLiveApiError
+            ? error.reason
+            : error?.code ?? "broadcast_creation_failed",
+        operation:
+          hasYouTubeDiagnostics
+            ? error.operation
+            : null,
+        httpStatus:
+          hasYouTubeDiagnostics && error.status != null
+            ? error.status
+            : activeBroadcastConflict
+              ? 409
+              : null,
+        reason:
+          error instanceof YouTubeLiveApiError
+            ? error.reason
+            : error instanceof YouTubeOAuthError
+              ? error.providerReason
+              : null,
+        providerMessage:
+          hasYouTubeDiagnostics
+            ? error.providerMessage
+            : null,
+        diagnosticMessage:
+          hasYouTubeDiagnostics
+            ? error.diagnosticMessage
+            : null,
+        causeName:
+          hasYouTubeDiagnostics
+            ? error.causeName
+            : null,
+        causeMessage:
+          hasYouTubeDiagnostics
+            ? error.causeMessage
+            : null,
+        broadcastId:
+          error instanceof YouTubeLiveApiError
+            ? error.broadcastId
+            : null,
+      }));
       const statusCode =
-        error instanceof YouTubeLiveApiError && error.status === 409
+        (error instanceof YouTubeLiveApiError && error.status === 409) ||
+        activeBroadcastConflict
           ? 409
           : 502;
       response.status(statusCode).json({
@@ -1731,11 +1825,34 @@ export function createApp({
           error instanceof Error
             ? error.message
             : "YouTube broadcast creation failed.",
+        errorCode:
+          error instanceof YouTubeLiveApiError
+            ? error.reason
+            : error?.code ?? "broadcast_creation_failed",
+        operation:
+          error instanceof YouTubeLiveApiError
+            ? error.operation
+            : null,
+        httpStatus:
+          error instanceof YouTubeLiveApiError
+            ? error.status
+            : activeBroadcastConflict
+              ? 409
+              : null,
+        broadcastId:
+          error instanceof YouTubeLiveApiError
+            ? error.broadcastId
+            : null,
+        attemptId,
       });
     }
   });
 
   app.post("/api/youtube/live/broadcast/transition", async (request, response) => {
+    const attemptId =
+      validateUuid(request.get("X-Premium-Collections-Attempt-ID")) ??
+      randomUUID();
+    response.set("X-Premium-Collections-Attempt-ID", attemptId);
     const claims = getDashboardClaims(request, signingSecret);
     if (!claims) {
       response.status(401).json({ error: "Dashboard authentication is required." });
@@ -1757,12 +1874,40 @@ export function createApp({
       return;
     }
     try {
-      response.json(
-        await runLiveStateMutation(() =>
-          getYouTubeLiveService().transitionBroadcast(broadcastId, status),
-        ),
+      const transition = await runLiveStateMutation(() =>
+        getYouTubeLiveService().transitionBroadcast(broadcastId, status, attemptId),
       );
+      console.info(JSON.stringify({
+        event: "youtube_broadcast_transition_succeeded",
+        attemptId,
+        broadcastId,
+        requestedStatus: status,
+        actualStatus: transition.status,
+      }));
+      response.json(transition);
     } catch (error) {
+      console.error(JSON.stringify({
+        event: "youtube_broadcast_transition_failed",
+        attemptId,
+        broadcastId,
+        requestedStatus: status,
+        errorCode:
+          error instanceof YouTubeLiveApiError
+            ? error.reason
+            : error?.code ?? "broadcast_transition_failed",
+        operation:
+          error instanceof YouTubeLiveApiError
+            ? error.operation
+            : null,
+        httpStatus:
+          error instanceof YouTubeLiveApiError
+            ? error.status
+            : null,
+        providerMessage:
+          error instanceof YouTubeLiveApiError
+            ? error.providerMessage
+            : null,
+      }));
       const statusCode =
         error instanceof YouTubeLiveApiError && error.status
           ? error.status
@@ -1772,6 +1917,11 @@ export function createApp({
           error instanceof Error
             ? error.message
             : "YouTube broadcast transition failed.",
+        errorCode:
+          error instanceof YouTubeLiveApiError
+            ? error.reason
+            : error?.code ?? "broadcast_transition_failed",
+        attemptId,
       });
     }
   });
@@ -1809,12 +1959,37 @@ export function createApp({
       response.status(400).json({ error: "A broadcast ID is required." });
       return;
     }
+    const attemptId =
+      validateUuid(request.get("X-Premium-Collections-Attempt-ID")) ?? null;
+    if (!attemptId) {
+      response.status(400).json({
+        error: "A valid publisher attempt ID is required.",
+      });
+      return;
+    }
     try {
+      response.set("X-Premium-Collections-Attempt-ID", attemptId);
       response.set("Cache-Control", "no-store");
-      response.json(
-        await getYouTubeLiveService().getPublisherConfig(broadcastId),
+      const config = await getYouTubeLiveService().getPublisherConfig(
+        broadcastId,
+        attemptId,
       );
+      console.info(JSON.stringify({
+        event: "youtube_publisher_config_ready",
+        attemptId,
+        broadcastId,
+      }));
+      response.json(config);
     } catch (error) {
+      console.error(JSON.stringify({
+        event: "youtube_publisher_config_failed",
+        attemptId,
+        broadcastId,
+        errorCode:
+          error instanceof YouTubeLiveApiError
+            ? error.reason
+            : error?.code ?? "publisher_config_unavailable",
+      }));
       response.status(404).json({
         error:
           error instanceof Error
@@ -1838,14 +2013,18 @@ export function createApp({
     const broadcastId = typeof request.body?.broadcastId === "string"
       ? request.body.broadcastId
       : null;
-    if (!broadcastId) {
-      response.status(400).json({ error: "A broadcast ID is required." });
+    const attemptId =
+      validateUuid(request.get("X-Premium-Collections-Attempt-ID")) ?? null;
+    if (!broadcastId || !attemptId) {
+      response.status(400).json({
+        error: "A broadcast ID and valid publisher attempt ID are required.",
+      });
       return;
     }
     try {
       response.json(
         await runLiveStateMutation(() =>
-          getYouTubeLiveService().endBroadcast(broadcastId),
+          getYouTubeLiveService().endBroadcast(broadcastId, attemptId),
         ),
       );
     } catch (error) {

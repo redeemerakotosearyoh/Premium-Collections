@@ -1,13 +1,13 @@
 {
   "manifestVersion": 1,
-  "batchId": "premium-collections-youtube-oauth-20261215",
+  "batchId": "premium-collections-youtube-streaming-compatibility-20261222",
   "projectRef": "drqjlayhoxpmvkworyyu",
   "environment": "production",
   "status": "production-authorized-pending-safety-gates",
   "migrations": [
     {
-      "file": "20261215210000_youtube_channel_identity.sql",
-      "sha256": "c63254c0b16146bf0e8e743738d137d2bf559df741dbe8b8ae0f9bf16a40b84a"
+      "file": "20261222062450_youtube_streaming_compatibility.sql",
+      "sha256": "06370fa5b2c1a905f7a974ce9f69a02ebffb85c837282bb931102d06eccf95fa"
     }
   ],
   "supplementalMigrations": [],
@@ -21,33 +21,34 @@
     {"file":"20261130231000_purchase_claim_sizes_and_colours.sql","reason":"Deferred from the three-migration production batch."},
     {"file":"20261201000000_live_session_text_and_viewer_moderation.sql","reason":"Deferred from the three-migration production batch."},
     {"file":"20261201090000_youtube_data_api_verification.sql","reason":"Deferred from the three-migration production batch."},
-    {"file":"20261202090000_youtube_upcoming_broadcasts.sql","reason":"Deferred from the three-migration production batch."},
+    {"file":"20261202090000_youtube_upcoming_broadcasts.sql","reason":"Pending on the verified production baseline; explicitly deferred from this single-migration batch. Do not apply or repair its migration history."},
     {"file":"20261202120000_live_presence_follows_and_roses.sql","reason":"Deferred from the three-migration production batch."},
     {"file":"20261202130000_live_room_viewer_ranking.sql","reason":"Deferred from the three-migration production batch."},
-    {"file":"20261202140000_live_room_viewer_moderation_identity.sql","reason":"Deferred from the three-migration production batch."},
-    {"file":"20261202150000_live_share_events.sql","reason":"Deferred from the three-migration production batch."},
+    {"file":"20261202140000_live_room_viewer_moderation_identity.sql","reason":"Pending on the verified production baseline; explicitly deferred from this single-migration batch. Do not apply or repair its migration history."},
+    {"file":"20261202150000_live_share_events.sql","reason":"Pending on the verified production baseline; explicitly deferred from this single-migration batch. Do not apply or repair its migration history."},
     {"file":"20261202160000_live_session_pinned_text_position.sql","reason":"Deferred from the three-migration production batch."},
-    {"file":"20261203010000_live_reaction_rose_rpc.sql","reason":"Deferred from the three-migration production batch."},
-    {"file":"20261204010000_shared_live_pause_control.sql","reason":"Deferred from the three-migration production batch."},
+    {"file":"20261203010000_live_reaction_rose_rpc.sql","reason":"Pending on the verified production baseline; explicitly deferred from this single-migration batch. Do not apply or repair its migration history."},
+    {"file":"20261204010000_shared_live_pause_control.sql","reason":"Pending on the verified production baseline; explicitly deferred from this single-migration batch. Do not apply or repair its migration history."},
     {"file":"20261204020000_live_overlay_size_positions_and_timed_mutes.sql","reason":"Deferred from the three-migration production batch."},
     {"file":"20261206090000_durable_youtube_readiness.sql","reason":"Deferred from the three-migration production batch."},
     {"file":"20261207090000_youtube_readiness_session_epoch.sql","reason":"Deferred from the three-migration production batch."},
-    {"file":"20261207100000_remove_live_session_pause_state.sql","reason":"Deferred from the three-migration production batch."},
-    {"file":"20261207120000_push_notification_lifecycle_baseline.sql","reason":"Deferred from the three-migration production batch."},
+    {"file":"20261207100000_remove_live_session_pause_state.sql","reason":"Pending on the verified production baseline; explicitly deferred from this single-migration batch. Do not apply or repair its migration history."},
+    {"file":"20261207120000_push_notification_lifecycle_baseline.sql","reason":"Pending on the verified production baseline; explicitly deferred from this single-migration batch. Do not apply or repair its migration history."},
     {"file":"20261207130000_cancel_ended_live_session_push.sql","reason":"Deferred from the three-migration production batch."},
     {"file":"20261208090000_live_room_viewer_aggregates.sql","reason":"Deferred from the three-migration production batch."},
     {"file":"20261208100000_live_message_idempotency.sql","reason":"Deferred from the three-migration production batch."},
     {"file":"20261208110000_harden_security_definer_routines.sql","reason":"Deferred from the three-migration production batch."},
     {"file":"20261208120000_live_room_dashboard_viewer_presence.sql","reason":"Deferred from the three-migration production batch."},
     {"file":"20261208130000_live_room_viewer_like_leaderboard.sql","reason":"Deferred from the three-migration production batch."},
-    {"file":"20261208140000_page_live_messages_rpc.sql","reason":"Deferred from the three-migration production batch."},
-    {"file":"20261208150000_database_control_centre.sql","reason":"Deferred from the three-migration production batch."},
+    {"file":"20261208140000_page_live_messages_rpc.sql","reason":"Pending on the verified production baseline; explicitly deferred from this single-migration batch. Do not apply or repair its migration history."},
+    {"file":"20261208150000_database_control_centre.sql","reason":"Pending on the verified production baseline; explicitly deferred from this single-migration batch. Do not apply or repair its migration history."},
     {"file":"20261208160000_push_notification_reminders.sql","reason":"Deferred from the three-migration production batch."},
     {"file":"20261208170000_clear_comments_on_session_end.sql","reason":"Deferred from the three-migration production batch."},
-    {"file":"20261209110000_active_session_youtube_verification.sql","reason":"Deferred from the single-migration production batch."},
+    {"file":"20261209110000_active_session_youtube_verification.sql","reason":"Pending on the verified production baseline; explicitly deferred from this single-migration batch. Do not apply or repair its migration history."},
     {"file":"20261215120000_end_live_room_session_if_current.sql","reason":"Previously approved but excluded from the current single-migration approval."},
     {"file":"20261215130000_five_minute_push_reminders.sql","reason":"Previously approved but excluded from the current single-migration approval."},
-    {"file":"20261215140000_youtube_oauth_broadcast_metadata.sql","reason":"Already recorded as applied remotely; do not reapply this migration version."}
+    {"file":"20261215140000_youtube_oauth_broadcast_metadata.sql","reason":"Already recorded as applied remotely; do not reapply this migration version."},
+    {"file":"20261221211500_youtube_broadcast_attempt_id.sql","reason":"Explicitly deferred: the approved compatibility migration independently adds the nullable UUID attempt_id column, and production already has the required service_role CRUD privileges. Its standalone grants are redundant for the verified production schema. Do not apply or repair this migration history."}
   ],
   "checksumApprovalHistory": [
     {
@@ -88,7 +89,7 @@
       "approvedAtUtc": "2026-12-15T20:57:26Z",
       "approvedBy": "Project owner",
       "status": "approved",
-      "scope": "Approved for this exact migration only after fresh safety gates. No other migration is authorized for this run."
+      "scope": "Historical approval only; verified applied remotely and intentionally excluded from the current batch. Do not reapply this migration version."
     },
     {
       "file": "20261215210000_youtube_channel_identity.sql",

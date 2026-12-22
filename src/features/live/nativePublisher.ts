@@ -36,12 +36,13 @@ type NativePublisherPlugin = {
   startPublishing(options: {
     broadcastId: string;
     authToken: string;
+    attemptId: string;
     saturation: number;
     clarity: number;
     skinSmoothing: number;
     blemishReduction: number;
   }): Promise<NativePublishingStatus>;
-  stopPublishing(): Promise<void>;
+  stopPublishing(options?: { broadcastId?: string }): Promise<void>;
   switchCamera(): Promise<void>;
   updateAppearance(options: {
     saturation: number;

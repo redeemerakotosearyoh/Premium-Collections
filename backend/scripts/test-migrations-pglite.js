@@ -30,6 +30,7 @@ const readinessEpochUpgradeAssertions = [];
 const pushReminderRegressionTests = [];
 const endedCommentRegressionTests = [];
 const conditionalEndRegressionTests = [];
+const youtubeCompatibilityRegressionTests = [];
 
 for (const name of names) {
   const sql = await readFile(resolve(migrationDirectory, name), "utf8");
@@ -657,6 +658,287 @@ if (failures.length > 0) {
   await db.close();
   process.exit(1);
 }
+
+if (failures.length === 0) {
+  try {
+    const compatibilityName =
+      "20261222062450_youtube_streaming_compatibility.sql";
+    const oldReadinessName =
+      "20261207090000_youtube_readiness_session_epoch.sql";
+    const compatibilitySql = await readFile(
+      resolve(migrationDirectory, compatibilityName),
+      "utf8",
+    );
+    const oldReadinessSql = await readFile(
+      resolve(migrationDirectory, oldReadinessName),
+      "utf8",
+    );
+    const extractFunctionDdl = (source, name) => {
+      const start = source.search(
+        new RegExp(
+          `create\\s+or\\s+replace\\s+function\\s+public\\.${name}\\s*\\(`,
+          "i",
+        ),
+      );
+      if (start < 0) {
+        throw new Error(`Missing reviewed function definition for ${name}`);
+      }
+      const end = source.indexOf("$$;", start);
+      if (end < 0) {
+        throw new Error(`Incomplete reviewed function definition for ${name}`);
+      }
+      return source.slice(start, end + 3);
+    };
+    const reportName = "report_live_room_youtube_readiness";
+    const getName = "get_live_room_youtube_readiness";
+    const oldReportDdl = extractFunctionDdl(oldReadinessSql, reportName);
+    const oldGetDdl = extractFunctionDdl(oldReadinessSql, getName);
+    const targetReportDdl = extractFunctionDdl(compatibilitySql, reportName);
+    const readinessSignature =
+      "public.report_live_room_youtube_readiness(text,bigint,bigint,text,uuid,bigint,text)";
+    const lookupSignature =
+      "public.get_live_room_youtube_readiness(text,bigint,uuid)";
+    const fingerprint = async (signature) => {
+      const result = await db.query(
+        `select md5(btrim(regexp_replace(lower(prosrc), '[[:space:]]+', ' ', 'g'))) as hash
+         from pg_proc where oid = to_regprocedure($1)`,
+        [signature],
+      );
+      return result.rows[0]?.hash;
+    };
+    const statusConstraint = async () => {
+      const result = await db.query(`
+        select pg_get_constraintdef(con.oid) as definition
+        from pg_constraint con
+        where con.conrelid = 'public.live_room_state'::regclass
+          and con.conname = 'live_room_state_youtube_status_check'
+      `);
+      return result.rows[0]?.definition;
+    };
+    const attemptColumn = async () => {
+      const result = await db.query(`
+        select udt_name, is_nullable, column_default
+        from information_schema.columns
+        where table_schema = 'public'
+          and table_name = 'youtube_oauth_broadcast_accounts'
+          and column_name = 'attempt_id'
+      `);
+      return result.rows[0];
+    };
+    const failUnless = (condition, message) => {
+      if (!condition) throw new Error(message);
+    };
+    const runMigrationExpectingFailure = async (sql, expectedMessage) => {
+      let caught;
+      try {
+        await db.exec(sql);
+      } catch (error) {
+        caught = error;
+        await db.exec("rollback");
+      }
+      failUnless(
+        caught instanceof Error && caught.message.includes(expectedMessage),
+        `Expected migration failure containing "${expectedMessage}", got: ${caught?.message ?? "no failure"}`,
+      );
+    };
+    const expectedReportTargetHash = "b84cfa6f537695bab170f4ec514cdcde";
+    const expectedGetTargetHash = "041829544170967c5babae23ccecc429";
+    const expectedReportOldHash = "b5803956bff1bee528289b313cf8fe29";
+    const expectedGetOldHash = "b750b4c7bc218cbebb4c2af1fb813870";
+
+    failUnless(
+      (await fingerprint(readinessSignature)) === expectedReportTargetHash &&
+        (await fingerprint(lookupSignature)) === expectedGetTargetHash,
+      "The main migration run did not accept the reviewed target readiness definitions",
+    );
+    await db.exec(compatibilitySql);
+    const reusedAttemptColumn = await attemptColumn();
+    failUnless(
+      reusedAttemptColumn?.udt_name === "uuid" &&
+        reusedAttemptColumn?.is_nullable === "YES" &&
+        reusedAttemptColumn?.column_default === null &&
+        (await statusConstraint()) ===
+          "CHECK ((youtube_status = ANY (ARRAY['live'::text, 'not_live'::text, 'upcoming'::text, 'ended'::text, 'unverified'::text, 'unavailable'::text])))",
+      "Reapplying the target migration did not preserve the nullable attempt_id and target status constraint",
+    );
+    youtubeCompatibilityRegressionTests.push(
+      "already-updated target definitions, attempt_id column, and status constraint reapply idempotently",
+    );
+
+    const verificationBefore = await fingerprint(
+      "public.set_live_room_youtube_verification(text,text,text,text)",
+    );
+    await db.exec(`${oldReportDdl};\n${oldGetDdl};`);
+    const unexpectedOldReportDdl = oldReportDdl.replace(
+      "v_state.youtube_verified_at < v_now - interval '5 minutes'",
+      "v_state.youtube_verified_at <= v_now - interval '5 minutes'",
+    );
+    failUnless(
+      unexpectedOldReportDdl !== oldReportDdl,
+      "Could not create the unexpected-old-definition test case",
+    );
+    await db.exec(`${unexpectedOldReportDdl};`);
+    await runMigrationExpectingFailure(
+      compatibilitySql,
+      "does not match exactly one reviewed old or target active-session guard",
+    );
+    failUnless(
+      (await fingerprint(readinessSignature)) !== expectedReportOldHash &&
+        (await attemptColumn())?.udt_name === "uuid",
+      "Unexpected old function rejection changed existing schema or replaced the function",
+    );
+    youtubeCompatibilityRegressionTests.push(
+      "unexpected old readiness definition is rejected before migration changes",
+    );
+
+    await db.exec(`${oldReportDdl};\n${oldGetDdl};`);
+    await db.exec(`
+      alter table public.live_room_state
+        drop constraint live_room_state_youtube_status_check;
+      update public.live_room_state
+      set youtube_status = 'unverified'
+      where youtube_status not in ('live', 'not_live', 'ended', 'unverified');
+      alter table public.live_room_state
+        add constraint live_room_state_youtube_status_check
+        check (youtube_status in ('live', 'not_live', 'ended', 'unverified'));
+    `);
+    const preexistingAttemptColumn = await attemptColumn();
+    failUnless(
+      preexistingAttemptColumn?.udt_name === "uuid" &&
+        preexistingAttemptColumn?.is_nullable === "YES" &&
+        preexistingAttemptColumn?.column_default === null &&
+        (await statusConstraint()) ===
+          "CHECK ((youtube_status = ANY (ARRAY['live'::text, 'not_live'::text, 'ended'::text, 'unverified'::text])))",
+      "The valid existing attempt_id migration fixture was not established",
+    );
+    await db.exec(compatibilitySql);
+    failUnless(
+      (await fingerprint(readinessSignature)) === expectedReportTargetHash &&
+        (await fingerprint(lookupSignature)) === expectedGetTargetHash &&
+        (await attemptColumn())?.udt_name === "uuid" &&
+        (await attemptColumn())?.is_nullable === "YES" &&
+        (await attemptColumn())?.column_default === null &&
+        (await statusConstraint()) ===
+          "CHECK ((youtube_status = ANY (ARRAY['live'::text, 'not_live'::text, 'upcoming'::text, 'ended'::text, 'unverified'::text, 'unavailable'::text])))" &&
+        (await fingerprint(
+          "public.set_live_room_youtube_verification(text,text,text,text)",
+        )) === verificationBefore,
+      "The compatibility migration did not upgrade old definitions with an existing valid attempt_id column",
+    );
+    youtubeCompatibilityRegressionTests.push(
+      "reviewed old definitions upgrade with an existing valid nullable UUID attempt_id; verification RPC remains unchanged",
+    );
+
+    await db.exec(`${oldReportDdl};\n${oldGetDdl};`);
+    await db.exec(`
+      alter table public.youtube_oauth_broadcast_accounts drop column attempt_id;
+      alter table public.live_room_state
+        drop constraint live_room_state_youtube_status_check;
+      update public.live_room_state
+      set youtube_status = 'unverified'
+      where youtube_status not in ('live', 'not_live', 'ended', 'unverified');
+      alter table public.live_room_state
+        add constraint live_room_state_youtube_status_check
+        check (youtube_status in ('live', 'not_live', 'ended', 'unverified'));
+    `);
+    failUnless(
+      (await fingerprint(readinessSignature)) === expectedReportOldHash &&
+        (await fingerprint(lookupSignature)) === expectedGetOldHash &&
+        (await attemptColumn()) === undefined,
+      "The known-old migration rollback fixture was not established",
+    );
+
+    const rollbackSql = compatibilitySql.replace(
+      "do $postflight$",
+      `do $forced_rollback_test$
+      begin
+        raise exception 'compatibility transaction rollback test';
+      end;
+      $forced_rollback_test$;
+
+      do $postflight$`,
+    );
+    failUnless(
+      rollbackSql !== compatibilitySql,
+      "Could not add the transaction rollback test failure point",
+    );
+    await runMigrationExpectingFailure(
+      rollbackSql,
+      "compatibility transaction rollback test",
+    );
+    failUnless(
+      (await attemptColumn()) === undefined &&
+        (await statusConstraint()) ===
+          "CHECK ((youtube_status = ANY (ARRAY['live'::text, 'not_live'::text, 'ended'::text, 'unverified'::text])))" &&
+        (await fingerprint(readinessSignature)) === expectedReportOldHash &&
+        (await fingerprint(lookupSignature)) === expectedGetOldHash,
+      "A failure after DDL did not roll back the column, constraint, and readiness definitions",
+    );
+    youtubeCompatibilityRegressionTests.push(
+      "failure after DDL rolls back column, status constraint, and both RPC bodies atomically",
+    );
+
+    await db.exec(compatibilitySql);
+    failUnless(
+      (await fingerprint(readinessSignature)) === expectedReportTargetHash &&
+        (await fingerprint(lookupSignature)) === expectedGetTargetHash &&
+        (await attemptColumn())?.udt_name === "uuid" &&
+        (await attemptColumn())?.is_nullable === "YES" &&
+        (await attemptColumn())?.column_default === null &&
+        (await statusConstraint()) ===
+          "CHECK ((youtube_status = ANY (ARRAY['live'::text, 'not_live'::text, 'upcoming'::text, 'ended'::text, 'unverified'::text, 'unavailable'::text])))" &&
+        (await fingerprint(
+          "public.set_live_room_youtube_verification(text,text,text,text)",
+        )) === verificationBefore,
+      "The compatibility migration did not add attempt_id while upgrading old definitions or changed the verification RPC",
+    );
+    youtubeCompatibilityRegressionTests.push(
+      "reviewed old definitions upgrade with attempt_id absent; migration adds a nullable UUID without a default",
+    );
+
+    const alteredTargetReportDdl = targetReportDdl.replace(
+      "  if v_state.youtube_video_id is distinct from p_video_id",
+      "  if false then\n    perform 1;\n  end if;\n\n  if v_state.youtube_video_id is distinct from p_video_id",
+    );
+    failUnless(
+      alteredTargetReportDdl !== targetReportDdl,
+      "Could not create the unexpected-target-definition test case",
+    );
+    await db.exec(`${alteredTargetReportDdl};`);
+    const alteredTargetHash = await fingerprint(readinessSignature);
+    failUnless(
+      alteredTargetHash !== expectedReportTargetHash,
+      "The altered target definition unexpectedly retained the reviewed fingerprint",
+    );
+    await runMigrationExpectingFailure(
+      compatibilitySql,
+      "does not match exactly one reviewed old or target active-session guard",
+    );
+    failUnless(
+      (await fingerprint(readinessSignature)) === alteredTargetHash &&
+        (await attemptColumn())?.udt_name === "uuid" &&
+        (await statusConstraint())?.includes("'unavailable'::text"),
+      "Unexpected target definition rejection altered the existing schema or function",
+    );
+    youtubeCompatibilityRegressionTests.push(
+      "modified target function retaining reviewed semantic fragments is rejected by complete-body fingerprint",
+    );
+  } catch (error) {
+    failures.push({
+      migration: "youtube-streaming-compatibility-regression-tests",
+      message:
+        error instanceof Error
+          ? error.message
+          : "Unknown YouTube compatibility regression test failure",
+    });
+    try {
+      await db.exec("rollback");
+    } catch {
+      // The test may have failed outside a transaction.
+    }
+  }
+
+}
 const requiredTables = [
   "live_room_state",
   "youtube_playback_readiness",
@@ -722,6 +1004,7 @@ const requiredColumns = {
     "encrypted_stream_name",
     "broadcast_id",
     "stream_id",
+    "attempt_id",
   ],
 };
 const columnResults = {};
@@ -1374,6 +1657,7 @@ console.log(
       pushReminderRegressionTests,
       endedCommentRegressionTests,
       conditionalEndRegressionTests,
+      youtubeCompatibilityRegressionTests,
       readinessEpochUpgradeAssertions,
       readinessLifecycleAssertions,
       failureCount: failures.length,

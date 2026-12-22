@@ -1,6 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 $runnerPath = Join-Path $PSScriptRoot "run-approved-supabase-migrations.ps1"
+$repositoryRoot = Split-Path -Parent $PSScriptRoot
 $runnerSource = Get-Content -LiteralPath $runnerPath -Raw
 $tokens = $null
 $parseErrors = $null
@@ -38,8 +39,65 @@ $approvedBatchFiles = @(
 )
 if (-not $approvedBatchBlock.Success -or
     $approvedBatchFiles.Count -ne 1 -or
-    $approvedBatchFiles[0] -ne "20261215210000_youtube_channel_identity.sql") {
-  throw "The approved production batch must contain only the explicitly approved channel-identity migration."
+    $approvedBatchFiles[0] -ne "20261222062450_youtube_streaming_compatibility.sql") {
+  throw "The approved production batch must contain only the YouTube streaming compatibility migration."
+}
+
+$expectedDeferredPendingFiles = @(
+  "20261202090000_youtube_upcoming_broadcasts.sql",
+  "20261202140000_live_room_viewer_moderation_identity.sql",
+  "20261202150000_live_share_events.sql",
+  "20261203010000_live_reaction_rose_rpc.sql",
+  "20261204010000_shared_live_pause_control.sql",
+  "20261207100000_remove_live_session_pause_state.sql",
+  "20261207120000_push_notification_lifecycle_baseline.sql",
+  "20261208140000_page_live_messages_rpc.sql",
+  "20261208150000_database_control_centre.sql",
+  "20261209110000_active_session_youtube_verification.sql",
+  "20261221211500_youtube_broadcast_attempt_id.sql"
+)
+$deferredBlock = [regex]::Match(
+  $runnerSource,
+  '(?s)\$deferredMigrations\s*=\s*@\((.*?)\)'
+)
+$runnerDeferredFiles = @(
+  [regex]::Matches(
+    $deferredBlock.Groups[1].Value,
+    '"(\d{14}_[A-Za-z0-9_-]+\.sql)"'
+  ) | ForEach-Object { $_.Groups[1].Value }
+)
+if (-not $deferredBlock.Success -or
+    @($expectedDeferredPendingFiles | Where-Object { $runnerDeferredFiles -notcontains $_ }).Count -gt 0 -or
+    $runnerDeferredFiles -contains "20261222062450_youtube_streaming_compatibility.sql") {
+  throw "The runner must defer all 11 other pending migrations and must not defer the sole approved migration."
+}
+
+$manifest = Get-Content -LiteralPath (Join-Path $repositoryRoot "supabase\production-migration-approval-manifest.json") -Raw |
+  ConvertFrom-Json
+$batchConfiguration = Get-Content -LiteralPath (Join-Path $repositoryRoot "supabase\production-migration-batch.json") -Raw |
+  ConvertFrom-Json
+$manifestDeferredFiles = @($manifest.deferredMigrations | ForEach-Object { $_.file })
+$attemptIdDeferral = $manifest.deferredMigrations |
+  Where-Object { $_.file -eq "20261221211500_youtube_broadcast_attempt_id.sql" } |
+  Select-Object -First 1
+$candidateFile = "20261222062450_youtube_streaming_compatibility.sql"
+$candidateHash = "06370fa5b2c1a905f7a974ce9f69a02ebffb85c837282bb931102d06eccf95fa"
+if (@($manifest.migrations).Count -ne 1 -or
+    $manifest.migrations[0].file -ne $candidateFile -or
+    $manifest.migrations[0].sha256 -ne $candidateHash -or
+    @($manifest.candidateMigrations).Count -ne 0 -or
+    (@($batchConfiguration.migrations) -join "|") -ne $candidateFile -or
+    (@($batchConfiguration.excludedFromBatch) -join "|") -ne ($expectedDeferredPendingFiles -join "|") -or
+    ($manifestDeferredFiles -join "|") -ne ($runnerDeferredFiles -join "|") -or
+    @($batchConfiguration.candidateMigrations).Count -ne 0 -or
+    -not $attemptIdDeferral -or
+    $attemptIdDeferral.reason -notmatch "independently adds the nullable UUID attempt_id column" -or
+    $attemptIdDeferral.reason -notmatch "service_role CRUD privileges") {
+  throw "The approval manifest and batch manifest do not authorize exactly the reviewed candidate with all 11 pending migrations excluded."
+}
+$actualCandidateHash = (Get-FileHash -LiteralPath (Join-Path $repositoryRoot "supabase\migrations\$candidateFile") -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actualCandidateHash -ne $candidateHash) {
+  throw "The approved compatibility migration checksum does not match the reviewed SHA-256."
 }
 
 $remainingDeferred = @(
@@ -135,6 +193,8 @@ if (-not $dryRunResult.failed -or
 $requiredSafeguards = @(
   "Candidate preflight is read-only and cannot be combined with migration application.",
   "Remote migration history does not match the exact approved and explicitly deferred migration scope.",
+  'requiredApprovedVersionsNotPending = $requiredPendingNotPending',
+  '$requiredPendingNotPending.Count -gt 0',
   'Type APPLY $projectRef to apply the exact authorized migration batch',
   '$script:currentExecutionStage = "production_apply_preconditions"',
   "Get-UnresolvedPendingMigrationVersions",

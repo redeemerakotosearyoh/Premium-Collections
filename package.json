@@ -31,6 +31,7 @@
     "preview": "vite preview",
     "android:add": "npx cap add android",
     "android:sync": "npm run build && npx cap sync android",
+    "android:build:test": "node scripts/build-android-test.mjs",
     "android:build:production": "node scripts/build-android-production.mjs debug",
     "android:build:release": "node scripts/build-android-production.mjs release",
     "android:open": "npx cap open android"
